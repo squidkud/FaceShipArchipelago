@@ -3114,6 +3114,7 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -3186,6 +3187,7 @@ dependencies = [
 name = "sb4-archipelago"
 version = "1.0.0"
 dependencies = [
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
