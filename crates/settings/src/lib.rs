@@ -19,7 +19,7 @@ pub use bindings::{
     PadKind, ParseBindError, Slot, VrInput, VrPad, Way, swap_face_buttons,
 };
 
-pub use play::{Bound, FAST_FORWARD_SPEEDS, FROM_LAUNCHER, InBackground, Language, PlaySettings, RESTART_EXIT_CODE, TextSpeed, restart_event_name};
+pub use play::{ArchipelagoSettings, Bound, FAST_FORWARD_SPEEDS, FROM_LAUNCHER, InBackground, Language, PlaySettings, RESTART_EXIT_CODE, TextSpeed, restart_event_name};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -74,6 +74,8 @@ pub struct Settings {
     pub vr: VrSettings,
     /// How the game is played: what it does in the background, its language.
     pub play: PlaySettings,
+    /// The Archipelago room to join (the launcher's Archipelago page).
+    pub archipelago: ArchipelagoSettings,
     /// Launcher-only preferences. The runtime ignores this table.
     pub launcher: LauncherSettings,
     /// How the launcher keeps the game and itself up to date. The runtime ignores this table.
@@ -91,6 +93,7 @@ impl Default for Settings {
             input: InputSettings::default(),
             vr: VrSettings::default(),
             play: PlaySettings::default(),
+            archipelago: ArchipelagoSettings::default(),
             launcher: LauncherSettings::default(),
             updates: UpdateSettings::default(),
         }
@@ -308,6 +311,7 @@ impl Settings {
         self.input.sanitize();
         self.vr.sanitize();
         self.play.sanitize();
+        self.archipelago.sanitize();
     }
 }
 
@@ -1654,6 +1658,9 @@ pub struct InputSettings {
     pub motion_speed: f32,
     /// A finger drawn across a gamepad's touchpad drags the pointer, while the gamepad points.
     pub touchpad_pointer: bool,
+    /// The right stick (the camera stick) presses the D-pad of the remote, which the game uses for the camera, and no longer moves the
+    /// pointer: the pointer is then the mouse's, the gamepad's turning and its touchpad.
+    pub stick_dpad: bool,
     /// A sharp shake of a gamepad that feels it is the Wii Remote's shake.
     pub motion_shake: bool,
     /// Tilting a gamepad that feels which way is up tilts the Wii Remote, for the Star Ball
@@ -1674,6 +1681,10 @@ pub struct InputSettings {
     /// a key or mouse button, and a gamepad input.
     pub fast_forward_key: Bound<InputBind>,
     pub fast_forward_button: Bound<GamepadBind>,
+    /// Pressed to put the gamepad's pointer back in the middle of the picture (not a Wii Remote action either): a key or
+    /// mouse button, and a gamepad input. The right stick's click does it as well while no action has that click.
+    pub reset_pointer_key: Bound<InputBind>,
+    pub reset_pointer_button: Bound<GamepadBind>,
 }
 
 impl InputSettings {
@@ -1701,6 +1712,7 @@ impl Default for InputSettings {
             motion_pointer: true,
             motion_speed: 1.0,
             touchpad_pointer: true,
+            stick_dpad: false,
             motion_shake: true,
             motion_tilt: true,
             rumble: true,
@@ -1712,6 +1724,8 @@ impl Default for InputSettings {
             // The left stick's click, which no action has: held on its own (pressed with the
             // right one it opens the settings menu instead).
             fast_forward_button: Bound(Some(GamepadBind::Button(PadButton::LeftThumb))),
+            reset_pointer_key: Bound(None),
+            reset_pointer_button: Bound(None),
         }
     }
 }
@@ -1743,6 +1757,13 @@ impl InputSettings {
         }
         if self.fast_forward_button.0.is_some_and(|button| self.gamepad.user_of(button).is_some()) {
             self.fast_forward_button.0 = None;
+        }
+        // The pointer's reset is kept apart from the actions and from fast-forward in the same way.
+        if self.reset_pointer_key.0.is_some_and(|key| self.keyboard.user_of(key).is_some() || self.fast_forward_key.0 == Some(key)) {
+            self.reset_pointer_key.0 = None;
+        }
+        if self.reset_pointer_button.0.is_some_and(|button| self.gamepad.user_of(button).is_some() || self.fast_forward_button.0 == Some(button)) {
+            self.reset_pointer_button.0 = None;
         }
     }
 

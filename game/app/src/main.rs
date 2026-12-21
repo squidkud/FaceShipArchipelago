@@ -4,8 +4,14 @@
 #[macro_use(eprintln)]
 extern crate sb4_runtime;
 
+mod ap_music;
+mod archipelago;
+mod debug_ship;
+mod fileselect;
+mod forms;
 mod hooks;
 mod messages;
+mod outfit;
 mod remote;
 mod removed;
 mod text;
@@ -1324,7 +1330,8 @@ impl Start {
             // The game's button pictures become those of the controller in use, and the text that
             // speaks of the Wii Remote, that of the controller.
             if self.guest {
-                sb4_hw::set_texture_replacements(Some(sb4_render::prompts::PromptTextures::start(self.files.clone(), self.hd_pack_dir.clone())));
+                let prompts: Arc<dyn sb4_hw::gx::texture::Replacements> = sb4_render::prompts::PromptTextures::start(self.files.clone(), self.hd_pack_dir.clone());
+                sb4_hw::set_texture_replacements(Some(outfit::install(prompts, self.files.clone())));
                 messages::start(self.files.clone());
             }
             if let Some(keys) = &self.hd_keys {
@@ -1417,6 +1424,11 @@ fn main() -> ExitCode {
     sb4_render::on_failure(sb4_hw::crash::report_error);
     sb4_input::configure(settings.input.clone());
     text::set_speed(settings.play.text_speed);
+    // FaceShip Archipelago: joins a multiworld when the launcher's Archipelago page names a room, or `archipelago.toml` is beside the
+    // settings file.
+    if let Some(dir) = settings_file.parent() {
+        archipelago::start(dir, &settings.archipelago);
+    }
     let shown = Arc::new(AtomicU64::new(0));
     if options.scripted() {
         sb4_input::scripted_only();

@@ -56,31 +56,40 @@ impl Pages<'_> {
         if let Some(i) = page::choice_row(ui, cx, rows, "Speed", "fast_forward_speed", &labels, current, true) {
             play.fast_forward_speed = FAST_FORWARD_SPEEDS[i];
         }
-        self.fast_forward_input(ui, cx, rows, host, CaptureKind::Keyboard);
-        self.fast_forward_input(ui, cx, rows, host, CaptureKind::Gamepad);
+        self.special_input(ui, cx, rows, host, CaptureKind::Keyboard, false);
+        self.special_input(ui, cx, rows, host, CaptureKind::Gamepad, false);
         rows.note(ui, cx, "Held, the game runs that much faster: through cutscenes, text and anything else.", color::FAINT);
         rows.note(ui, cx, "In a headset, hold the left controller's stick down.", color::FAINT);
     }
 
-    /// A row with the fast-forward input of one device: a click (or Select) asks for another,
-    /// a right click clears it.
-    fn fast_forward_input(&mut self, ui: &Ui, cx: &Cx, rows: &mut Rows, host: &Host, device: CaptureKind) {
+    /// A row with the fast-forward input of one device (or, with `reset_pointer`, the one that puts the pointer back in the middle,
+    /// the Controls page's): a click (or Select) asks for another, a right click clears it.
+    pub(crate) fn special_input(&mut self, ui: &Ui, cx: &Cx, rows: &mut Rows, host: &Host, device: CaptureKind, reset_pointer: bool) {
         let s = cx.s;
         let input = &self.settings.input;
-        let (name, id, label, held) = match device {
-            CaptureKind::Keyboard => {
+        let (name, id, label, held) = match (device, reset_pointer) {
+            (CaptureKind::Keyboard, false) => {
                 let bind = input.fast_forward_key.0;
                 ("Hold on the keyboard", "fast_forward_key", bind.map(|b| b.label()).unwrap_or_default(), bind.is_some_and(|b| host.held.contains(&b)))
             }
-            CaptureKind::Gamepad => {
+            (CaptureKind::Gamepad, false) => {
                 let bind = input.fast_forward_button.0;
                 let held = bind.is_some_and(|b| host.pad.is_held(b, input.trigger_threshold));
                 ("Hold on the gamepad", "fast_forward_button", bind.map(|b| b.label_for(host.pad.kind())).unwrap_or_default(), held)
             }
+            (CaptureKind::Keyboard, true) => {
+                let bind = input.reset_pointer_key.0;
+                ("Reset the pointer, keyboard", "reset_pointer_key", bind.map(|b| b.label()).unwrap_or_default(), bind.is_some_and(|b| host.held.contains(&b)))
+            }
+            (CaptureKind::Gamepad, true) => {
+                let bind = input.reset_pointer_button.0;
+                let held = bind.is_some_and(|b| host.pad.is_held(b, input.trigger_threshold));
+                ("Reset the pointer, gamepad", "reset_pointer_button", bind.map(|b| b.label_for(host.pad.kind())).unwrap_or_default(), held)
+            }
         };
         let control = rows.labeled(ui, cx, name, true);
         let pressed = rows.keys().is_some_and(|k| k.select);
-        let listening = self.capture.as_ref().is_some_and(|c| c.fast_forward && c.kind == device);
+        let listening = self.capture.as_ref().is_some_and(|c| (if reset_pointer { c.reset_pointer } else { c.fast_forward }) && c.kind == device);
         let state = if listening {
             BindState::Listening
         } else if held {
@@ -94,11 +103,17 @@ impl Pages<'_> {
             if pressed {
                 cx.sfx(Sfx::Select);
             }
-            self.start_fast_forward_capture(device, cx.time);
+            if reset_pointer {
+                self.start_reset_pointer_capture(device, cx.time);
+            } else {
+                self.start_fast_forward_capture(device, cx.time);
+            }
         } else if cleared {
-            match device {
-                CaptureKind::Keyboard => self.settings.input.fast_forward_key.0 = None,
-                CaptureKind::Gamepad => self.settings.input.fast_forward_button.0 = None,
+            match (device, reset_pointer) {
+                (CaptureKind::Keyboard, false) => self.settings.input.fast_forward_key.0 = None,
+                (CaptureKind::Gamepad, false) => self.settings.input.fast_forward_button.0 = None,
+                (CaptureKind::Keyboard, true) => self.settings.input.reset_pointer_key.0 = None,
+                (CaptureKind::Gamepad, true) => self.settings.input.reset_pointer_button.0 = None,
             }
         }
     }

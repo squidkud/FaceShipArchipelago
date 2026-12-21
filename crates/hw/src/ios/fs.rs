@@ -203,6 +203,18 @@ pub fn host_path(root: &Path, path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// The folder of the game's save in the console's storage.
+const GAME_DATA: &str = "/title/00010000/53423445/data";
+
+/// Before the game's first access to its save's folder: the gate (see `saves::set_gate`) runs.
+fn before_save_access(root: &Path, path: &str) {
+    if path.get(..GAME_DATA.len()).is_some_and(|start| start.eq_ignore_ascii_case(GAME_DATA)) {
+        if let Some(dir) = host_path(root, GAME_DATA) {
+            crate::saves::run_gate(&dir);
+        }
+    }
+}
+
 /// The `/dev/fs` handle: directory and attribute operations.
 pub struct FileSystem {
     pub root: PathBuf,
@@ -213,6 +225,7 @@ pub struct FileSystem {
 impl FileSystem {
     fn resolve(&self, mem: Mem, addr: u32) -> Result<(String, PathBuf), i32> {
         let path = mem.read_cstr(addr, 64);
+        before_save_access(&self.root, &path);
         let host = host_path(&self.root, &path).ok_or(fs_err::EINVAL)?;
         Ok((path, host))
     }
@@ -450,6 +463,7 @@ impl StorageFile {
     /// it cannot be opened. `backups`: where the save as it was is kept before the game
     /// replaces it.
     pub fn open(root: &Path, path: &str, mode: u32, backups: Option<&Arc<SaveBackups>>) -> Result<StorageFile, i32> {
+        before_save_access(root, path);
         let host = host_path(root, path).ok_or(fs_err::EINVAL)?;
         // Opened for neither reading nor writing, or not there: not found, as it always was.
         if mode & 3 == 0 || !host.is_file() || is_writing_copy(path) {

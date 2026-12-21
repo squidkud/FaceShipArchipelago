@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 enum Target {
     /// A sheet of the picture font, `width` across: the Wii pictures on it, each with its
     /// cell's corner.
-    Sheet { width: u32, cells: Vec<(Wii, u32, u32)> },
+    Sheet { width: u32, cells: Vec<(Wii, u32, u32)>, green: Vec<GreenStar> },
     /// A layout's picture of one button, which fills `covered` of it. A `gray` one is stored as
     /// brightness and alpha, and coloured by its layout; `shade` darkens it (a pressed button).
     Button { wii: Wii, width: u32, covered: Bounds, gray: bool, shade: f32 },
@@ -94,6 +94,61 @@ struct Loaded {
 /// The prompts being shown: which buttons, the second player's (`None` with no second player),
 /// and the bindings they are drawn from.
 type Shown = (Prompts, Option<Prompts>, Bindings<InputBind>, Bindings<GamepadBind>);
+
+/// The cell of the picture font's Green Star ('O'), where it is on a sheet (its pixels) and what takes its place: the star ('7'),
+/// green, `size` pixels across and high, as RGBA.
+#[derive(Clone, Debug, PartialEq)]
+struct GreenStar {
+    to: (u32, u32),
+    size: (u32, u32),
+    star: Vec<u8>,
+}
+
+/// Turns a yellow picture green, as the Green Star of the game is: the hue moved, the face and the shine kept (alpha untouched).
+fn green_tint(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        let [r, g, b] = [pixel[0] as f32 / 255.0, pixel[1] as f32 / 255.0, pixel[2] as f32 / 255.0];
+        let max = r.max(g).max(b);
+        let d = max - r.min(g).min(b);
+        let s = if max > 0.0 { d / max } else { 0.0 };
+        if s <= 0.08 {
+            continue;
+        }
+        let hue = if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 } * 60.0;
+        let hue = (100.0 + (hue - 30.0) * 0.1).clamp(90.0, 115.0);
+        let value = if s > 0.3 { max * 0.79 } else { max };
+        let (c, hp) = (value * s * 0.68, hue / 60.0);
+        let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+        let (r1, g1, b1) = match hp as u32 {
+            0 => (c, x, 0.0),
+            1 => (x, c, 0.0),
+            2 => (0.0, c, x),
+            3 => (0.0, x, c),
+            4 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+        let m = value - c;
+        pixel[0] = ((r1 + m) * 255.0).round() as u8;
+        pixel[1] = ((g1 + m) * 255.0).round() as u8;
+        pixel[2] = ((b1 + m) * 255.0).round() as u8;
+    }
+}
+
+/// Mixes `yellow` and `green` (the same picture, `size` across and high) along a diagonal: the top left stays yellow and the bottom
+/// right is green, the line between them a pixel or two soft.
+fn half_green(yellow: &mut [u8], green: &[u8], size: (u32, u32)) {
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            // 0 at the top left corner to 1 at the bottom right one; 0.5 is the line.
+            let t = (x as f32 + 0.5) / size.0 as f32 * 0.5 + (y as f32 + 0.5) / size.1 as f32 * 0.5;
+            let mix = ((t - 0.5) * size.0 as f32 / 2.0 + 0.5).clamp(0.0, 1.0);
+            let i = ((y * size.0 + x) * 4) as usize;
+            for k in 0..3 {
+                yellow[i + k] = (yellow[i + k] as f32 * (1.0 - mix) + green[i + k] as f32 * mix).round() as u8;
+            }
+        }
+    }
+}
 
 /// What one texture is painted with: the first player's prompts, the second's, the bindings.
 type Painting<'a> = (&'a Loaded, &'a Target, Prompts, Option<Prompts>, InputSettings);
@@ -175,7 +230,7 @@ impl PromptTextures {
         let loaded = self.loaded()?;
         let target = loaded.targets.get(&key)?;
         let (prompts, second, keyboard, gamepad) = self.shown.read().unwrap_or_else(|e| e.into_inner()).clone();
-        (prompts != Prompts::Wii).then(|| (loaded, target, prompts, second, InputSettings { keyboard, gamepad, ..InputSettings::default() }))
+        (prompts != Prompts::Wii || matches!(target, Target::Sheet { green, .. } if !green.is_empty())).then(|| (loaded, target, prompts, second, InputSettings { keyboard, gamepad, ..InputSettings::default() }))
     }
 
     /// Whether an HD copy of `key`'s texture is painted on as it is loaded, which makes it
@@ -244,8 +299,40 @@ impl Loaded {
                     .chain(Wii::SECOND)
                     .filter_map(|wii| font.glyphs.get(&wii.glyph()).filter(|g| g.sheet as usize == sheet).map(|g| (wii, g.x, g.y)))
                     .collect();
-                if let (false, Some(s)) = (cells.is_empty(), font.sheets.get(sheet)) {
-                    targets.insert(key, Target::Sheet { width: s.width, cells });
+                // The star ('7'), green, over the cell of the Green Star ('O'): the pause menu's second counter shows it; and the star
+                // half yellow, half green over the cell of '{' (an orange star that no text and no layout uses): what a star barrier asks, since either
+                // kind of star opens it.
+                let mut green: Vec<GreenStar> = Vec::new();
+                for (target, half) in [('O', false), ('{', true)] {
+                    let (Some(star), Some(spot)) = (font.glyphs.get(&'7'), font.glyphs.get(&target)) else { continue };
+                    if spot.sheet as usize != sheet {
+                        continue;
+                    }
+                    let Some(from) = font.sheets.get(star.sheet as usize) else { continue };
+                    let (cw, ch) = (font.cell_width, font.cell_height);
+                    let mut cell = vec![0u8; (cw * ch * 4) as usize];
+                    let mut ok = true;
+                    for row in 0..ch {
+                        let at = (((star.y + row) * from.width + star.x) * 4) as usize;
+                        match from.rgba.get(at..at + cw as usize * 4) {
+                            Some(part) => cell[(row * cw * 4) as usize..((row + 1) * cw * 4) as usize].copy_from_slice(part),
+                            None => ok = false,
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let mut tinted = cell.clone();
+                    green_tint(&mut tinted);
+                    if half {
+                        half_green(&mut cell, &tinted, (cw, ch));
+                    } else {
+                        cell = tinted;
+                    }
+                    green.push(GreenStar { to: (spot.x, spot.y), size: (cw, ch), star: cell });
+                }
+                if let (false, Some(s)) = (cells.is_empty() && green.is_empty(), font.sheets.get(sheet)) {
+                    targets.insert(key, Target::Sheet { width: s.width, cells, green });
                 }
             }
             if fonts.is_none() {
@@ -298,12 +385,12 @@ impl Loaded {
         // The larger art for anything larger than the game's own size.
         let art_for = |scale: f32| if scale > 1.0 { self.big.as_ref().unwrap_or(&self.small) } else { &self.small };
         match target {
-            Target::Sheet { width, cells } => {
+            Target::Sheet { width, cells, green } => {
                 let scale = w as f32 / *width as f32;
                 let art = art_for(scale);
                 let (cell_w, cell_h) = self.small.cell();
                 let size = ((cell_w as f32 * scale).round() as u32, (cell_h as f32 * scale).round() as u32);
-                for &(wii, x, y) in cells {
+                for &(wii, x, y) in cells.iter().filter(|_| shown != Prompts::Wii) {
                     let symbol = match wii.is_second() {
                         // With no second player its glyphs keep the game's own art: no text
                         // shows them then.
@@ -316,6 +403,14 @@ impl Loaded {
                         cell = cell.resized(size.0.max(1), size.1.max(1));
                     }
                     put(pixels, &cell, (x as f32 * scale).round() as u32, (y as f32 * scale).round() as u32);
+                }
+                for star in green {
+                    let mut cell = Bitmap { width: star.size.0, height: star.size.1, rgba: star.star.clone() };
+                    let size = ((star.size.0 as f32 * scale).round().max(1.0) as u32, (star.size.1 as f32 * scale).round().max(1.0) as u32);
+                    if (cell.width, cell.height) != size {
+                        cell = cell.resized(size.0, size.1);
+                    }
+                    put(pixels, &cell, (star.to.0 as f32 * scale).round() as u32, (star.to.1 as f32 * scale).round() as u32);
                 }
             }
             Target::Button { wii, width, covered, gray, shade } => {
@@ -412,7 +507,7 @@ mod tests {
         let cells =
             Wii::ALL.into_iter().chain(Wii::SECOND).map(|wii| (wii, pictures.glyphs[&wii.glyph()].x, pictures.glyphs[&wii.glyph()].y)).collect();
         let mut targets = HashMap::new();
-        targets.insert(SHEET, Target::Sheet { width: sheet.width, cells });
+        targets.insert(SHEET, Target::Sheet { width: sheet.width, cells, green: Vec::new() });
         let covered = Bounds { x0: 2, y0: 2, x1: 46, y1: 46 };
         targets.insert(BUTTON, Target::Button { wii: Wii::A, width: 48, covered, gray: true, shade: 1.0 });
         targets.insert(CARD, Target::Card { face: Face::Wii(Wii::Remote), width: 64, paper: [120, 200, 240], shade: 1.0 });

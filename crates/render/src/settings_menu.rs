@@ -393,6 +393,27 @@ pub struct SettingsMenu {
     textures: egui::TexturesDelta,
     /// The renderer is showing the screen.
     showing: bool,
+    /// The notices on the picture (see [`sb4_look::notices`]), each with the time it came up.
+    notices: Vec<(sb4_look::notices::Notice, f64)>,
+    /// The notices waiting for the one on the screen to go (they come one at a time).
+    notices_waiting: Vec<sb4_look::notices::Notice>,
+    /// The Archipelago tracker's board is what `open` shows, in place of the settings.
+    tracker_open: bool,
+    /// The board that `tracker_open` shows is the Luma Shop's.
+    shop_open: bool,
+    /// ... or the warp board (development aid).
+    warp_open: bool,
+    /// When the shop's board began to fade in (seconds of `start`).
+    shop_since: f64,
+    /// When the board was asked to close (it goes dark first), and when it closed (the game comes back out of the dark).
+    shop_leave: Option<f64>,
+    shop_return: Option<f64>,
+    /// The pad's Back button was held at the last look (it opens and closes the tracker), the pad's pointer on the board, and
+    /// whether it is the pad that points (the mouse moving takes the pointing back).
+    select_was: bool,
+    shoulders: (bool, bool),
+    cursor: Pos2,
+    cursor_active: bool,
 }
 
 impl SettingsMenu {
@@ -423,6 +444,18 @@ impl SettingsMenu {
             unsaved: false,
             textures: egui::TexturesDelta::default(),
             showing: false,
+            notices: Vec::new(),
+            notices_waiting: Vec::new(),
+            tracker_open: false,
+            shop_open: false,
+            warp_open: false,
+            shop_since: 0.0,
+            shop_leave: None,
+            shop_return: None,
+            select_was: false,
+            shoulders: (false, false),
+            cursor: pos2(480.0, 270.0),
+            cursor_active: false,
         };
         // A first frame tells egui how big a picture may be, which the look checks its pictures
         // against.
@@ -477,6 +510,7 @@ impl SettingsMenu {
     /// The pages it has: the launcher's, with the VR page only in a headset.
     pub fn tabs(&self) -> &'static [Tab] {
         const NORMAL: [Tab; 5] = [Tab::Display, Tab::Graphics, Tab::Audio, Tab::Controls, Tab::Game];
+        // The tracker is not a page: it is drawn over the game (the pause menu's Tracker button).
         if self.running.vr_page { &Tab::ALL } else { &NORMAL }
     }
 
@@ -538,8 +572,55 @@ impl SettingsMenu {
         }
     }
 
+    /// Opens the tracker's board (the game holds still under it), or closes whatever is open.
+    pub fn toggle_tracker(&mut self) {
+        if self.open {
+            self.close();
+        } else if matches!(self.look, Look::Ready(_)) {
+            self.open = true;
+            self.tracker_open = true;
+            self.shop_since = self.start.elapsed().as_secs_f64();
+            self.shop_leave = None;
+            self.shop_return = None;
+            sb4_look::ui::widgets::menu_opens(&self.ctx, settings::menu_id());
+            self.repeat = None;
+            self.keys = NavInput::default();
+            self.events = self.let_go();
+        }
+    }
+
+    /// The Luma on the ship asked for the shop: its board opens like the tracker's.
+    fn open_shop(&mut self) {
+        if !self.open && matches!(self.look, Look::Ready(_)) {
+            sb4_look::shop::set_asking(None);
+            self.toggle_tracker();
+            self.shop_open = self.tracker_open;
+            self.shop_since = self.start.elapsed().as_secs_f64();
+            self.shop_leave = None;
+            self.shop_return = None;
+            sb4_look::shop::set_open(self.shop_open);
+        }
+    }
+
+    /// F9: the warp board opens like the tracker's, in the same way as the shop's.
+    fn open_warp(&mut self) {
+        if !self.open && matches!(self.look, Look::Ready(_)) {
+            self.toggle_tracker();
+            self.warp_open = self.tracker_open;
+            self.shop_since = self.start.elapsed().as_secs_f64();
+            self.shop_leave = None;
+            self.shop_return = None;
+        }
+    }
+
     fn close(&mut self) {
+        sb4_look::tracker::trace(format!("menu: closed (tracker {})", self.tracker_open));
         self.open = false;
+        self.tracker_open = false;
+        self.shop_open = false;
+        self.warp_open = false;
+        self.shop_leave = None;
+        sb4_look::shop::set_open(false);
         settings::close_calibration(&self.ctx);
         self.screen.popup = None;
         self.screen.picked = None;
@@ -608,7 +689,10 @@ impl SettingsMenu {
         }
         let at = |p: [f32; 2]| pos2(p[0], p[1]);
         match pointer {
-            Pointer::Moved(p) => self.events.push(egui::Event::PointerMoved(at(p))),
+            Pointer::Moved(p) => {
+                self.cursor_active = false;
+                self.events.push(egui::Event::PointerMoved(at(p)))
+            }
             Pointer::Button { at: p, button, down } => {
                 self.events.push(egui::Event::PointerButton { pos: at(p), button, pressed: down, modifiers: egui::Modifiers::default() })
             }
@@ -641,6 +725,29 @@ impl SettingsMenu {
                 Look::Loading(_) => {}
             }
         }
+        // The game's pause menu asked for the tracker (its Tracker button was pressed).
+        if sb4_look::tracker::take_request() {
+            sb4_look::tracker::trace(format!("menu: tracker asked for (open {}, look ready {})", self.open, matches!(self.look, Look::Ready(_))));
+            if !self.open {
+                self.toggle_tracker();
+                sb4_look::tracker::trace(format!("menu: after the toggle open {} tracker_open {}", self.open, self.tracker_open));
+            }
+        }
+        // F9 asked for the warp board (development aid, `warp_menu` of archipelago.toml).
+        if sb4_look::warp::take_request() {
+            self.open_warp();
+        }
+        // The Luma of the ship asked for the shop.
+        if sb4_look::shop::take_request() {
+            self.open_shop();
+        }
+        // The pad's Back button closes the tracker's board (it is opened from the pause menu's Tracker button), not while a prompt waits
+        // for a button.
+        let select = world.pad.is_some_and(|p| p.button(sb4_settings::PadButton::Select));
+        if select && !self.select_was && self.screen.capture.is_none() && self.tracker_open {
+            self.toggle_tracker();
+        }
+        self.select_was = select;
         // Both sticks held: open or close, once per hold.
         if nav.both_sticks {
             let (since, done) = *self.chord.get_or_insert((now, false));
@@ -675,12 +782,142 @@ impl SettingsMenu {
                 update.frame = Some(self.draw(now, world, &mut update.effects));
             }
         }
-        if !self.open && (self.showing || !self.textures.is_empty()) {
+        self.take_notices();
+        if let Some(t) = self.shop_return {
+            if self.start.elapsed().as_secs_f64() - t >= sb4_look::shop_hud::FADE_IN as f64 {
+                self.shop_return = None;
+            }
+        }
+        if !self.open && (!self.notices.is_empty() || sb4_look::shop::prompt() || self.shop_return.is_some()) {
+            // Closed, with notices up: only they are drawn, over the game as it is.
+            if self.drawn.is_none_or(|t| now.duration_since(t) >= REDRAW) {
+                update.frame = Some(self.draw_notices(now, world));
+            }
+        } else if !self.open && (self.showing || !self.textures.is_empty()) {
             // Hidden; what egui changed of its pictures still goes to the renderer.
             self.showing = false;
             update.frame = Some(MenuFrame { page: None, textures: std::mem::take(&mut self.textures) });
         }
         update
+    }
+
+    /// Takes the notices the game put up, once the look is there to draw them, and lets go of the ones whose time is out.
+    fn take_notices(&mut self) {
+        use sb4_look::notices::{Kind, MOST_SHOWN};
+        let time = self.start.elapsed().as_secs_f64();
+        self.notices.retain(|(n, began)| time - began < n.kind.seconds());
+        if !matches!(self.look, Look::Ready(_)) {
+            return;
+        }
+        for notice in sb4_look::notices::take() {
+            if notice.kind == Kind::Saving {
+                // One saving note, started afresh.
+                self.notices.retain(|(n, _)| n.kind != Kind::Saving);
+                self.notices.push((notice, time));
+            } else {
+                self.notices_waiting.push(notice);
+            }
+        }
+        // One at a time: the next comes when the one before is gone (the most waiting is MOST_SHOWN * 3, the oldest let go first).
+        while self.notices_waiting.len() > MOST_SHOWN * 3 {
+            self.notices_waiting.remove(0);
+        }
+        if !self.notices.iter().any(|(n, _)| n.kind != Kind::Saving) && !self.notices_waiting.is_empty() {
+            let next = self.notices_waiting.remove(0);
+            self.notices.push((next, time));
+        }
+    }
+
+    /// Draws the tracker's board in place of the settings.
+    fn draw_tracker(&mut self, now: Instant, world: &World) -> MenuFrame {
+        let keys = std::mem::take(&mut self.keys);
+        let time = self.start.elapsed().as_secs_f64();
+        let mut leave = false;
+        // The pad points as it does in the game: by turning it, by the touchpad or the right stick; A clicks.
+        {
+            let size = world.shape.size();
+            match sb4_input::menu_pad_pointer() {
+                Some(p) => {
+                    self.cursor_active = true;
+                    self.cursor = pos2(((p[0] * 0.5 + 0.5) * size[0]).clamp(0.0, size[0]), ((p[1] * 0.5 + 0.5) * size[1]).clamp(0.0, size[1]));
+                    self.events.push(egui::Event::PointerMoved(self.cursor));
+                    if keys.select {
+                        for pressed in [true, false] {
+                            self.events.push(egui::Event::PointerButton { pos: self.cursor, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() });
+                        }
+                    }
+                }
+                None => self.cursor_active = false,
+            }
+        }
+        let pointer = self.cursor_active.then_some(self.cursor);
+        let keys = if let Some(pad) = world.pad {
+            let mut k = keys;
+            let shoulder = (pad.button(sb4_settings::PadButton::LeftTrigger), pad.button(sb4_settings::PadButton::RightTrigger));
+            let was = std::mem::replace(&mut self.shoulders, shoulder);
+            k.left |= shoulder.0 && !was.0;
+            k.right |= shoulder.1 && !was.1;
+            k
+        } else {
+            keys
+        };
+        let shop = self.shop_open;
+        let warp = self.warp_open;
+        let shop_since = self.shop_since;
+        let shop_leaving = self.shop_leave.map(|t| (time - t) as f32);
+        let output = {
+            let SettingsMenu { ctx, events, textures, look, max_texture_side, .. } = self;
+            let Look::Ready(theme) = &*look else { unreachable!("drawn only with the look read") };
+            let events = std::mem::take(events);
+            run_egui(ctx, events, textures, time, *max_texture_side, world.shape, |ctx| {
+                let s = interface_scale(ctx.screen_rect());
+                let cx = Cx { theme, sounds: world.sounds, s, time, nav: NavInput::default(), last_hovered: None, hovered: Cell::new(None) };
+                leave = if warp { sb4_look::warp_hud::draw(ctx, &cx, keys, pointer, (time - shop_since) as f32, shop_leaving) } else if shop { sb4_look::shop_hud::draw(ctx, &cx, keys, pointer, (time - shop_since) as f32, shop_leaving) } else { sb4_look::tracker_hud::draw(ctx, &cx, keys, pointer, (time - shop_since) as f32, shop_leaving) };
+            })
+        };
+        self.drawn = Some(now);
+        // The board goes dark before it closes, and the game comes back out of the dark.
+        if leave && self.shop_leave.is_none() {
+            self.shop_leave = Some(time);
+        }
+        leave = self.shop_leave.is_some_and(|t| (time - t) as f32 >= sb4_look::shop_hud::FADE_LEAVE);
+        if leave {
+            self.shop_return = Some(time);
+        }
+        if leave {
+            self.close();
+        }
+        let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        let textures = std::mem::take(&mut self.textures);
+        self.showing = self.open;
+        let page = self.open.then(|| Page { primitives: Arc::new(primitives), size: world.shape.size(), patches: Vec::new() });
+        MenuFrame { page, textures }
+    }
+
+    /// Draws the notices alone (the menu is closed) as a page to show over the picture.
+    fn draw_notices(&mut self, now: Instant, world: &World) -> MenuFrame {
+        let time = self.start.elapsed().as_secs_f64();
+        let shop_return = self.shop_return;
+        let mut shown = self.notices.clone();
+        // The others stack from the bottom, the oldest highest: drawn from the newest.
+        shown.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let output = {
+            let SettingsMenu { ctx, textures, look, max_texture_side, .. } = self;
+            let Look::Ready(theme) = &*look else { unreachable!("drawn only with the look read") };
+            run_egui(ctx, Vec::new(), textures, time, *max_texture_side, world.shape, |ctx| {
+                let s = interface_scale(ctx.screen_rect());
+                let cx = Cx { theme, sounds: world.sounds, s, time, nav: NavInput::default(), last_hovered: None, hovered: Cell::new(None) };
+                sb4_look::notices::draw(ctx, &cx, &shown);
+                if let Some(t) = shop_return {
+                    sb4_look::shop_hud::return_cover(ctx, (time - t) as f32);
+                }
+            })
+        };
+        self.drawn = Some(now);
+        let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        let textures = std::mem::take(&mut self.textures);
+        self.showing = true;
+        MenuFrame { page: Some(Page { primitives: Arc::new(primitives), size: world.shape.size(), patches: Vec::new() }), textures }
     }
 
     /// Notes the presses made since the last call: each press once, a held direction again
@@ -769,6 +1006,9 @@ impl SettingsMenu {
 
     /// Draws the screen with the presses noted since it was last drawn.
     fn draw(&mut self, now: Instant, world: &World, effects: &mut Vec<Effect>) -> MenuFrame {
+        if self.tracker_open {
+            return self.draw_tracker(now, world);
+        }
         let keys = std::mem::take(&mut self.keys);
         let before = self.settings.clone();
         let time = self.start.elapsed().as_secs_f64();
@@ -2172,7 +2412,7 @@ mod tests {
                 Tab::Graphics => &["upscale_quality", "internal_resolution", "gpu"],
                 Tab::Audio => &["audio_device"],
                 Tab::Controls => &["prompts"],
-                Tab::Game => &[],
+                Tab::Game | Tab::Archipelago => &[],
                 Tab::Vr => &["vr_theme", "vr_resolution"],
             }
         };
@@ -2351,7 +2591,7 @@ mod tests {
                 for (kind, fast_forward) in [(settings::CaptureKind::Keyboard, false), (settings::CaptureKind::Gamepad, false), (settings::CaptureKind::Gamepad, true)] {
                     reset(&mut menu);
                     menu.start_on(Tab::Controls);
-                    menu.screen.capture = Some(Capture { kind, action, slot: Slot::Main, started: menu.start.elapsed().as_secs_f64() + 1000.0, armed: false, fresh: true, fast_forward });
+                    menu.screen.capture = Some(Capture { kind, action, slot: Slot::Main, started: menu.start.elapsed().as_secs_f64() + 1000.0, armed: false, fresh: true, fast_forward, reset_pointer: false });
                     found.extend(watched(&mut menu, ASPECTS[0], &format!("{name}, binding {action:?} by {kind:?}"), &mut seen));
                 }
             }

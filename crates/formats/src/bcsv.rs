@@ -128,6 +128,16 @@ impl Table {
         self.rows.get(row)?.get(column)
     }
 
+    /// The hashes of the columns, in the file's order (for tools that dump a table whose column names are not known).
+    pub fn column_hashes(&self) -> Vec<u32> {
+        self.columns.iter().map(|c| c.hash).collect()
+    }
+
+    /// A row's cells, in the order of [`Table::column_hashes`].
+    pub fn row(&self, row: usize) -> Option<&[Value]> {
+        self.rows.get(row).map(Vec::as_slice)
+    }
+
     pub fn text(&self, row: usize, name: &str) -> Option<&str> {
         match self.value(row, name)? {
             Value::Text(s) => Some(s),

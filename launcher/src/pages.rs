@@ -13,12 +13,12 @@ use crate::ui::widgets::{self, Kind, MENU_TEXT, MenuItem, ROW, Rows, SMALL, TEXT
 use crate::ui::{Cx, NavInput, Sfx, color, fade};
 use eframe::egui::{Align2, Color32, Id, Rect, Sense, Ui, pos2, vec2};
 use sb4_look::page;
-use sb4_look::settings;
+use sb4_look::settings::{self, Tab};
 pub use sb4_look::settings::{Layout, layout};
 
 /// The recompilation's name.
 pub const APP_NAME: &str = "Starship";
-pub const LAUNCHER_NAME: &str = "Starship Launcher";
+pub const LAUNCHER_NAME: &str = "FaceShip Archipelago Launcher";
 
 /// The region a game id is for, from its fourth letter.
 fn region(game_id: &str) -> &'static str {
@@ -62,6 +62,7 @@ impl State {
                 Screen::Settings => self.draw_settings(ui, cx, &l, nav),
                 Screen::Music => self.draw_music(ui, cx, &l, nav),
                 Screen::Updates => self.draw_updates(ui, cx, &l, nav),
+                Screen::Archipelago => self.draw_pages(ui, cx, &l, nav, &[Tab::Archipelago]),
             }
         }
         self.draw_footer(ui, cx, &l);
@@ -147,7 +148,7 @@ impl State {
             Face::Body,
             f.left_center(),
             Align2::LEFT_CENTER,
-            &format!("{LAUNCHER_NAME} v{}", env!("CARGO_PKG_VERSION")),
+            &format!("FaceShip Archipelago Launcher v{} based on FaceShip by tangerineturtle1 on GitHub", env!("CARGO_PKG_VERSION")),
             SMALL * s,
             Ink::plain(color::FAINT),
         );
@@ -235,9 +236,10 @@ impl State {
     // -----------------------------------------------------------------------------------------
 
     fn draw_home(&mut self, ui: &mut Ui, cx: &Cx, l: &Layout, nav: NavInput) {
-        const QUIT: usize = 5;
+        const QUIT: usize = 6;
         let items = [
             MenuItem::new("Play").silent(),
+            MenuItem::new("Archipelago Settings"),
             MenuItem::new("Game Files"),
             MenuItem::new("Settings"),
             MenuItem::new("Music"),
@@ -261,10 +263,11 @@ impl State {
         }
         match picked {
             Some(0) => self.want_play = true,
-            Some(1) => self.go(Screen::Files, cx.time),
-            Some(2) => self.go(Screen::Settings, cx.time),
-            Some(3) => self.go(Screen::Music, cx.time),
-            Some(4) => self.go(Screen::Updates, cx.time),
+            Some(1) => self.go(Screen::Archipelago, cx.time),
+            Some(2) => self.go(Screen::Files, cx.time),
+            Some(3) => self.go(Screen::Settings, cx.time),
+            Some(4) => self.go(Screen::Music, cx.time),
+            Some(5) => self.go(Screen::Updates, cx.time),
             Some(QUIT) => self.want_quit = true,
             _ => {}
         }
@@ -587,6 +590,11 @@ impl State {
     /// The settings screen: the one the game's own settings menu shows too (see
     /// [`sb4_look::settings`]), here with every page and the launcher's devices.
     fn draw_settings(&mut self, ui: &mut Ui, cx: &Cx, l: &Layout, nav: NavInput) {
+        self.draw_pages(ui, cx, l, nav, crate::state::settings_tabs());
+    }
+
+    /// The settings screen with `tabs` for its pages: all of them for the settings, the Archipelago page alone for its own screen.
+    fn draw_pages(&mut self, ui: &mut Ui, cx: &Cx, l: &Layout, nav: NavInput, tabs: &'static [Tab]) {
         let mut recenter = || {
             if crate::vr::recenter() {
                 "The screen is now in front of where you are looking."
@@ -640,7 +648,7 @@ impl State {
             l,
             nav,
             settings::Screen {
-                tabs: crate::state::settings_tabs(),
+                tabs,
                 in_game: false,
                 tab: &mut self.tab,
                 cursor: &mut self.cursors[cursor],

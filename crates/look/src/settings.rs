@@ -39,6 +39,8 @@ pub enum Tab {
     /// How the game is played on a PC: see `play_page`.
     Game,
     Vr,
+    /// The room to join, on a screen of its own of the launcher (not in `ALL` nor `OFFERED`: typing needs the launcher's window).
+    Archipelago,
 }
 
 impl Tab {
@@ -60,6 +62,7 @@ impl Tab {
             Tab::Controls => "Controls",
             Tab::Game => "Game",
             Tab::Vr => "VR",
+            Tab::Archipelago => "Archipelago",
         }
     }
 
@@ -73,6 +76,7 @@ impl Tab {
             // ("game" is the launcher's Game Files screen on its command line.)
             "play" | "game" => Tab::Game,
             "vr" => Tab::Vr,
+            "archipelago" | "multiworld" => Tab::Archipelago,
             _ => return None,
         })
     }
@@ -387,6 +391,8 @@ pub struct Capture {
     pub fresh: bool,
     /// The prompt is for the fast-forward input (the Game page), not for `action`.
     pub fast_forward: bool,
+    /// The prompt is for the input that puts the pointer back in the middle (the Controls page), not for `action`.
+    pub reset_pointer: bool,
 }
 
 /// Keys the port keeps for itself, which a binding prompt does not take: F2 opens the settings
@@ -423,8 +429,8 @@ pub fn update_capture(
         *capture = None;
         return;
     }
-    if prompt.fast_forward {
-        return capture_fast_forward(capture, input, toast, now, held, pads);
+    if prompt.fast_forward || prompt.reset_pointer {
+        return capture_free_input(capture, input, toast, now, held, pads);
     }
     let (action, slot) = (prompt.action, prompt.slot);
     // An input does one thing: taken for this action, it leaves the action that had it.
@@ -445,6 +451,10 @@ pub fn update_capture(
                 input.fast_forward_key.0 = None;
                 page::show_toast(toast, "That was the fast-forward key: fast-forward is now unbound on the keyboard", now);
             }
+            if input.reset_pointer_key.0 == Some(bind) {
+                input.reset_pointer_key.0 = None;
+                page::show_toast(toast, "That was the pointer reset key: it is now unbound on the keyboard", now);
+            }
             let left = |other: Action| input.keyboard.shown(other).is_some();
             (stolen.first().copied(), stolen.first().is_some_and(|o| left(*o)))
         }
@@ -456,6 +466,10 @@ pub fn update_capture(
             if input.fast_forward_button.0 == Some(bind) {
                 input.fast_forward_button.0 = None;
                 page::show_toast(toast, "That was the fast-forward button: fast-forward is now unbound on the gamepad", now);
+            }
+            if input.reset_pointer_button.0 == Some(bind) {
+                input.reset_pointer_button.0 = None;
+                page::show_toast(toast, "That was the pointer reset button: it is now unbound on the gamepad", now);
             }
             let left = |other: Action| input.gamepad.shown(other).is_some();
             (stolen.first().copied(), stolen.first().is_some_and(|o| left(*o)))
@@ -472,9 +486,9 @@ pub fn update_capture(
     }
 }
 
-/// The prompt for the fast-forward input: it takes an input no action has (one that does
-/// something in the game would do both at once), and says so of one that is taken.
-fn capture_fast_forward(
+/// The prompt for one of the inputs that are not an action's (fast-forward, the pointer's reset): it takes an input no action
+/// has (one that does something in the game would do both at once) nor the other of the two has, and says so of one that is taken.
+fn capture_free_input(
     capture: &mut Option<Capture>,
     input: &mut InputSettings,
     toast: &mut Option<(String, f64)>,
@@ -503,14 +517,33 @@ fn capture_fast_forward(
                 prompt.armed = false;
                 return taken(toast, action);
             }
-            input.fast_forward_key.0 = Some(bind);
+            let other = if prompt.reset_pointer { input.fast_forward_key.0 } else { input.reset_pointer_key.0 };
+            if other == Some(bind) {
+                prompt.armed = false;
+                page::show_toast(toast, "That key does the other one of fast-forward and the pointer's reset: choose another", now);
+                return;
+            }
+            if prompt.reset_pointer {
+                input.reset_pointer_key.0 = Some(bind);
+            } else {
+                input.fast_forward_key.0 = Some(bind);
+            }
         }
         CaptureKind::Gamepad => {
             let Some(bind) = pads.take_pressed() else { return };
             if let Some((action, _)) = input.gamepad.user_of(bind) {
                 return taken(toast, action);
             }
-            input.fast_forward_button.0 = Some(bind);
+            let other = if prompt.reset_pointer { input.fast_forward_button.0 } else { input.reset_pointer_button.0 };
+            if other == Some(bind) {
+                page::show_toast(toast, "That button does the other one of fast-forward and the pointer's reset: choose another", now);
+                return;
+            }
+            if prompt.reset_pointer {
+                input.reset_pointer_button.0 = Some(bind);
+            } else {
+                input.fast_forward_button.0 = Some(bind);
+            }
         }
     }
     *capture = None;
@@ -677,6 +710,8 @@ pub fn draw_capture(capture: &mut Option<Capture>, ctx: &egui::Context, cx: &Cx,
     };
     let title = if prompt.fast_forward {
         "Binding: Fast-forward".to_string()
+    } else if prompt.reset_pointer {
+        "Binding: Reset the pointer".to_string()
     } else {
         format!("Binding: {}", prompt.action.does())
     };
@@ -771,7 +806,16 @@ impl Pages<'_> {
             armed: false,
             fresh: true,
             fast_forward: false,
+            reset_pointer: false,
         });
+    }
+
+    /// Opens the prompt that takes a key or button for the pointer's reset.
+    pub fn start_reset_pointer_capture(&mut self, kind: CaptureKind, now: f64) {
+        self.start_capture(kind, Action::A, Slot::Main, now);
+        if let Some(capture) = self.capture.as_mut() {
+            capture.reset_pointer = true;
+        }
     }
 
     /// Opens the prompt that takes a key or button for fast-forward.
@@ -815,6 +859,7 @@ impl Pages<'_> {
             }
             // Everything but whether VR is on.
             Tab::Vr => self.settings.vr = self.settings.vr.reset(),
+            Tab::Archipelago => {}
         }
     }
 
@@ -1960,6 +2005,7 @@ impl Pages<'_> {
             right_stick,
         );
         page::switch_row(ui, cx, rows, "Invert stick pointer up and down", "invert_pointer", &mut input.invert_pointer);
+        page::switch_row(ui, cx, rows, "Camera stick as D-pad", "stick_dpad", &mut input.stick_dpad);
         page::slider_row(
             ui,
             cx,
@@ -1970,6 +2016,14 @@ impl Pages<'_> {
             (0.05, 0.95, 0.01, 0.05),
             percent,
             true,
+        );
+        self.special_input(ui, cx, rows, host, CaptureKind::Keyboard, true);
+        self.special_input(ui, cx, rows, host, CaptureKind::Gamepad, true);
+        rows.note(
+            ui,
+            cx,
+            "The camera stick as D-pad presses the D-pad (the camera) with the right stick instead of moving the pointer. The reset puts the pointer back in the middle (the right stick's click does as well, unless it is bound).",
+            color::FAINT,
         );
 
         if wide {
@@ -2075,7 +2129,7 @@ impl Pages<'_> {
                 color::TEXT,
             );
             let listening = match &*self.capture {
-                Some(c) if c.action == action && !c.fast_forward => Some((c.kind, c.slot)),
+                Some(c) if c.action == action && !c.fast_forward && !c.reset_pointer => Some((c.kind, c.slot)),
                 _ => None,
             };
             let pressed = keys.is_some_and(|k| k.select);
@@ -2914,7 +2968,7 @@ pub fn settings_screen(
     let s = cx.s;
     let panel = l.panel;
     widgets::panel(ui, cx, panel);
-    widgets::panel_title(ui, cx, panel, screen.tab.label());
+    widgets::panel_title(ui, cx, panel, if *screen.tab == Tab::Archipelago { "FaceShip Archipelago Launcher" } else { screen.tab.label() });
     page::saved_mark(ui, cx, panel, screen.saved_at);
 
     let content = page::panel_content(panel, s);
@@ -2938,6 +2992,7 @@ pub fn settings_screen(
             Tab::Audio => pages.audio(ui, cx, rows, host),
             Tab::Controls => pages.controls(ui, cx, rows, host),
             Tab::Game => pages.game(ui, cx, rows, host),
+            Tab::Archipelago => pages.archipelago(ui, cx, rows),
             Tab::Vr => page::vr_page(
                 ui,
                 cx,
@@ -2952,7 +3007,7 @@ pub fn settings_screen(
                 },
             ),
         }
-        if page::reset_row(ui, cx, rows) {
+        if tab != Tab::Archipelago && page::reset_row(ui, cx, rows) {
             pages.reset(tab, host);
         }
     });
@@ -3072,7 +3127,7 @@ mod tests {
     }
 
     fn prompt_for(kind: CaptureKind, action: Action, slot: Slot, started: f64) -> Option<Capture> {
-        Some(Capture { kind, action, slot, started, armed: false, fresh: true, fast_forward: false })
+        Some(Capture { kind, action, slot, started, armed: false, fresh: true, fast_forward: false, reset_pointer: false })
     }
 
     #[test]

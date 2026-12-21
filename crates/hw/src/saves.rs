@@ -11,7 +11,8 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// What the names of these backups start with; the date and time follow, then `.bin`.
@@ -20,6 +21,29 @@ pub const PREFIX: &str = "playing-";
 pub const KEPT: usize = 10;
 /// Within a run, the save is backed up again when the last backup is this old.
 const AGAIN_AFTER: Duration = Duration::from_secs(3600);
+
+/// What runs once, before the game first touches the folder of its save (see [`set_gate`]).
+type Gate = Box<dyn Fn(&Path) -> bool + Send + Sync>;
+
+static GATE: OnceLock<Gate> = OnceLock::new();
+static GATE_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Sets what runs, once, with the folder of the game's save (`.../data`), just before the game's first access to anything in it
+/// (a listing, a file, its attributes): FaceShip Archipelago puts there the save of the multiworld it is connected to. The game
+/// waits for it, so it must not take long.
+/// The gate returns `true` once it is done (it is then not run again), `false` to be tried again at the next access.
+pub fn set_gate(gate: impl Fn(&Path) -> bool + Send + Sync + 'static) {
+    let _ = GATE.set(Box::new(gate));
+}
+
+/// Runs the gate, if one is set and it has not run yet (until the gate says it is done).
+pub fn run_gate(data_dir: &Path) {
+    if let Some(gate) = GATE.get() {
+        if !GATE_DONE.load(AtomicOrdering::Relaxed) && gate(data_dir) {
+            GATE_DONE.store(true, AtomicOrdering::Relaxed);
+        }
+    }
+}
 
 pub struct SaveBackups {
     /// The folder the backups go in.
@@ -137,7 +161,7 @@ pub(crate) fn prune_oldest(dir: &Path, kept: usize, ours: fn(&str) -> bool) {
 
 /// The date and time now on the player's own clock, as the backups' names have it:
 /// `YYYYMMDD-HHMMSS`, as the launcher writes its own.
-fn stamp_now() -> String {
+pub fn stamp_now() -> String {
     let (year, month, day, hour, minute, second) = local_time();
     format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
 }

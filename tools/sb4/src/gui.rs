@@ -749,9 +749,9 @@ impl Setup {
                     ui.label(RichText::new(format!("Set up in {}.", clock(finished.took))).color(DIM));
                 }
                 let later = if cfg!(windows) && self.shortcuts {
-                    "To play later, use the Starship shortcut on your desktop or in the Start menu.".to_string()
+                    "To play later, use the FaceShip Archipelago Launcher shortcut on your desktop or in the Start menu.".to_string()
                 } else if cfg!(target_os = "linux") {
-                    "To play later, start Starship Launcher from your app menu.".to_string()
+                    "To play later, start FaceShip Archipelago Launcher from your app menu.".to_string()
                 } else {
                     match &finished.root {
                         Some(root) => format!("To play later, start {}.", setup::launcher_path(root).display()),

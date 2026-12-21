@@ -973,7 +973,7 @@ fn desktop(root: &Path, no_desktop: bool) {
     let entries = [
         desktop::Entry {
             id: "sb4-launcher",
-            name: "Starship Launcher",
+            name: "FaceShip Archipelago Launcher",
             comment: "Settings, game files and Play",
             program: &launcher,
             icon: &launcher_icon,
@@ -986,7 +986,7 @@ fn desktop(root: &Path, no_desktop: bool) {
             for file in files {
                 println!("wrote {}", file.display());
             }
-            println!("The launcher is in your desktop's app menu as Starship Launcher.");
+            println!("The launcher is in your desktop's app menu as FaceShip Archipelago Launcher.");
         }
         Err(e) => println!("note: {e}; start the launcher from target/release/sb4-launcher"),
     }

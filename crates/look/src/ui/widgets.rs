@@ -193,6 +193,46 @@ fn field(ui: &Ui, cx: &Cx, rect: Rect, hot: bool, alpha: f32) {
         .game_box(ui.painter(), rect, faded(cx.field_style(hot), alpha));
 }
 
+/// A line of text (or, with `lines`, several) the player types, on the game's name plate over `rect`. `focus` puts the keys in it (a row's Enter); the pointer
+/// does by a click. Returns whether the text changed.
+#[allow(clippy::too_many_arguments)]
+pub fn text_field(ui: &Ui, cx: &Cx, rect: Rect, id: Id, value: &mut String, hint: &str, secret: bool, focus: bool, lines: bool) -> bool {
+    let ctx = ui.ctx();
+    let had = ctx.memory(|m| m.has_focus(id));
+    field(ui, cx, rect, had, 1.0);
+    if focus {
+        // A field of several lines keeps the keys on Enter (a new line); Escape or a click elsewhere lets go.
+        if had && lines {
+        } else if had {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        } else {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+    let inner = rect.shrink2(vec2(10.0 * cx.s, 3.0 * cx.s));
+    let clip = ui.clip_rect();
+    let mut changed = false;
+    egui::Area::new(id.with("area")).order(egui::Order::Foreground).fixed_pos(inner.min).constrain(false).show(ctx, |ui| {
+        ui.set_clip_rect(clip);
+        ui.set_width(inner.width());
+        ui.set_height(inner.height());
+        ui.visuals_mut().selection.bg_fill = fade(color::CHOSEN, 0.5);
+        let size = 15.0 * cx.s;
+        let hint = egui::RichText::new(hint).size(size).color(fade(color::TEXT, 0.35));
+        let edit = if lines { egui::TextEdit::multiline(value).desired_rows(1) } else { egui::TextEdit::singleline(value) }
+            .id(id)
+            .font(egui::FontId::proportional(size))
+            .text_color(color::TEXT)
+            .hint_text(hint)
+            .password(secret)
+            .frame(false)
+            .vertical_align(if lines { egui::Align::Min } else { egui::Align::Center })
+            .desired_width(inner.width());
+        changed = ui.add_sized(inner.size(), edit).changed();
+    });
+    changed
+}
+
 /// The mark on a row the keyboard or gamepad is on: a light name plate with its outline in
 /// orange round it.
 pub fn focus_band(ui: &Ui, cx: &Cx, rect: Rect) {

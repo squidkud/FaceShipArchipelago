@@ -24,3 +24,5 @@ common-key.bin
 /sdl
 /tools/hd-pack/target
 texture-dump/
+__pycache__/
+*.pyc

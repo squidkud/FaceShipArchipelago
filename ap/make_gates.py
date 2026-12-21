@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Reads the star barriers of the world maps from the disc and writes the APWorld's `gates.json`.
+
+    python ap/make_gates.py <folder of ObjectData> apworld/super_mario_galaxy_2/gates.json
+
+Each world map (`ObjectData/WorldMap0<n>.arc`) is a graph of points (`PointLink.bcsv`, plus the earthen pipes of `PointParts.bcsv`)
+with a galaxy on some points (`Galaxy.bcsv`) and a barrier (`StarCheckPoint`: the Power Stars it asks) on others. The file keeps:
+  - `order`: the barriers, as [world, index in the world], in the order of the numbers of `vanilla`;
+  - `vanilla`: what each barrier asks in the game;
+  - `needs`: for each galaxy, the barriers that are on every road to it from where the world is entered.
+Only these numbers and the links between barriers and galaxies are kept, no other data of the disc.
+"""
+import collections
+import json
+import struct
+import sys
+from pathlib import Path
+
+
+def yaz0(d):
+    if d[:4] != b"Yaz0":
+        return d
+    size = struct.unpack(">I", d[4:8])[0]
+    out, p = bytearray(), 16
+    while len(out) < size:
+        code = d[p]
+        p += 1
+        for i in range(8):
+            if len(out) >= size:
+                break
+            if code & (0x80 >> i):
+                out.append(d[p])
+                p += 1
+            else:
+                b1, b2 = d[p], d[p + 1]
+                p += 2
+                n, dist = b1 >> 4, ((b1 & 15) << 8 | b2) + 1
+                if n == 0:
+                    n = d[p] + 0x12
+                    p += 1
+                else:
+                    n += 2
+                for _ in range(n):
+                    out.append(out[-dist])
+    return bytes(out)
+
+
+def rarc(path):
+    d = yaz0(path.read_bytes())
+    assert d[:4] == b"RARC", path
+    base = 0x20
+    _, _, nfiles, fofs, _, strofs = struct.unpack(">IIIIII", d[0x20:0x38])
+    fdata = struct.unpack(">I", d[12:16])[0] + 0x20
+    sofs, out = base + strofs, {}
+    for i in range(nfiles):
+        o = base + fofs + i * 0x14
+        _, _, _, nameoff, dstart, size = struct.unpack(">HHHHII", d[o:o + 16])
+        name = d[sofs + nameoff:d.index(b"\0", sofs + nameoff)].decode("latin1")
+        if name not in (".", ".."):
+            out[name] = d[fdata + dstart:fdata + dstart + size]
+    return out
+
+
+def name_hash(name):
+    v = 0
+    for c in name.encode("shift_jis"):
+        v = (v * 31 + c) & 0xFFFFFFFF
+    return v
+
+
+def bcsv(d, names):
+    n, fc, doff, esz = struct.unpack(">IIII", d[:16])
+    wanted = {name_hash(x): x for x in names}
+    fields = [struct.unpack(">IIHBB", d[16 + i * 12:28 + i * 12]) for i in range(fc)]
+    rows = []
+    for r in range(n):
+        base, row = doff + r * esz, {}
+        for h, mask, off, sh, typ in fields:
+            if h not in wanted:
+                continue
+            if typ in (0, 3):
+                v = (struct.unpack(">I", d[base + off:base + off + 4])[0] & mask) >> sh
+            elif typ == 6:
+                so = struct.unpack(">I", d[base + off:base + off + 4])[0]
+                s0 = doff + n * esz
+                v = d[s0 + so:d.index(b"\0", s0 + so)].decode("shift_jis", "replace")
+            elif typ == 1:
+                v = d[base + off:base + off + 32].split(b"\0")[0].decode("shift_jis", "replace")
+            else:
+                continue
+            row[wanted[h]] = v
+        rows.append(row)
+    return rows
+
+
+def galaxy_point(galaxy_table, row):
+    # the point of a galaxy: the column whose name is not known to us, found by its hash (a counted index)
+    return row["Point"]
+
+
+def main():
+    if len(sys.argv) != 3:
+        print(__doc__)
+        return 2
+    folder, out = Path(sys.argv[1]), Path(sys.argv[2])
+    order, vanilla, needs = [], [], {}
+    for world in range(1, 8):
+        files = rarc(folder / f"WorldMap0{world}.arc")
+        links = bcsv(files["PointLink.bcsv"], ["PointIndexA", "PointIndexB"])
+        parts = bcsv(files["PointParts.bcsv"], ["PartsTypeName", "PointIndex", "PartsIndex", "Param00"])
+        # the point of a galaxy is a column that the game's code names by its hash only
+        galaxies = bcsv(files["Galaxy.bcsv"], ["StageName", "PointIndexOfGalaxy"] ) if False else None
+        raw = files["Galaxy.bcsv"]
+        n, fc, doff, esz = struct.unpack(">IIII", raw[:16])
+        fields = {struct.unpack(">IIHBB", raw[16 + i * 12:28 + i * 12])[0]: struct.unpack(">IIHBB", raw[16 + i * 12:28 + i * 12]) for i in range(fc)}
+        _, _, poff, _, _ = fields[0x45FE346E]
+        s0 = doff + n * esz
+        galaxies = []
+        for r in range(n):
+            base = doff + r * esz
+            so = struct.unpack(">I", raw[base + fields[name_hash("StageName")][2]:base + fields[name_hash("StageName")][2] + 4])[0]
+            name = raw[s0 + so:raw.index(b"\0", s0 + so)].decode("ascii")
+            galaxies.append((name, struct.unpack(">I", raw[base + poff:base + poff + 4])[0]))
+        adj = collections.defaultdict(set)
+        for l in links:
+            adj[l["PointIndexA"]].add(l["PointIndexB"])
+            adj[l["PointIndexB"]].add(l["PointIndexA"])
+        for p in parts:
+            if p["PartsTypeName"] == "EarthenPipe":
+                adj[p["PointIndex"]].add(p["Param00"])
+                adj[p["Param00"]].add(p["PointIndex"])
+        gates = {p["PointIndex"]: (p["PartsIndex"], p["Param00"]) for p in parts if p["PartsTypeName"] == "StarCheckPoint"}
+        warps = {p["PointIndex"]: p["Param00"] for p in parts if p["PartsTypeName"] == "WorldWarpPoint"}
+        entry = ([pt for pt, to in warps.items() if to < world] or [0])[0]
+
+        def reach(removed):
+            seen, todo = {entry}, [entry]
+            while todo:
+                u = todo.pop()
+                for v in adj[u]:
+                    if v not in seen and v != removed:
+                        seen.add(v)
+                        todo.append(v)
+            return seen
+
+        first = len(order)
+        for point, (index, need) in sorted(gates.items(), key=lambda kv: kv[1][0]):
+            order.append([world, index])
+            vanilla.append(need)
+        ids = {point: first + i for i, (point, _) in enumerate(sorted(gates.items(), key=lambda kv: kv[1][0]))}
+        for name, point in galaxies:
+            needs[name] = sorted(ids[g] for g in gates if point == g or point not in reach(g))
+    out.write_text(json.dumps({"order": order, "vanilla": vanilla, "needs": needs}, indent=1), encoding="utf-8")
+    print(f"{len(order)} barriers, {len(needs)} galaxies written to {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

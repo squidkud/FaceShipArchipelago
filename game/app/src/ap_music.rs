@@ -1,0 +1,66 @@
+//! The music that the music shuffle moves around: for each piece, its name and its sound id in the three families of the game
+//! (`BGM` sequences, `MBGM` multi-track, `STM` streams). Made from the game's `AudSoundId` list; the APWorld has the same names.
+
+/// `(name, BGM id, MBGM id, STM id)`.
+pub const PIECES: &[(&str, u32, u32, u32)] = &[
+    ("SMG2_GALAXY_02", 0x01000013, 0x01010002, 0x02000002),
+    ("SMG2_GALAXY_03", 0x01000018, 0x01010003, 0x02000003),
+    ("SMG2_GALAXY_04", 0x01000019, 0x01010004, 0x02000004),
+    ("SMG2_GALAXY_07", 0x0100001a, 0x01010005, 0x02000005),
+    ("SMG2_GALAXY_01", 0x01000021, 0x0101000b, 0x0200000b),
+    ("SMG2_GALAXY_05", 0x01000022, 0x0101000c, 0x0200000c),
+    ("SMG2_GALAXY_08", 0x01000023, 0x0101000d, 0x0200000d),
+    ("SMG2_GALAXY_09", 0x01000024, 0x0101000e, 0x0200000e),
+    ("SMG2_GALAXY_11", 0x01000025, 0x0101000f, 0x0200000f),
+    ("SMG2_GALAXY_12", 0x01000026, 0x01010010, 0x02000010),
+    ("SMG2_GALAXY_15", 0x01000027, 0x01010011, 0x02000011),
+    ("SMG2_GALAXY_18", 0x01000028, 0x01010012, 0x02000012),
+    ("SMG2_GALAXY_13", 0x0100002f, 0x01010015, 0x02000015),
+    ("SMG2_GALAXY_14", 0x01000030, 0x01010016, 0x02000016),
+    ("SMG2_GALAXY_16", 0x01000031, 0x01010017, 0x02000017),
+    ("SMG2_GALAXY_17", 0x01000032, 0x01010018, 0x02000018),
+    ("SMG2_GALAXY_19", 0x01000033, 0x01010019, 0x02000019),
+    ("SMG2_GALAXY_10", 0x01000035, 0x0101001b, 0x0200001b),
+    ("SMG2_GALAXY_06", 0x01000037, 0x0101001c, 0x0200001c),
+    ("SMG2_GALAXY_20", 0x0100003a, 0x0101001e, 0x0200001e),
+    ("SMG2_GALAXY_21", 0x0100003b, 0x0101001f, 0x0200001f),
+    ("SMG2_GALAXY_22", 0x01000047, 0x01010025, 0x02000025),
+    ("SMG2_GALAXY_25", 0x01000048, 0x01010026, 0x02000028),
+    ("SMG2_GALAXY_23", 0x0100004b, 0x01010027, 0x0200002d),
+    ("SMG2_GALAXY_26", 0x01000056, 0x01010031, 0x02000037),
+    ("SMG2_GALAXY_27", 0x01000058, 0x01010033, 0x02000039),
+    ("SMG2_GALAXY_28", 0x0100005c, 0x01010036, 0x0200003c),
+    ("SMG2_GALAXY_29", 0x01000063, 0x0101003d, 0x02000044),
+    ("SMG2_GALAXY_30", 0x01000068, 0x01010042, 0x0200004b),
+    ("SMG2_GALAXY31", 0x01000072, 0x01010045, 0x02000054),
+    ("SMG2_GALAXY_32", 0x01000078, 0x0101004a, 0x0200005a),
+    ("SMG_GALAXY_01", 0x01000064, 0x0101003e, 0x02000045),
+    ("SMG_GALAXY_14", 0x01000065, 0x0101003f, 0x02000046),
+    ("SMG_GALAXY_28", 0x01000066, 0x01010040, 0x02000047),
+    ("SMG2_WORLDMAP_05", 0x0100005b, 0x01010035, 0x0200003b),
+    ("SMG2_WORLDMAP_06", 0x0100005d, 0x01010037, 0x0200003d),
+    ("SMG2_WORLDMAP_00", 0x01000060, 0x0101003a, 0x02000040),
+    ("SMG2_WORLDMAP_03", 0x01000061, 0x0101003b, 0x02000041),
+    ("SMG2_WORLDMAP_04", 0x01000062, 0x0101003c, 0x02000042),
+    ("SMG2_WORLDMAP_07", 0x01000067, 0x01010041, 0x0200004a),
+    ("SMG2_WORLDMAP_08", 0x01000074, 0x01010047, 0x02000056),
+    ("SMG2_MARIO_SHIP01", 0x01000073, 0x01010046, 0x02000055),
+    ("SMG2_MARIO_SHIP02", 0x01000076, 0x01010048, 0x02000058),
+    ("SMG2_MARIO_SHIP03", 0x01000077, 0x01010049, 0x02000059),
+    ("TITLE", 0x01000045, 0x01010023, 0x02000024),
+];
+
+/// The piece a sound id belongs to (its index in `PIECES`) and the family of the id (0 BGM, 1 MBGM, 2 STM).
+pub fn piece_of(id: u32) -> Option<(usize, usize)> {
+    PIECES.iter().enumerate().find_map(|(i, p)| [p.1, p.2, p.3].iter().position(|x| *x == id).map(|f| (i, f)))
+}
+
+/// The id of a piece in a family.
+pub fn id_of(piece: usize, family: usize) -> u32 {
+    let p = PIECES[piece];
+    [p.1, p.2, p.3][family]
+}
+
+pub fn index_of(name: &str) -> Option<usize> {
+    PIECES.iter().position(|p| p.0 == name)
+}

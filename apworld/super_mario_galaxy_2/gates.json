@@ -1,0 +1,174 @@
+{
+ "order": [
+  [
+   1,
+   0
+  ],
+  [
+   1,
+   1
+  ],
+  [
+   2,
+   0
+  ],
+  [
+   3,
+   0
+  ],
+  [
+   4,
+   0
+  ],
+  [
+   5,
+   0
+  ],
+  [
+   6,
+   0
+  ],
+  [
+   6,
+   1
+  ],
+  [
+   6,
+   2
+  ],
+  [
+   7,
+   0
+  ],
+  [
+   7,
+   1
+  ],
+  [
+   7,
+   2
+  ],
+  [
+   7,
+   3
+  ],
+  [
+   7,
+   4
+  ]
+ ],
+ "vanilla": [
+  3,
+  7,
+  16,
+  28,
+  40,
+  55,
+  60,
+  65,
+  70,
+  75,
+  80,
+  90,
+  100,
+  110
+ ],
+ "needs": {
+  "YosshiHomeGalaxy": [],
+  "VsKoopaJrLv1Galaxy": [
+   0,
+   1
+  ],
+  "IslandFleetGalaxy": [],
+  "RedBlueExGalaxy": [
+   0
+  ],
+  "MokumokuValleyGalaxy": [
+   0
+  ],
+  "DigMineGalaxy": [
+   0
+  ],
+  "AbekobeGalaxy": [
+   0
+  ],
+  "HomeCenterGalaxy": [],
+  "BigWaterFallGalaxy": [],
+  "GoroRockGalaxy": [],
+  "JungleGliderGalaxy": [],
+  "StarCreekGalaxy": [],
+  "FlowerHighlandGalaxy": [],
+  "VsKoopaLv1Galaxy": [
+   2
+  ],
+  "BigTree2Galaxy": [],
+  "GhostConveyorGalaxy": [],
+  "TimerSwitchingPlatformGalaxy": [],
+  "CloudGardenGalaxy": [],
+  "WhiteSnowGalaxy": [],
+  "TamakoroPlanetGalaxy": [],
+  "KoopaJrLv2Galaxy": [
+   3
+  ],
+  "BigGalaxy": [],
+  "MysteryCandyGalaxy": [],
+  "OmoteuLandGalaxy": [],
+  "HoneyBeeVillageGalaxy": [],
+  "TropicalResortGalaxy": [],
+  "WanwanFactoryGalaxy": [],
+  "VsKoopaGravityGalaxy": [
+   4
+  ],
+  "ThunderFleetGalaxy": [],
+  "ChallengeGliderGalaxy": [],
+  "TeresaLabyrinthGalaxy": [],
+  "QuicksandGalaxy": [],
+  "ChaosGravityGalaxy": [],
+  "KachikochiLavaGalaxy": [],
+  "VsKoopaJrLv3Galaxy": [
+   5
+  ],
+  "MemoryRoadGalaxy": [],
+  "TwisterTowerGalaxy": [],
+  "AncientExcavationGalaxy": [],
+  "LongForCastleGalaxy": [],
+  "MagicGalaxy": [],
+  "UnderGroundDangeonGalaxy": [],
+  "VsKoopaLv3Galaxy": [
+   8
+  ],
+  "SwitchMoveBlockGalaxy": [
+   9,
+   10,
+   11,
+   12,
+   13
+  ],
+  "TamakoroSliderGalaxy": [
+   9
+  ],
+  "SecretAthleticGalaxy": [
+   9,
+   10
+  ],
+  "MadnessOnimasuGalaxy": [
+   9,
+   10,
+   11
+  ],
+  "MarioOnMarioGalaxy": [],
+  "KingOfKingsGalaxy": [
+   9,
+   10,
+   11,
+   12
+  ],
+  "DimensionBigCastleGalaxy": [
+   9,
+   10,
+   11,
+   12,
+   13
+  ]
+ }
+}

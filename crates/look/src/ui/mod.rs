@@ -130,8 +130,13 @@ impl NavInput {
     /// Reads the arrow keys, Enter (or Space) and Escape (or Backspace) from egui, and the
     /// gamepad's moves.
     pub fn read(ctx: &egui::Context, pad: &[Nav]) -> NavInput {
+        // With the keys in a text field, they are the field's: only Enter (done with it) is the menu's.
+        let typing = ctx.wants_keyboard_input();
         let mut nav = ctx.input(|i| {
             use egui::Key;
+            if typing {
+                return NavInput { select: i.key_pressed(Key::Enter), ..NavInput::default() };
+            }
             NavInput {
                 up: i.key_pressed(Key::ArrowUp),
                 down: i.key_pressed(Key::ArrowDown),

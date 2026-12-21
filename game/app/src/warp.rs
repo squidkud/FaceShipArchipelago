@@ -44,6 +44,8 @@ struct Request {
     scenario: u32,
     /// Not before this many main loop frames.
     not_before: u64,
+    /// From wherever Mario is (the warp board), not only from the Starship once it has settled.
+    anywhere: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,7 +102,20 @@ const SHIP_SETTLE_FRAMES: u64 = 240;
 /// `--stage`: the galaxy's name (a folder of the game's `StageData`) and scenario, from the main loop frame `not_before` on.
 pub fn request(stage: &str, scenario: u32, not_before: u64) {
     ACTIVE.store(true, Ordering::Relaxed);
-    STATE.lock().unwrap().request = Some(Request { stage: stage.to_string(), scenario, not_before });
+    STATE.lock().unwrap().request = Some(Request { stage: stage.to_string(), scenario, not_before, anywhere: false });
+}
+
+/// The warp board's choice: the galaxy and scenario are asked for at once, from wherever Mario is.
+pub static RAW: AtomicBool = AtomicBool::new(false);
+
+pub fn go(stage: &str, scenario: u32) {
+    RAW.store(true, Ordering::Relaxed);
+    ACTIVE.store(true, Ordering::Relaxed);
+    let mut state = STATE.lock().unwrap();
+    state.request = Some(Request { stage: stage.to_string(), scenario, not_before: 0, anywhere: true });
+    state.step = Step::WaitForShip;
+    state.on_ship = 0;
+    state.since_request = 0;
 }
 
 /// Whether the galaxy exists on the disc and has that scenario: its `StageData` folder holds a scenario archive (Yaz0
@@ -150,7 +165,10 @@ fn call(c: &mut Cpu, f: fn(&mut Cpu), r3: u32, r4: u32) -> u32 {
 /// The main loop's frame: the game's own, then what the options ask for when due.
 #[unsafe(no_mangle)]
 pub fn hle_frame_loop(c: &mut Cpu) {
+    let this = c.r[3];
     orig_fn_804b6a70(c);
+    crate::archipelago::on_frame(c);
+    crate::archipelago::fast_demo(c, this);
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
@@ -171,7 +189,7 @@ pub fn hle_frame_loop(c: &mut Cpu) {
 /// Whether the scene has a Mario that can be moved. While one scene makes way for the next (a life lost, a galaxy left) the
 /// holder still names the last scene's, whose memory is gone or used for something else: his class's function table and the
 /// part that moves him say whether he is whole.
-fn mario_is_there(c: &mut Cpu) -> bool {
+pub(crate) fn mario_is_there(c: &mut Cpu) -> bool {
     let controller = call(c, fn_80056540, 0, 0);
     if call(c, fn_804baf60, controller, 0) != 0 {
         return false;
@@ -209,13 +227,14 @@ fn place_and_trace(c: &mut Cpu, state: &mut State, shown: u64) {
 /// The walk to the galaxy: wait for the Starship, ask for the galaxy, then answer its scenario select.
 fn request_step(c: &mut Cpu, state: &mut State) {
     let Some(request) = state.request.as_ref() else { return };
-    let (stage, scenario, not_before) = (request.stage.clone(), request.scenario, request.not_before);
+    let (stage, scenario, not_before, anywhere) = (request.stage.clone(), request.scenario, request.not_before, request.anywhere);
     let controller = call(c, fn_80056540, 0, 0);
     match state.step {
         Step::WaitForShip => {
             let on_ship = call(c, fn_80056a20, 0, 0) != 0 && call(c, fn_804baf60, controller, 0) == 0;
             state.on_ship = if on_ship { state.on_ship + 1 } else { 0 };
-            if state.on_ship >= SHIP_SETTLE_FRAMES && state.frames >= not_before {
+            let free = anywhere && call(c, fn_804baf60, controller, 0) == 0;
+            if (free || state.on_ship >= SHIP_SETTLE_FRAMES) && state.frames >= not_before {
                 // The name goes onto the stack under the frame; the game copies it.
                 let name = c.r[1] + 64;
                 c.mem.write_bytes(name, stage.as_bytes());

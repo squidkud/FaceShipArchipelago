@@ -252,3 +252,34 @@ mod tests {
         assert_eq!(Language::ALL.map(Language::folder), ["UsEnglish", "UsFrench", "UsSpanish"]);
     }
 }
+
+/// The `[archipelago]` table: the multiworld room to join, which the launcher's Archipelago page edits. All three empty: the game
+/// is the plain game (unless an `archipelago.toml` beside the settings file names a room).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArchipelagoSettings {
+    /// `archipelago.gg:38281`, `localhost`, `ws://host:port` or `wss://host:port`.
+    pub server: String,
+    /// The slot's name, as in the player's YAML.
+    pub slot: String,
+    /// The room's password, if it has one.
+    pub password: String,
+    /// For development: more lines of `archipelago.toml` (`debug_ship = false`), one option a line. They come after the file's own.
+    pub options: String,
+}
+
+impl ArchipelagoSettings {
+    /// Takes out what cannot be in a one-line value (the lines of `archipelago.toml` are read one by one), and the spaces round it.
+    pub fn sanitize(&mut self) {
+        for value in [&mut self.server, &mut self.slot, &mut self.password] {
+            *value = value.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
+        }
+        // Lines, as typed: only the other control characters go.
+        self.options = self.options.replace("\r\n", "\n").chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+    }
+
+    /// Whether there is a room to join.
+    pub fn is_set(&self) -> bool {
+        !self.server.is_empty() && !self.slot.is_empty()
+    }
+}

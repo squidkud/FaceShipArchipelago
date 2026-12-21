@@ -1,0 +1,13 @@
+[package]
+name = "ap-dump"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Writes the tables of the player's own disc that FaceShip Archipelago needs (which stars each galaxy has, what opens what) as one JSON file"
+
+[dependencies]
+sb4-formats = { path = "../../crates/formats" }
+serde_json = "1"
+
+[dev-dependencies]
+sb4-formats = { path = "../../crates/formats", features = ["test-support"] }

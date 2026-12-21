@@ -345,7 +345,23 @@ impl Installed {
     }
 }
 
+/// Where this fork's updates come from.
+pub const UPDATE_REPO: &str = "https://github.com/squidkud/FaceShipArchipelago.git";
+
+/// Whether an `origin` address is the original FaceShip project, whose copies are moved to [`UPDATE_REPO`].
+fn is_original_project(url: &str) -> bool {
+    let url = url.trim().to_ascii_lowercase();
+    let url = url.trim_end_matches('/').trim_end_matches(".git");
+    url.ends_with("github.com/tangerineturtle1/faceship") || url.ends_with("github.com:tangerineturtle1/faceship")
+}
+
 pub fn installed(git: &Git) -> Result<Installed, UpdateError> {
+    let origin = git.run(&["remote", "get-url", "origin"])?;
+    // A copy cloned from the original project follows this fork from now on (the history is the
+    // original's, with this fork's changes on top, so the update goes on as usual).
+    if origin.code == 0 && is_original_project(&origin.out) {
+        git.ok(&["remote", "set-url", "origin", UPDATE_REPO])?;
+    }
     let origin = git.run(&["remote", "get-url", "origin"])?;
     match origin.code {
         0 => {}
@@ -915,5 +931,19 @@ mod tests {
         assert!(go_back_to(&git, &first).is_err());
         assert_eq!(std::fs::read_to_string(f.clone.join("file.txt")).unwrap().replace("\r\n", "\n"), "edited\n");
         assert_eq!(git_in(&f.clone, &["rev-parse", "HEAD"]), second);
+    }
+}
+
+#[cfg(test)]
+mod original_project_tests {
+    use super::is_original_project;
+
+    #[test]
+    fn only_the_original_project_is_moved() {
+        assert!(is_original_project("https://github.com/tangerineturtle1/Faceship.git\n"));
+        assert!(is_original_project("https://github.com/tangerineturtle1/Faceship"));
+        assert!(is_original_project("git@github.com:tangerineturtle1/Faceship.git"));
+        assert!(!is_original_project("https://github.com/squidkud/FaceShipArchipelago.git"));
+        assert!(!is_original_project("/tmp/some/bare/origin"));
     }
 }

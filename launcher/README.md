@@ -1,4 +1,4 @@
-# Starship Launcher
+# FaceShip Archipelago Launcher
 
 The launcher for **Starship**, the PC recompilation of SB4E01. It picks the game files, edits
 every setting the runtime reads, rebinds controls, plays the game's music, and starts the game.
@@ -106,7 +106,7 @@ launcher starts, decoded in memory, and never copied or cached.
 | Arrows and music notes | The message font's own characters |
 | Key hints | The game's button picture font (`PictureFont.brfnt` in the same archive). For an Xbox pad, a PlayStation pad, the keyboard or VR hand controllers they are built in code on that font's own buttons, lettered with the message font (`crates/look/src/prompts.rs`): the one thing drawn rather than read, by decision, and still not stored anywhere |
 | Title logo | The title layout (`LayoutData/TitleLogo.arc`): each picture placed where the layout file puts it |
-| Ship beside "Starship Launcher", window and taskbar icon | The game's picture of the player's ship from its credits (`ObjectData/StaffRollDecorateFaceShip.arc`); without it the icon is the squarest solid picture of the title logo, and the title strip shows the name alone |
+| Ship beside "FaceShip Archipelago Launcher", window and taskbar icon | The game's picture of the player's ship from its credits (`ObjectData/StaffRollDecorateFaceShip.arc`); without it the icon is the squarest solid picture of the title logo, and the title strip shows the name alone |
 | Main backdrop | The world map skies of Worlds 1 to 6 and World S (`LayoutData/ResultMapBG.arc`), enlarged smoothly with a slow pan of its own (it does not follow the pointer); every 10 s another one, picked at random, fades in |
 | Star field and glow over the skies | The title-screen sky model (`ObjectData/BeyondTitleSky.arc`) |
 | Panels, dialogs, open drop-down lists, the stick rings | The system window (`LayoutData/SysInfoWindow.arc`, `MySysInfoWindow.tpl`): its white ring round a teal inside, over the same shape as a shadow. A panel has a white sheet across the middle, as the game's "Select an icon" window does; a dialog is the window all teal; an open drop-down list is a white sheet in a teal ring |

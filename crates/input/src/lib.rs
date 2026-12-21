@@ -424,6 +424,18 @@ fn map(settings: &InputSettings, desk: &Desk, pad: Option<&Pad>) -> Remote {
         }
     }
     remote.shake = key(Action::Shake) > 0.5 || padv(Action::Shake) >= settings.trigger_threshold;
+    // The camera stick as the D-pad: pushed far enough, its dominant direction is the D-pad's.
+    if let Some(pad) = pad.filter(|_| settings.stick_dpad) {
+        let [x, y] = deadzone(pad.stick(false), settings.pointer_deadzone);
+        if x * x + y * y >= settings.trigger_threshold * settings.trigger_threshold {
+            remote.buttons |= match (x.abs() >= y.abs(), x > 0.0, y > 0.0) {
+                (true, true, _) => button::RIGHT,
+                (true, false, _) => button::LEFT,
+                (false, _, true) => button::UP,
+                (false, _, false) => button::DOWN,
+            };
+        }
+    }
 
     let keys = [key(Action::StickRight) - key(Action::StickLeft), key(Action::StickUp) - key(Action::StickDown)];
     let keys = clamp_unit(keys);
@@ -581,6 +593,11 @@ struct Host {
     rumbling_second: bool,
     /// A menu of the PC port's is open: the game is told nothing is held.
     menu_open: bool,
+    /// When the menu last asked where the gamepad points, and whether the last answer was the gamepad's pointer.
+    menu_last: Option<Instant>,
+    pad_pointed: bool,
+    /// What the game was last given: where the remote pointed and the buttons held.
+    last_given: (Option<[f32; 2]>, u32),
     last_sample: Option<Instant>,
     #[cfg(not(test))]
     pads: Option<Pads>,
@@ -617,6 +634,9 @@ impl Host {
             rumbling: false,
             rumbling_second: false,
             menu_open: false,
+            menu_last: None,
+            pad_pointed: false,
+            last_given: (None, 0),
             last_sample: None,
             #[cfg(not(test))]
             pads: None,
@@ -814,6 +834,7 @@ impl Host {
         }
         remote.pointer = self.point(pad.as_ref(), felt, dt);
         remote.lean = felt.up.filter(|_| self.settings.motion_tilt).map(motion::lean);
+        self.last_given = (remote.pointer, remote.buttons);
         vr.map_or(remote, |vr| join(remote, vr))
     }
 
@@ -831,12 +852,14 @@ impl Host {
         let mouse = self.desk.cursor.filter(|c| !mouse_is_second && c.iter().all(|v| (-1.0..=1.0).contains(v)));
         let keys = if mouse_is_second { self.pointer_keys() } else { [0.0, 0.0] };
         let speed = match pad.map(|p| p.stick(false)) {
+            // (With the stick given to the D-pad it does not move the pointer.)
+            Some(_) if keys == [0.0, 0.0] && self.settings.stick_dpad => [0.0, 0.0],
             Some(stick) if keys == [0.0, 0.0] => stick_pointer_speed(stick, self.settings.pointer_deadzone, self.aspect),
             _ => stick_pointer_speed(keys, 0.0, self.aspect),
         };
         let speed = if self.settings.invert_pointer { [speed[0], -speed[1]] } else { speed };
         let pushed = pad.is_some_and(|p| {
-            let [x, y] = p.stick(false);
+            let [x, y] = if self.settings.stick_dpad { [0.0, 0.0] } else { p.stick(false) };
             x * x + y * y > STICK_TAKES_POINTER * STICK_TAKES_POINTER
         });
         let moved_by_pad = self.moved_by_pad(felt);
@@ -867,6 +890,7 @@ impl Host {
                 self.pointing == Pointing::Stick
             }
         };
+        self.pad_pointed = stick;
         if !stick {
             return mouse;
         }
@@ -876,6 +900,12 @@ impl Host {
         self.stick_pointer[1] = (self.stick_pointer[1] + speed[1] * s + by[1]).clamp(-1.0, 1.0);
         // The right stick's click puts the pointer back in the middle, unless it is bound.
         if pad.is_some_and(|p| p.button(PadButton::RightThumb)) && !self.bound(GamepadBind::Button(PadButton::RightThumb)) {
+            self.stick_pointer = [0.0, 0.0];
+        }
+        // The input the player gave the pointer's reset.
+        let reset_key = keyboard_value(&self.desk, self.settings.reset_pointer_key.0, !mouse_is_second) > 0.5;
+        let reset_button = pad.is_some_and(|p| gamepad_value(p, self.settings.reset_pointer_button.0, &self.settings) >= self.settings.trigger_threshold);
+        if reset_key || reset_button {
             self.stick_pointer = [0.0, 0.0];
         }
         Some(self.stick_pointer)
@@ -1002,6 +1032,34 @@ impl Host {
         }
     }
 
+    /// The face button the player gave the game's `action` in this slot (the bumpers and triggers change the tracker's worlds, so they
+    /// are left out).
+    fn face_button(&self, action: Action, slot: sb4_settings::Slot) -> Option<PadButton> {
+        match self.settings.gamepad.slot(action, slot) {
+            Some(GamepadBind::Button(button @ (PadButton::South | PadButton::East | PadButton::West | PadButton::North))) => Some(button),
+            _ => None,
+        }
+    }
+
+    /// A menu's confirm and back buttons on the pad: the ones the player gave the game's A and B, so the menus answer to the same ones as
+    /// the game does (`South` and `East` when none is set). A button given to both has one role only: the one it is the main button of,
+    /// else the A's, so one press is never both.
+    fn menu_buttons(&self, pad: &Pad) -> (bool, bool) {
+        use sb4_settings::Slot::{Alt, Main};
+        let order = [(Action::A, Main, true), (Action::B, Main, false), (Action::A, Alt, true), (Action::B, Alt, false)];
+        let (mut accept, mut back): (Vec<PadButton>, Vec<PadButton>) = (Vec::new(), Vec::new());
+        for (action, slot, is_accept) in order {
+            let Some(button) = self.face_button(action, slot) else { continue };
+            if accept.contains(&button) || back.contains(&button) {
+                continue;
+            }
+            if is_accept { accept.push(button) } else { back.push(button) }
+        }
+        let accept_down = if accept.is_empty() { pad.button(PadButton::South) } else { accept.iter().any(|&b| pad.button(b)) };
+        let back_down = if back.is_empty() { pad.button(PadButton::East) && !accept.contains(&PadButton::East) } else { back.iter().any(|&b| pad.button(b)) };
+        (accept_down, back_down)
+    }
+
     fn nav(&mut self) -> Nav {
         if !self.focused || self.scripted_only {
             return Nav::default();
@@ -1023,8 +1081,8 @@ impl Host {
                 down: pad.button(PadButton::DPadDown),
                 left: pad.button(PadButton::DPadLeft),
                 right: pad.button(PadButton::DPadRight),
-                accept: pad.button(PadButton::South),
-                back: pad.button(PadButton::East),
+                accept: self.menu_buttons(&pad).0,
+                back: self.menu_buttons(&pad).1,
                 both_sticks: pad.button(PadButton::LeftThumb) && pad.button(PadButton::RightThumb),
             });
         }
@@ -1033,7 +1091,7 @@ impl Host {
 
     /// The gamepad input is bound: to an action, or to fast-forward.
     fn bound(&self, bind: GamepadBind) -> bool {
-        self.settings.gamepad.user_of(bind).is_some() || self.settings.fast_forward_button.0 == Some(bind)
+        self.settings.gamepad.user_of(bind).is_some() || self.settings.fast_forward_button.0 == Some(bind) || self.settings.reset_pointer_button.0 == Some(bind)
     }
 
     /// The game has started to hold still, or goes on again (a menu of the PC port's, the
@@ -1423,6 +1481,30 @@ pub fn hold_changed() {
 /// stays open, and would reach the game once it closed.
 pub fn menu_read() {
     with_host(Host::menu_read);
+}
+
+/// Where the gamepad points while a menu of the PC port's is open, as the game's pointer does (turning a pad that feels its turns,
+/// drawing on its touchpad, the right stick), in picture coordinates (x right, y down, -1 to 1). `None` while the mouse points, or
+/// there is no gamepad. The game reads nothing while the menu is open, so the menu takes the sensors' reads.
+pub fn menu_pad_pointer() -> Option<[f32; 2]> {
+    with_host(|h| {
+        if !h.focused || h.scripted_only || !h.menu_open {
+            return None;
+        }
+        let now = Instant::now();
+        let dt = h.menu_last.map_or(0.0, |t| (now - t).as_secs_f32().min(0.1));
+        h.menu_last = Some(now);
+        let pad = h.read_pad(true);
+        let felt = h.feel.read(h.motion.as_ref(), dt);
+        let at = h.point(pad.as_ref(), felt, dt);
+        at.filter(|_| h.pad_pointed)
+    })
+}
+
+/// What the game was last given by [`sample`]: where the first remote pointed (picture coordinates) and the buttons held (see
+/// [`button`]). For the PC port's own buttons drawn over the game's menus, which are worked by the same pointer.
+pub fn last_given() -> (Option<[f32; 2]>, u32) {
+    with_host(|h| h.last_given)
 }
 
 /// The bindings and options in use (see [`configure`]).

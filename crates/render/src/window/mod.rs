@@ -561,7 +561,8 @@ impl Menu {
     fn settle(&mut self, picture: bool) {
         // (A game started only for the HDR calibration goes on under it: its picture is what
         // the calibration is seen on.)
-        self.hold.menu = (self.menu.is_open() && picture && !self.only_calibration) || self.leaving;
+        // The Luma shop's board does not stop the game (its music goes on): it only takes the input.
+        self.hold.menu = (self.menu.is_open() && picture && !self.only_calibration && !sb4_look::shop::is_open()) || self.leaving;
         self.hold.focused = FOCUSED.with(|f| f.get());
         self.hold.in_background = self.settings.play.in_background;
         if let Some(held) = self.hold.settle() {
@@ -2097,6 +2098,10 @@ fn key_event(key: sb4_settings::Key, down: bool, repeat: bool) {
     // F2 opens and closes the settings menu (not when it repeats).
     if down && !repeat && key == sb4_settings::Key::F2 {
         with_app(|app| app.menu.toggle(app.vr.as_mut(), &app.renderer));
+    }
+    // F9 opens the warp board (development aid; only when `warp_menu` is on).
+    if down && !repeat && key == sb4_settings::Key::F9 {
+        sb4_look::warp::request_open();
     }
     // F3 steps the performance overlay through off, on and dev (not when it repeats).
     if down && !repeat && key == sb4_settings::Key::F3 {

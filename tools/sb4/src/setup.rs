@@ -266,9 +266,9 @@ pub fn run(args: &Args, alone: bool) -> AnyResult<()> {
     heading("Done");
     let launcher = launcher_path(&root);
     let later = if cfg!(windows) && shortcuts {
-        "the Starship shortcut on the desktop or in the Start menu, or "
+        "the FaceShip Archipelago Launcher shortcut on the desktop or in the Start menu, or "
     } else if cfg!(target_os = "linux") && !args.flags.contains_key("no-desktop") {
-        "Starship Launcher in the desktop's app menu, or "
+        "FaceShip Archipelago Launcher in the desktop's app menu, or "
     } else {
         ""
     };
@@ -1323,15 +1323,15 @@ fn add_shortcuts(root: &Path) {
     if !launcher.is_file() {
         return;
     }
-    // A shortcut named Starship that starts another copy (one put there by hand, say) is left as
+    // A shortcut named FaceShip Archipelago Launcher that starts another copy (one put there by hand, say) is left as
     // it is.
     let script = "$shell = New-Object -ComObject WScript.Shell; \
         foreach ($dir in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) { \
-        $path = Join-Path $dir 'Starship.lnk'; \
+        $path = Join-Path $dir 'FaceShip Archipelago Launcher.lnk'; \
         if ((Test-Path -LiteralPath $path) -and ($shell.CreateShortcut($path).TargetPath -ne $env:SB4_LAUNCHER)) { Write-Output \"kept $path\"; continue } \
         $link = $shell.CreateShortcut($path); \
         $link.TargetPath = $env:SB4_LAUNCHER; $link.WorkingDirectory = $env:SB4_ROOT; \
-        $link.IconLocation = $env:SB4_LAUNCHER + ',0'; $link.Description = 'Starship Launcher'; $link.Save(); \
+        $link.IconLocation = $env:SB4_LAUNCHER + ',0'; $link.Description = 'FaceShip Archipelago Launcher'; $link.Save(); \
         Write-Output \"made $path\" }";
     let output = command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])

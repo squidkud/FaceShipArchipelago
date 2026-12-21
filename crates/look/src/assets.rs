@@ -207,10 +207,12 @@ pub struct Kit {
     pub dot: Option<Image>,
     /// The Star Bit bank's up arrow, for lists that scroll.
     pub up_down: Option<Image>,
+    /// The Comet Medal of the HUD's medal counter (the multiworld's notices and tracker draw it).
+    pub comet_medal: Option<Image>,
 }
 
 impl Kit {
-    pub fn pieces(&self) -> [&Option<Image>; 24] {
+    pub fn pieces(&self) -> [&Option<Image>; 25] {
         [
             &self.button,
             &self.panel,
@@ -236,6 +238,7 @@ impl Kit {
             &self.balloon_outline,
             &self.dot,
             &self.up_down,
+            &self.comet_medal,
         ]
     }
 
@@ -251,6 +254,11 @@ pub struct ThemeAssets {
     pub title_font: Option<BitmapFont>,
     /// The game's font of button and item pictures (A and B buttons, stars, coins).
     pub icon_font: Option<BitmapFont>,
+    /// The game's font of the HUD's numbers (the star counter's digits and cross).
+    pub number_font: Option<BitmapFont>,
+    /// The star of the HUD's star counter, and its cross.
+    pub hud_star: Option<Image>,
+    pub hud_cross: Option<Image>,
     pub logo: Option<Logo>,
     /// Backdrop layers, back to front.
     pub backdrop: Vec<BackdropLayer>,
@@ -599,6 +607,7 @@ const KIT_CROSS: [&str; 2] = [
     "LayoutData/TiltGuidance.arc:timg/ImBatsu.tpl",
     "LayoutData/BallGuidance.arc:timg/ImBatsu.tpl",
 ];
+const KIT_COMET_MEDAL: [&str; 1] = ["LayoutData/CometMedalCounter.arc:timg/MyIconCometMedal.tpl"];
 const KIT_POWER_STAR: [&str; 1] = ["LayoutData/StarCounter.arc:timg/ImIconStar.tpl"];
 const KIT_SHIP: [&str; 1] =
     ["ObjectData/StaffRollDecorateFaceShip.arc:StaffRollDecorateFaceShip.bdl#1"];
@@ -712,6 +721,7 @@ fn load_kit(game: &GameDir) -> Kit {
         balloon_outline: first_image(game, &KIT_BALLOON_OUTLINE),
         dot: first_image(game, &KIT_DOT),
         up_down: first_image(game, &KIT_UP_DOWN),
+        comet_medal: first_image(game, &KIT_COMET_MEDAL),
     }
 }
 
@@ -1289,6 +1299,9 @@ pub fn load(game: &GameDir, overrides: &ThemeOverrides) -> ThemeAssets {
 /// The fonts the launcher letters with: its text, its titles, and the game's button pictures.
 fn load_fonts(game: &GameDir, overrides: &ThemeOverrides, assets: &mut ThemeAssets) {
     let fonts = find_fonts(game);
+    assets.number_font = fonts.iter().find(|f| f.font.name.to_ascii_lowercase().contains("numberfont")).map(|f| f.font.clone());
+    assets.hud_star = load_image(game, "LayoutData/StarCounter.arc:timg/ImIconStar.tpl");
+    assets.hud_cross = load_image(game, "LayoutData/StarCounter.arc:timg/ImIconX.tpl");
     assets.icon_font = fonts
         .iter()
         .find(|f| f.font.name.to_ascii_lowercase().contains("picture"))

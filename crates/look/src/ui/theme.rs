@@ -16,7 +16,7 @@ use egui::epaint::Vertex;
 use sb4_settings::Prompts;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use egui::{
     self, Align2, Color32, ColorImage, Id, LayerId, Mesh, Order, Painter, Pos2, Rect, Shape,
     TextureHandle, TextureId, TextureOptions, TextureWrapMode, Vec2, pos2, vec2,
@@ -113,6 +113,8 @@ pub enum Pic {
     Check,
     Cross,
     PowerStar,
+    /// The Comet Medal of the HUD's medal counter.
+    CometMedal,
     /// Mario's portrait.
     Portrait,
     /// The player's ship, the launcher's mark.
@@ -312,6 +314,10 @@ pub struct Theme {
     body: GameFont,
     title: Option<GameFont>,
     icons: Option<GameFont>,
+    /// The HUD's number font, and the star and cross of its star counter (the star turned green).
+    numbers: Option<GameFont>,
+    hud_star: Option<Picture>,
+    hud_cross: Option<Picture>,
     logo: Option<LogoLook>,
     backdrop: Vec<Layer>,
     worlds: Vec<Picture>,
@@ -334,6 +340,7 @@ pub struct Theme {
     check: Option<Picture>,
     cross: Option<Picture>,
     power_star: Option<Picture>,
+    comet_medal: Option<Picture>,
     portrait: Option<Picture>,
     ship: Option<Picture>,
     luma: Option<Picture>,
@@ -530,6 +537,42 @@ fn upload_font(ctx: &egui::Context, mut font: BitmapFont) -> GameFont {
 }
 
 /// Uploads a picture (its HD copy, when it has one), keeping its own size for layout.
+/// The HUD's yellow star turned green (the hue moved, the face and the shine kept), the HD copy too.
+fn greened(image: &Image) -> Image {
+    let mut out = image.clone();
+    for pixel in out.rgba.chunks_exact_mut(4) {
+        let [r, g, b] = [pixel[0] as f32 / 255.0, pixel[1] as f32 / 255.0, pixel[2] as f32 / 255.0];
+        let max = r.max(g).max(b);
+        let d = max - r.min(g).min(b);
+        let s = if max > 0.0 { d / max } else { 0.0 };
+        if s <= 0.08 {
+            continue;
+        }
+        let hue = if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 } * 60.0;
+        // The green of the game's Green Star picture: hue 100, a softer colour, a little darker.
+        let hue = (100.0 + (hue - 30.0) * 0.1).clamp(90.0, 115.0);
+        let value = if s > 0.3 { max * 0.79 } else { max };
+        let (c, hp) = (value * s * 0.68, hue / 60.0);
+        let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+        let (r1, g1, b1) = match hp as u32 {
+            0 => (c, x, 0.0),
+            1 => (x, c, 0.0),
+            2 => (0.0, c, x),
+            3 => (0.0, x, c),
+            4 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+        let m = value - c;
+        pixel[0] = ((r1 + m) * 255.0).round() as u8;
+        pixel[1] = ((g1 + m) * 255.0).round() as u8;
+        pixel[2] = ((b1 + m) * 255.0).round() as u8;
+    }
+    if let Some(hd) = &image.hd {
+        out.hd = Some(Box::new(greened(hd)));
+    }
+    out
+}
+
 fn upload_picture(ctx: &egui::Context, image: &Image, repeat: bool) -> Picture {
     let sharper = match &image.hd {
         Some(hd) => upload_sharper(ctx, &image.name, image.width, (hd.width, hd.height, &hd.rgba), repeat),
@@ -601,6 +644,9 @@ fn quad4(mesh: &mut Mesh, rect: Rect, uv: Rect, colors: [Color32; 4]) {
     mesh.indices
         .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
 }
+
+/// With text drawn on whole pixels: the pixels per point (as bits), or 0 when it is not.
+static SNAP_TEXT: AtomicU32 = AtomicU32::new(0);
 
 const FULL_UV: Rect = Rect {
     min: pos2(0.0, 0.0),
@@ -779,6 +825,9 @@ impl Theme {
             body: upload_font(ctx, body_font),
             title: assets.title_font.map(|f| upload_font(ctx, f)),
             icons: assets.icon_font.map(|f| upload_font(ctx, f)),
+            numbers: assets.number_font.map(|f| upload_font(ctx, f)),
+            hud_star: assets.hud_star.as_ref().map(|i| upload_picture(ctx, &greened(i), false)),
+            hud_cross: assets.hud_cross.as_ref().map(|i| upload_picture(ctx, i, false)),
             logo: assets
                 .logo
                 .as_ref()
@@ -823,6 +872,7 @@ impl Theme {
             check: picture(&kit.check),
             cross: picture(&kit.cross),
             power_star: picture(&kit.power_star),
+            comet_medal: picture(&kit.comet_medal),
             portrait: picture(&kit.portrait),
             ship: picture(&kit.ship),
             luma: picture(&kit.luma),
@@ -904,6 +954,11 @@ impl Theme {
         self.words.set(language);
     }
 
+    /// The language the look's words are drawn in.
+    pub fn language(&self) -> sb4_settings::Language {
+        self.words.language()
+    }
+
     /// `text` in the look's language, as it is drawn (see [`crate::words`]).
     pub fn say<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
         self.words.say(text)
@@ -921,6 +976,11 @@ impl Theme {
     }
 
     /// Adds the glyph quads of one line of text to `meshes` (one per glyph sheet).
+    /// Draws the glyphs of the text drawn from now on on whole pixels (`Some(points per pixel's inverse)`), or as they fall (`None`).
+    pub fn snap_text(pixels_per_point: Option<f32>) {
+        SNAP_TEXT.store(pixels_per_point.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+    }
+
     fn glyphs(
         font: &GameFont,
         meshes: &mut [Mesh],
@@ -930,6 +990,8 @@ impl Theme {
         colors: (Color32, Color32),
     ) {
         let scale = size / font.font.cell_height.max(1) as f32;
+        let snap = f32::from_bits(SNAP_TEXT.load(Ordering::Relaxed));
+        let snapped = |v: f32| if snap > 0.0 { (v * snap).round() / snap } else { v };
         let mut pen = rect.left();
         for ch in text.chars() {
             let Some(glyph) = font.font.glyph(ch) else {
@@ -941,10 +1003,9 @@ impl Theme {
                     font.font.sheets[sheet].width as f32,
                     font.font.sheets[sheet].height as f32,
                 );
-                let quad = Rect::from_min_size(
-                    pos2(pen + glyph.left as f32 * scale, rect.top()),
-                    vec2(glyph.width as f32 * scale, size),
-                );
+                let (x0, x1) = (snapped(pen + glyph.left as f32 * scale), snapped(pen + glyph.left as f32 * scale + glyph.width as f32 * scale));
+                let y0 = snapped(rect.top());
+                let quad = Rect::from_min_max(pos2(x0, y0), pos2(x1.max(x0 + 1.0 / snap.max(1.0)), snapped(rect.top() + size)));
                 let uv = Rect::from_min_max(
                     pos2(glyph.x as f32 / sw, glyph.y as f32 / sh),
                     pos2(
@@ -1184,6 +1245,49 @@ impl Theme {
         let cut = crate::util::elide_middle(text, low);
         self.words.keep(&cut);
         cut
+    }
+
+    /// Draws the HUD star counter's green star, `rect` big. Returns false without the game's pictures.
+    pub fn paint_hud_star(&self, painter: &Painter, rect: Rect, tint: Color32) -> bool {
+        self.paint_hud_picture(painter, self.hud_star.as_ref(), rect, tint)
+    }
+
+    /// Draws the cross of the HUD's star counter.
+    pub fn paint_hud_cross(&self, painter: &Painter, rect: Rect, tint: Color32) -> bool {
+        self.paint_hud_picture(painter, self.hud_cross.as_ref(), rect, tint)
+    }
+
+    fn paint_hud_picture(&self, painter: &Painter, picture: Option<&Picture>, rect: Rect, tint: Color32) -> bool {
+        let Some(picture) = picture else { return false };
+        let id = picture.texture_for(painter, rect.width(), 1.0);
+        let mut mesh = Mesh::with_texture(id);
+        mesh.add_rect_with_uv(rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
+        painter.add(Shape::mesh(mesh));
+        true
+    }
+
+    /// Draws `text` in the game's HUD number font, its left edge at `pos.x` and centred on `pos.y`, `scale` screen pixels to a font pixel.
+    /// Returns the width drawn, or `None` without the font.
+    pub fn number_text(&self, painter: &Painter, text: &str, pos: Pos2, scale: f32, tint: Color32) -> Option<f32> {
+        let numbers = self.numbers.as_ref()?;
+        let font = &numbers.font;
+        let cell_h = font.cell_height.max(1) as f32;
+        let mut x = pos.x;
+        for ch in text.chars() {
+            let glyph = font.glyph(ch)?;
+            let sheet = glyph.sheet as usize;
+            let texture = numbers.textures.get(sheet)?;
+            let (sw, sh) = (font.sheets[sheet].width as f32, font.sheets[sheet].height as f32);
+            let quad = Rect::from_min_size(pos2(x + glyph.left as f32 * scale, pos.y - cell_h * scale * 0.5), vec2(glyph.width as f32 * scale, cell_h * scale));
+            let uv = Rect::from_min_max(pos2(glyph.x as f32 / sw, glyph.y as f32 / sh), pos2((glyph.x + glyph.width) as f32 / sw, (glyph.y + font.cell_height) as f32 / sh));
+            let sharper = numbers.sharper.get(sheet)?;
+            let pixels = cell_h * scale * painter.ctx().pixels_per_point() / cell_h;
+            let mut mesh = Mesh::with_texture(sharpest_for(texture, sharper, pixels));
+            mesh.add_rect_with_uv(quad, uv, tint);
+            painter.add(Shape::mesh(mesh));
+            x += glyph.advance as f32 * scale;
+        }
+        Some(x - pos.x)
     }
 
     /// Draws a picture from the game's picture font (its button and item icons) centred in
@@ -1581,6 +1685,7 @@ impl Theme {
             Pic::Check => self.check.as_ref(),
             Pic::Cross => self.cross.as_ref(),
             Pic::PowerStar => self.power_star.as_ref(),
+            Pic::CometMedal => self.comet_medal.as_ref(),
             Pic::Portrait => self.portrait.as_ref(),
             Pic::Ship => self.ship.as_ref(),
             Pic::Luma => self.luma.as_ref(),

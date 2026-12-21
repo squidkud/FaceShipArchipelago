@@ -1,0 +1,342 @@
+{
+ "_comment": "Shared by the game (crates/archipelago, embedded) and the APWorld (copied by ap/build_apworld.py). The ORDER of galaxies is part of the ids: never reorder, only append.",
+ "game": "Super Mario Galaxy 2",
+ "location_base": 5200000,
+ "locations_per_galaxy": 100,
+ "shop_base": 5290000,
+ "shop_max": 20,
+ "item_base": 5200000,
+ "items": {
+   "Power Star": 1,
+   "Green Star": 2,
+   "1-Up Mushroom": 10,
+   "50 Star Bits": 11,
+   "World 1 Key": 21,
+   "World 2 Key": 22,
+   "World 3 Key": 23,
+   "World 4 Key": 24,
+   "World 5 Key": 25,
+   "World 6 Key": 26,
+   "World S Key": 27,
+   "Bee Mushroom": 31,
+   "Boo Mushroom": 32,
+   "Spring Mushroom": 33,
+   "Fire Flower": 34,
+   "Rock Mushroom": 35,
+   "Cloud Flower": 36,
+   "Rainbow Star": 37,
+   "Yoshi": 38,
+   "Dash Pepper": 39,
+   "Blimp Fruit": 40,
+   "Bulb Berry": 41,
+   "Spin Drill": 42,
+   "Fire Trap": 51,
+   "Shock Trap": 52,
+   "Freeze Trap": 53,
+   "Spike Trap": 54,
+   "Star Bit Thief": 55,
+   "Quake Trap": 56,
+   "Confusion Trap": 57,
+   "Comet Medal: Sky Station Galaxy": 100,
+   "Comet Medal: Yoshi Star Galaxy": 101,
+   "Comet Medal: Spin-Dig Galaxy": 102,
+   "Comet Medal: Fluffy Bluff Galaxy": 103,
+   "Comet Medal: Rightside Down Galaxy": 104,
+   "Comet Medal: Flip-Swap Galaxy": 105,
+   "Comet Medal: Bowser Jr.'s Fiery Flotilla": 106,
+   "Comet Medal: Puzzle Plank Galaxy": 107,
+   "Comet Medal: Hightail Falls Galaxy": 108,
+   "Comet Medal: Boulder Bowl Galaxy": 109,
+   "Comet Medal: Cosmic Cove Galaxy": 110,
+   "Comet Medal: Wild Glide Galaxy": 111,
+   "Comet Medal: Honeybloom Galaxy": 112,
+   "Comet Medal: Bowser's Lava Lair": 113,
+   "Comet Medal: Tall Trunk Galaxy": 114,
+   "Comet Medal: Cloudy Court Galaxy": 115,
+   "Comet Medal: Haunty Halls Galaxy": 116,
+   "Comet Medal: Freezy Flake Galaxy": 117,
+   "Comet Medal: Rolling Masterpiece Galaxy": 118,
+   "Comet Medal: Beat Block Galaxy": 119,
+   "Comet Medal: Bowser Jr.'s Fearsome Fleet": 120,
+   "Comet Medal: Supermassive Galaxy": 121,
+   "Comet Medal: Flipsville Galaxy": 122,
+   "Comet Medal: Starshine Beach Galaxy": 123,
+   "Comet Medal: Chompworks Galaxy": 124,
+   "Comet Medal: Honeyhop Galaxy": 125,
+   "Comet Medal: Sweet Mystery Galaxy": 126,
+   "Comet Medal: Bowser's Gravity Gauntlet": 127,
+   "Comet Medal: Space Storm Galaxy": 128,
+   "Comet Medal: Slipsand Galaxy": 129,
+   "Comet Medal: Shiverburn Galaxy": 130,
+   "Comet Medal: Boo Moon Galaxy": 131,
+   "Comet Medal: Upside Dizzy Galaxy": 132,
+   "Comet Medal: Fleet Glide Galaxy": 133,
+   "Comet Medal: Bowser Jr.'s Boom Bunker": 134,
+   "Comet Medal: Melty Monster Galaxy": 135,
+   "Comet Medal: Clockwork Ruins Galaxy": 136,
+   "Comet Medal: Throwback Galaxy": 137,
+   "Comet Medal: Battle Belt Galaxy": 138,
+   "Comet Medal: Flash Black Galaxy": 139,
+   "Comet Medal: Slimy Spring Galaxy": 140,
+   "Comet Medal: Bowser's Galaxy Generator": 141,
+   "Comet Medal: Mario Squared Galaxy": 142,
+   "Comet Medal: Rolling Coaster Galaxy": 143,
+   "Comet Medal: Twisty Trials Galaxy": 144,
+   "Comet Medal: Stone Cyclone Galaxy": 145,
+   "Comet Medal: Boss Blitz Galaxy": 146,
+   "Comet Medal: Flip-Out Galaxy": 147,
+   "Comet Medal: Grandmaster Galaxy": 148
+ },
+ "goal": {
+  "stage": "VsKoopaLv3Galaxy",
+  "scenario": 1
+ },
+ "galaxies": [
+  {
+   "internal": "IslandFleetGalaxy",
+   "name": "Sky Station Galaxy",
+   "world": 1
+  },
+  {
+   "internal": "YosshiHomeGalaxy",
+   "name": "Yoshi Star Galaxy",
+   "world": 1
+  },
+  {
+   "internal": "DigMineGalaxy",
+   "name": "Spin-Dig Galaxy",
+   "world": 1
+  },
+  {
+   "internal": "MokumokuValleyGalaxy",
+   "name": "Fluffy Bluff Galaxy",
+   "world": 1
+  },
+  {
+   "internal": "AbekobeGalaxy",
+   "name": "Rightside Down Galaxy",
+   "world": 1
+  },
+  {
+   "internal": "RedBlueExGalaxy",
+   "name": "Flip-Swap Galaxy",
+   "world": 1
+  },
+  {
+   "internal": "VsKoopaJrLv1Galaxy",
+   "name": "Bowser Jr.'s Fiery Flotilla",
+   "world": 1
+  },
+  {
+   "internal": "HomeCenterGalaxy",
+   "name": "Puzzle Plank Galaxy",
+   "world": 2
+  },
+  {
+   "internal": "BigWaterFallGalaxy",
+   "name": "Hightail Falls Galaxy",
+   "world": 2
+  },
+  {
+   "internal": "GoroRockGalaxy",
+   "name": "Boulder Bowl Galaxy",
+   "world": 2
+  },
+  {
+   "internal": "StarCreekGalaxy",
+   "name": "Cosmic Cove Galaxy",
+   "world": 2
+  },
+  {
+   "internal": "JungleGliderGalaxy",
+   "name": "Wild Glide Galaxy",
+   "world": 2
+  },
+  {
+   "internal": "FlowerHighlandGalaxy",
+   "name": "Honeybloom Galaxy",
+   "world": 2
+  },
+  {
+   "internal": "VsKoopaLv1Galaxy",
+   "name": "Bowser's Lava Lair",
+   "world": 2
+  },
+  {
+   "internal": "BigTree2Galaxy",
+   "name": "Tall Trunk Galaxy",
+   "world": 3
+  },
+  {
+   "internal": "CloudGardenGalaxy",
+   "name": "Cloudy Court Galaxy",
+   "world": 3
+  },
+  {
+   "internal": "GhostConveyorGalaxy",
+   "name": "Haunty Halls Galaxy",
+   "world": 3
+  },
+  {
+   "internal": "WhiteSnowGalaxy",
+   "name": "Freezy Flake Galaxy",
+   "world": 3
+  },
+  {
+   "internal": "TamakoroPlanetGalaxy",
+   "name": "Rolling Masterpiece Galaxy",
+   "world": 3
+  },
+  {
+   "internal": "TimerSwitchingPlatformGalaxy",
+   "name": "Beat Block Galaxy",
+   "world": 3
+  },
+  {
+   "internal": "KoopaJrLv2Galaxy",
+   "name": "Bowser Jr.'s Fearsome Fleet",
+   "world": 3
+  },
+  {
+   "internal": "BigGalaxy",
+   "name": "Supermassive Galaxy",
+   "world": 4
+  },
+  {
+   "internal": "OmoteuLandGalaxy",
+   "name": "Flipsville Galaxy",
+   "world": 4
+  },
+  {
+   "internal": "TropicalResortGalaxy",
+   "name": "Starshine Beach Galaxy",
+   "world": 4
+  },
+  {
+   "internal": "WanwanFactoryGalaxy",
+   "name": "Chompworks Galaxy",
+   "world": 4
+  },
+  {
+   "internal": "HoneyBeeVillageGalaxy",
+   "name": "Honeyhop Galaxy",
+   "world": 4
+  },
+  {
+   "internal": "MysteryCandyGalaxy",
+   "name": "Sweet Mystery Galaxy",
+   "world": 4
+  },
+  {
+   "internal": "VsKoopaGravityGalaxy",
+   "name": "Bowser's Gravity Gauntlet",
+   "world": 4
+  },
+  {
+   "internal": "ThunderFleetGalaxy",
+   "name": "Space Storm Galaxy",
+   "world": 5
+  },
+  {
+   "internal": "QuicksandGalaxy",
+   "name": "Slipsand Galaxy",
+   "world": 5
+  },
+  {
+   "internal": "KachikochiLavaGalaxy",
+   "name": "Shiverburn Galaxy",
+   "world": 5
+  },
+  {
+   "internal": "TeresaLabyrinthGalaxy",
+   "name": "Boo Moon Galaxy",
+   "world": 5
+  },
+  {
+   "internal": "ChaosGravityGalaxy",
+   "name": "Upside Dizzy Galaxy",
+   "world": 5
+  },
+  {
+   "internal": "ChallengeGliderGalaxy",
+   "name": "Fleet Glide Galaxy",
+   "world": 5
+  },
+  {
+   "internal": "VsKoopaJrLv3Galaxy",
+   "name": "Bowser Jr.'s Boom Bunker",
+   "world": 5
+  },
+  {
+   "internal": "TwisterTowerGalaxy",
+   "name": "Melty Monster Galaxy",
+   "world": 6
+  },
+  {
+   "internal": "AncientExcavationGalaxy",
+   "name": "Clockwork Ruins Galaxy",
+   "world": 6
+  },
+  {
+   "internal": "LongForCastleGalaxy",
+   "name": "Throwback Galaxy",
+   "world": 6
+  },
+  {
+   "internal": "MagicGalaxy",
+   "name": "Battle Belt Galaxy",
+   "world": 6
+  },
+  {
+   "internal": "MemoryRoadGalaxy",
+   "name": "Flash Black Galaxy",
+   "world": 6
+  },
+  {
+   "internal": "UnderGroundDangeonGalaxy",
+   "name": "Slimy Spring Galaxy",
+   "world": 6
+  },
+  {
+   "internal": "VsKoopaLv3Galaxy",
+   "name": "Bowser's Galaxy Generator",
+   "world": 6
+  },
+  {
+   "internal": "MarioOnMarioGalaxy",
+   "name": "Mario Squared Galaxy",
+   "world": 7
+  },
+  {
+   "internal": "TamakoroSliderGalaxy",
+   "name": "Rolling Coaster Galaxy",
+   "world": 7
+  },
+  {
+   "internal": "SecretAthleticGalaxy",
+   "name": "Twisty Trials Galaxy",
+   "world": 7
+  },
+  {
+   "internal": "MadnessOnimasuGalaxy",
+   "name": "Stone Cyclone Galaxy",
+   "world": 7
+  },
+  {
+   "internal": "KingOfKingsGalaxy",
+   "name": "Boss Blitz Galaxy",
+   "world": 7
+  },
+  {
+   "internal": "SwitchMoveBlockGalaxy",
+   "name": "Flip-Out Galaxy",
+   "world": 7
+  },
+  {
+   "internal": "DimensionBigCastleGalaxy",
+   "name": "Grandmaster Galaxy",
+   "world": 7
+  }
+ ],
+ "scenarios": {"IslandFleetGalaxy": 6, "YosshiHomeGalaxy": 6, "DigMineGalaxy": 6, "MokumokuValleyGalaxy": 6, "AbekobeGalaxy": 4, "RedBlueExGalaxy": 4, "VsKoopaJrLv1Galaxy": 4, "HomeCenterGalaxy": 6, "BigWaterFallGalaxy": 6, "GoroRockGalaxy": 6, "StarCreekGalaxy": 6, "JungleGliderGalaxy": 4, "FlowerHighlandGalaxy": 4, "VsKoopaLv1Galaxy": 4, "BigTree2Galaxy": 6, "CloudGardenGalaxy": 6, "GhostConveyorGalaxy": 6, "WhiteSnowGalaxy": 6, "TamakoroPlanetGalaxy": 4, "TimerSwitchingPlatformGalaxy": 4, "KoopaJrLv2Galaxy": 4, "BigGalaxy": 6, "OmoteuLandGalaxy": 6, "TropicalResortGalaxy": 6, "WanwanFactoryGalaxy": 6, "HoneyBeeVillageGalaxy": 4, "MysteryCandyGalaxy": 4, "VsKoopaGravityGalaxy": 4, "ThunderFleetGalaxy": 6, "QuicksandGalaxy": 6, "KachikochiLavaGalaxy": 6, "TeresaLabyrinthGalaxy": 6, "ChaosGravityGalaxy": 4, "ChallengeGliderGalaxy": 4, "VsKoopaJrLv3Galaxy": 4, "TwisterTowerGalaxy": 6, "AncientExcavationGalaxy": 6, "LongForCastleGalaxy": 6, "MagicGalaxy": 6, "MemoryRoadGalaxy": 4, "UnderGroundDangeonGalaxy": 4, "VsKoopaLv3Galaxy": 4, "MarioOnMarioGalaxy": 4, "TamakoroSliderGalaxy": 4, "SecretAthleticGalaxy": 4, "MadnessOnimasuGalaxy": 4, "KingOfKingsGalaxy": 4, "SwitchMoveBlockGalaxy": 4, "DimensionBigCastleGalaxy": 2}
+}
