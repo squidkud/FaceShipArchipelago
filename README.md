@@ -117,7 +117,7 @@ holds its source; `python ap/build_apworld.py` builds it).
 A minimal YAML:
 
 ```yaml
-name: Kudo
+name: Player
 game: Super Mario Galaxy 2
 Super Mario Galaxy 2:
   goal: bowser
@@ -144,7 +144,7 @@ as you type it.)
 
 ```toml
 server = "archipelago.gg:38281"
-slot = "Kudo"
+slot = "Player"
 password = ""
 ```
 
@@ -244,7 +244,7 @@ Every option of the APWorld. Defaults are in brackets.
 A full YAML:
 
 ```yaml
-name: Kudo
+name: Player
 game: Super Mario Galaxy 2
 Super Mario Galaxy 2:
   goal: bowser

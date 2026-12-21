@@ -82,7 +82,7 @@ récent, installé normalement), ou dans `worlds/` si vous utilisez les sources.
 Chaque joueur écrit un YAML. Exemple :
 
 ```yaml
-name: Kudo
+name: Player
 game: Super Mario Galaxy 2
 Super Mario Galaxy 2:
   goal: bowser              # bowser ou grandmaster
@@ -115,7 +115,7 @@ Créez le fichier `archipelago.toml` dans le dossier des réglages de FaceShip :
 
 ```toml
 server = "archipelago.gg:38281"
-slot = "Kudo"
+slot = "Player"
 password = ""
 ```
 
@@ -221,7 +221,7 @@ Envoyez-moi : le message d'erreur, `archipelago.log`, et si l'APWorld ne génèr
 `ArchipelagoGenerate`. Pour essayer une salle sans lancer le jeu :
 
 ```
-cargo run -p sb4-archipelago --example connect -- ws://127.0.0.1:38281 Kudo
+cargo run -p sb4-archipelago --example connect -- ws://127.0.0.1:38281 Player
 ```
 
 ## Le terrain de test du vaisseau (`debug_ship`)

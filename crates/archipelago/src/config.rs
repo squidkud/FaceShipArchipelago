@@ -2,7 +2,7 @@
 //!
 //! ```toml
 //! server = "archipelago.gg:38281"
-//! slot = "Kudo"
+//! slot = "Player"
 //! password = ""
 //! ```
 //!
