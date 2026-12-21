@@ -1,0 +1,34 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the v, e.g. 1.2.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build the APWorld
+        run: |
+          mkdir -p dist
+          python3 ap/build_apworld.py dist
+      - name: Tag and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          sed "s/{version}/$VERSION/" .github/release-notes.md > notes.txt
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git tag -a "v$VERSION" -F notes.txt
+          git push origin "v$VERSION"
+          gh release create "v$VERSION" --title "FaceShip Archipelago $VERSION" --notes-file notes.txt dist/super_mario_galaxy_2.apworld
