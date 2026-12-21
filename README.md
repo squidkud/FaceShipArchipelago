@@ -1,432 +1,421 @@
-# FaceShip
+# FaceShip Archipelago
 
-> **FaceShip Archipelago** is a fork of [tangerineturtle1/Faceship](https://github.com/tangerineturtle1/Faceship) that adds
-> [Archipelago](https://archipelago.gg) multiworld support for Super Mario Galaxy 2 (an in-game client, an APWorld and an
-> in-game tracker). It was made with Claude. See [docs/ARCHIPELAGO.md](docs/ARCHIPELAGO.md). Its releases carry the
-> APWorld and the Windows setup program; the launcher updates from this repository.
+**Super Mario Galaxy 2 on PC, as an [Archipelago](https://archipelago.gg) multiworld game.**
 
+FaceShip Archipelago is a fork of [FaceShip](https://github.com/tangerineturtle1/Faceship) by
+tangerineturtle1, a static recompilation of the Wii game *Super Mario Galaxy 2* (US release, game ID
+`SB4E01`) into native PC code. This fork adds:
 
-A static recompilation, in Rust, of the USA release of a Wii game (game ID `SB4E01`), with a
-Vulkan renderer and its own launcher. Every PowerPC function in the game's executable is
-translated ahead of time into Rust and runs natively against a Rust reimplementation of the
-console: no emulator core, no interpreter, no JIT.
+- an **Archipelago client built into the game** (no program running beside it),
+- an **APWorld** (the Archipelago world definition, written from scratch) so you can generate and host
+  multiworlds with Super Mario Galaxy 2 in them,
+- an **in-game tracker, item pop-ups and a Luma shop**,
+- a **Windows setup program** that installs everything, and a **launcher** that updates the game from
+  this repository.
 
-**Version 1.0.0.** Windows is the main platform, and the one the game has been played on. The
-Linux and macOS ports are experimental: they build, but the game has not yet been run on a Linux
-PC with a GPU or on a Mac.
+It was made with Claude (Anthropic). Everything not about Archipelago (the recompiler, renderer,
+launcher, HD textures, VR, and so on) is the upstream project's work; see [Credits](#credits).
 
-## What it does
+> **Status.** Windows is the platform this is made for. Connecting, receiving items, sending checks and
+> the star counter were tested in the game; later features (world keys, shuffles, traps, the shop, locked
+> transformations, colors) were written against the game's code and checked by generating real multiworlds
+> with Archipelago 0.6.9, but not every one has been played through. Expect rough edges and please report
+> them (an issue with `archipelago.log` attached is ideal). Linux and macOS builds exist upstream and are
+> experimental; the Archipelago parts have not been tried there.
 
-- **The whole game.** Every one of the 250 missions and the eight world maps has been visited on
-  Windows, with the game's music and sound (the Wii Remote speaker's sounds come from the PC's
-  speakers), its three languages (English, French, Spanish) and its saves.
-- **Any screen.** Any aspect ratio (16:9, 21:9, 32:9 or custom) with the 3D view widened, not
-  stretched, and the menus covering the whole width. Windowed, borderless or exclusive
-  fullscreen, on any screen.
-- **Any frame rate.** The game keeps its own 60 ticks a second, and frames are drawn between them,
-  uncapped or up to a cap, so the picture moves at your screen's rate.
-- **Graphics.** Vulkan, MSAA, an internal resolution from 480p to 4320p, native HDR (HDR10 and
-  scRGB) with a calibration screen, and on Windows the upscalers NVIDIA DLSS (with Ray
-  Reconstruction and frame generation), AMD FSR 3 (with frame generation) and Intel XeSS. NVIDIA
-  Reflex on Windows, and on Linux where NVIDIA's driver offers it. On macOS, HDR through EDR and a
-  Low latency mode (experimental).
-- **Path tracing.** The whole game can be path traced: light, shadows, light from around and
-  reflections, on any GPU with Vulkan ray tracing. NVIDIA cards can use DLSS Ray Reconstruction
-  as the denoiser; other cards use the port's own.
-- **HD textures.** An optional pack of the game's own textures upscaled 4x per side, made on your
-  PC from your game files. Texture packs in the Dolphin emulator's format work too, and the
-  game can dump its textures to make one.
-- **Controls.** Keyboard and mouse, XInput gamepads, and PlayStation and Switch pads through SDL 3
-  (pointing by turning the pad or by its touchpad, a shake for the spin, vibration). Every action
-  can be rebound, with button prompts for the pad in use. A second player can join on a second
-  pad, the mouse or a VR headset's controllers (Co-Star Mode).
-- **In the game.** A settings menu (F2) with every option, a real pause, fast-forward, text speed,
-  saves kept with backups, and crash reports that are kept.
-- **VR.** A theater mode through OpenXR: the game on a big screen in a room of its own.
-- **The launcher.** Dressed in the game's own graphics, music and sounds (read from your files
-  at run time), with every setting, the controls, the game files, the saves and updates.
+---
 
-Left out on purpose: the Wii Remote wrist-strap warning at boot and the HOME menu, which a PC game
-has no use for.
+## Contents
 
-## Platforms
+1. [What you need](#what-you-need)
+2. [Installing (Windows)](#installing-windows)
+3. [Getting the APWorld and generating a multiworld](#getting-the-apworld-and-generating-a-multiworld)
+4. [Connecting the game](#connecting-the-game)
+5. [Playing](#playing)
+6. [YAML options](#yaml-options)
+7. [Updating](#updating)
+8. [Everything the setup program and build do](#everything-the-setup-program-and-build-do)
+9. [Building by hand, Linux and macOS](#building-by-hand-linux-and-macos)
+10. [What FaceShip itself gives you](#what-faceship-itself-gives-you)
+11. [Troubleshooting](#troubleshooting)
+12. [Repository layout](#repository-layout)
+13. [Credits and license](#credits-and-license)
 
-| | Windows 10 and 11, x64 | Linux, x86-64 (experimental) | macOS, Apple Silicon (experimental) |
-|---|---|---|---|
-| Where it stands | played through | builds and passes its tests; the game runs headless; not yet run with a window and a GPU | the tools build; built and run with a stand-in for the game's code; the full game not yet run on a Mac |
-| Setup program | run from a disc's files to a built launcher | run up to the build, under WSL | built on GitHub; not yet run |
-| Path tracing | yes | with the port's own denoiser; not yet seen on a Linux GPU | no (MoltenVK has no ray tracing) |
-| DLSS, FSR 3, XeSS, frame generation | yes | no | no |
-| NVIDIA Reflex | yes | where NVIDIA's driver offers it | a Low latency mode in its place |
-| HDR | yes | KDE Plasma 6 on Wayland, or gamescope | through EDR, on screens that have it |
-| HD texture pack builder | yes | not yet tried (`sb4 build --no-hd` leaves it out) | through Metal; not yet tried |
-| VR | yes | not tried with a headset | no |
+---
 
-The game needs a GPU with Vulkan 1.3: on macOS through MoltenVK. The launcher draws with Vulkan
-on Windows and Linux, and with Metal on macOS.
+## What you need
 
-## Bring your own game
+- **A US copy of Super Mario Galaxy 2** (game ID `SB4E01`). This is the only version supported: the
+  recompiled code and every address the mod hooks are for it. PAL, Japanese or Korean copies will not work.
+  Your copy comes from a disc you own; nothing of the game is ever downloaded or included here.
+- **Best: the game extracted to a folder.** In Dolphin: right-click the game, *Properties*, *Filesystem*
+  tab, right-click the disc, *Extract Entire Disc*. A folder is the most reliable input and needs nothing
+  else. A disc image works too (see [The common key](#the-common-key)).
+- A **Windows 10 or 11, x64** PC with a **Vulkan 1.3** graphics card.
+- About **15 minutes** for the first install (more if Rust and Microsoft's C++ build tools are installed
+  first, about 5 GB), and about **50 minutes more** on a fast GPU if you choose the optional HD texture pack.
+- An Archipelago install (0.6.0 or newer) to generate multiworlds, or a friend who hosts.
 
-This repository and its releases hold no game code, data, assets or console keys. The game's
-program is made on your PC from your own copy of the game, so it is never in a release. The
-launcher's look and sound also come from your game files, read at run time.
+This repository and its releases contain **no game code, data or assets and no console keys**. The game's
+program is generated on your PC from your own game files, and the launcher's look and sound are read from
+those files at run time.
 
-You need your own copy of the game, extracted to a folder: `extracted/` in the checkout. Either
-let the tools do it:
+## Installing (Windows)
+
+1. Go to the [Releases page](https://github.com/squidkud/FaceShipArchipelago/releases) and download
+   `FaceShip-Setup-<version>-windows-x64.exe` (the newest release). `SHA256SUMS.txt` lists its checksum.
+2. Start it. It is not code-signed, so Windows may say "Windows protected your PC": choose *More info*,
+   then *Run anyway*.
+3. A small window opens with everything on one page:
+   - **Your game**: found by itself if it sits beside the setup program or in Downloads, Desktop or
+     Documents; otherwise choose it with the button or drop it on the window. **Choose your extracted game
+     folder if you can**; a disc image is the second choice.
+   - **The Wii common key**, only if your image is encrypted (see below).
+   - **Install to**: a `FaceShipArchipelago` folder in your home folder unless you pick another one.
+   - **Extras**: the optional HD texture pack and upscaler kits (see [What FaceShip itself gives you](#what-faceship-itself-gives-you)), and the desktop and Start menu shortcuts.
+4. Press **Install**. It tells you first what it will install and how much room it needs, then works on its
+   own and shows its progress:
+   1. installs what building needs where it is missing: **Rust** (from rust-lang.org, checked against its
+      checksum), Microsoft's **C++ build tools** (through winget) and **Git** (through winget, for updates);
+   2. unpacks FaceShip Archipelago's source, which the setup program carries, into the folder;
+   3. makes the folder a git checkout of this repository at the release's tag, so the launcher can update it;
+   4. extracts your game into `extracted/` there (not needed if you gave it a folder);
+   5. builds the launcher and the game from your game's files;
+   6. adds the shortcuts.
+5. Press **Play**: it starts the launcher. What the setup printed is kept in `setup-log.txt` in the install folder.
+
+Your game is never downloaded. The internet is needed for Rust, Git, the build tools, the build's libraries
+and the optional parts.
+
+### The common key
+
+WIA and RVZ images, and already-extracted folders, need no key. **WBFS, ISO and CISO images are encrypted**
+and need the Wii's *common key*: a 16-byte file, or a text file of 32 hex digits. The setup program looks for
+a small file with "key" in its name beside the image (or beside itself), checks it against the disc, and
+otherwise asks for it. The easy way to avoid all this is to extract the game with Dolphin as described above,
+or to convert the image to RVZ in Dolphin (right-click the game, *Convert File*).
+
+### From a terminal
+
+The setup program is the `sb4` tool with the release's source inside, so it takes its commands:
+`FaceShip-Setup-<version>-windows-x64.exe setup <disc image or folder> --out <folder>` asks its questions in
+the terminal instead. Useful options: `--common-key <file>`, `--no-shortcuts`, `--no-start`, `--yes` (agree
+to the installs beforehand). It is a windowed program, so use `start /wait` in cmd or
+`Start-Process -Wait -NoNewWindow` in PowerShell to make the terminal wait for it.
+
+## Getting the APWorld and generating a multiworld
+
+The APWorld is `super_mario_galaxy_2.apworld`, attached to each release (the repository's `apworld/` folder
+holds its source; `python ap/build_apworld.py` builds it).
+
+1. Put `super_mario_galaxy_2.apworld` in the `custom_worlds` folder of your Archipelago install
+   (Archipelago 0.6.0 or newer), or in `worlds/` if you run from source. Whoever generates the multiworld needs it.
+2. Each player writes a YAML file (see [YAML options](#yaml-options); *Generate Template Options* in the
+   Archipelago launcher writes a complete one). Put the files in `Players/`.
+3. Run `ArchipelagoGenerate`, then host the resulting zip on archipelago.gg or with `ArchipelagoServer`.
+
+A minimal YAML:
+
+```yaml
+name: Kudo
+game: Super Mario Galaxy 2
+Super Mario Galaxy 2:
+  goal: bowser
+  world_unlock: stars
+  power_stars: 120
+```
+
+**Play a multiworld on a separate save file.** Stars already taken in a normal save would be sent as checks.
+The mod keeps one save per multiworld (`swap_saves`, on by default), so a new multiworld starts empty and the
+one you leave is kept.
+
+## Connecting the game
+
+Create a file called `archipelago.toml` next to FaceShip's `settings.toml`, in `%APPDATA%\sb4-recomp\`:
+
+```toml
+server = "archipelago.gg:38281"
+slot = "Kudo"
+password = ""
+```
+
+For a server on your own PC, use `server = "ws://localhost:38281"`. The game tries `wss` then `ws` and
+reconnects by itself every 5 seconds. Without this file (or with `enabled = false`) the game is the plain
+game and nothing from the mod runs.
+
+Other keys of `archipelago.toml` (all optional; booleans are `true` / `false`):
+
+| Key | Default | What it does |
+|---|---|---|
+| `enabled` | true | `false` turns the whole mod off |
+| `skip_intro` | true | a new save goes straight to the ship, without the opening |
+| `swap_saves` | true | one save per multiworld |
+| `open_luigi_door` | true | the ship's Luigi door is open from the start, and Luigi stays Luigi (the game normally puts Mario back until the story ends) |
+| `zoom_out` | true | the world map's Zoom Out button is there from world 1 |
+| `fast_demos` | false | holding **+** during a cutscene runs it about eight times faster |
+| `real_freeze` | true | the Freeze Trap freezes Mario in every galaxy; set `false` if a galaxy crashes on load |
+| `shop_luma` | true | the Luma shop's Luma stands on the ship deck |
+| `shop_luma_color` | 3 | the shop Luma's color (1 blue, 2 green, 3 red, 5 pink, …) |
+| `mario_color`, `luigi_color` | slot data | outfit colors for testing without a multiworld |
+| `world_keys` | none | test: `"1,3"` opens worlds by those keys (7 is the special world) |
+| `locked_forms` | none | test: `"Yoshi, Fire Flower"` (or `all`) locks those transformations |
+| `count_stars`, `apply_stars`, `count_skip` | on | switches to find which part of the mod causes a crash |
+
+Files the mod writes beside `settings.toml`:
+
+| File | What it is |
+|---|---|
+| `archipelago.log` | everything that happens (recreated at each start); attach it to bug reports |
+| `archipelago-state.json` | what was already applied to your save, per seed and slot |
+
+## Playing
+
+1. Start the launcher, set your controls if you like, and press **Play**.
+2. **Choose an empty save file.**
+3. Check `archipelago.log`: you should see the connection, your slot, then received items.
+4. Take a star: the line `star taken` appears and the item is sent.
+
+**What happens in a multiworld**
+
+- **Every star is a check**: "Honeyhop Galaxy - Star 2", and so on, across the 49 galaxies (one star is one
+  scenario of a galaxy, including Green Stars and comet stars). Taking one sends an item to someone in the multiworld.
+- **Items** you receive include Power Stars, Green Stars, 1-Ups, Star Bits, world keys, transformation items
+  and traps. The game's star counter, and so the stars that worlds and gates ask for, counts what you have
+  **received**, not what you took.
+- **Stars taken by others** (release, collect) are written into your save as soon as Mario is in a level.
+- **Pop-ups** at the bottom right show items sent and received (up to four at a time); a "Saving…" note shows
+  at the bottom left when the game autosaves. F2 (the settings menu) hides the pop-ups.
+- **Tracker.** When connected, the pause menu has a **Tracker** tab: your counters, the items that unlock
+  something, and for each world its galaxies with one dot per star (green done, yellow doable now, grey not yet;
+  a square is a Green Star). A world that is still closed shows `???` and what opens it.
+- **Luma shop.** A Luma on the ship's deck sells items from anyone's world for Star Bits. Each shelf is a
+  location ("Luma Shop - Item N"). Talk to it (A), then choose with up/down and buy with Enter or a click; Esc closes.
+- **Goals.** `bowser`: take the Grand Star of Bowser's Galaxy Generator (the normal game). `all_stars`: every
+  star and Comet Medal, ending with the second star of the Grandmaster Galaxy. `green_stars`: the Green Stars.
+  The goal is sent to the server as soon as it is reached.
+- **Worlds open** either with Power Stars (the game's own thresholds, your own, or random ones) or with
+  **world keys**. With keys, all worlds show on the Grand Map (Zoom Out button) and you travel between them
+  there; a world without its key shows a padlock and refuses you with a sound.
+- **Locked transformations.** Each form you choose becomes an item. Until it arrives, its power-up cannot be
+  picked up, Yoshi cannot be ridden, and Yoshi's fruits cannot be eaten.
+- **Shuffles.** Galaxies, music and skies can be shuffled. Choosing a galaxy on the map starts the galaxy that
+  sits in its place; its dome, name plate and panel show it.
+- **Hungry Lumas** of the world maps can ask a different number of Star Bits.
+- **Added controls** (Controls menu): *Camera stick as D-pad* makes the right stick act as the four D-pad
+  directions; *Reset the pointer* binds a key to recenter the pointer (keyboard and pad).
+
+## YAML options
+
+Every option of the APWorld. Defaults are in brackets.
+
+| Option | Values | What it does |
+|---|---|---|
+| `goal` | `bowser` [default], `all_stars` (alias `grandmaster`), `green_stars` | what ends the game, see above |
+| `green_goal` | `last_green_star` [default], `grandmaster_comet` | with `green_stars`, how it ends |
+| `bowser_stars` | 0–120 [70], `random` works | Power Stars asked by the last barrier before Bowser's Galaxy Generator |
+| `power_stars` | 60–120 [120] | Power Stars among the items |
+| `green_stars` | 0–120 [0] | Green Stars among the items (0: none in the game with the Bowser goal) |
+| `world_unlock` | `stars` [default], `keys` | how worlds open |
+| `starting_world` | `world_1` … `world_6`, `world_s`, `random_world` | with keys, the world open from the start |
+| `star_requirements` | `vanilla` [default], `custom`, `shuffled` | with stars, how many each world asks |
+| `world_star_requirements` | 7 numbers [0, 5, 15, 30, 45, 65, 90] | read with `custom` (worlds 1–7, the last is the special world) |
+| `shuffle_galaxies` | `off` [default], `inside_world`, `all_worlds` | galaxies trade places (Bowser's Galaxy Generator and the Grandmaster Galaxy stay put unless the goal says otherwise) |
+| `shuffle_music` | on/off | the 45 musical pieces trade places |
+| `shuffle_skyboxes` | on/off | the skies trade places |
+| `hungry_lumas` | `vanilla` [default], `custom`, `random_low`, `random_medium`, `random_high` | Star Bits the 7 world-map Hungry Lumas ask (300, 700, 1000, 1200, 1500, 1800, 2000 in the game) |
+| `hungry_luma_requirements` | 7 numbers | read with `custom` |
+| `unlock_transformations` | list, or `all` | forms that need their item: Bee Mushroom, Boo Mushroom, Spring Mushroom, Fire Flower, Rock Mushroom, Cloud Flower, Rainbow Star, Yoshi, Dash Pepper, Blimp Fruit, Bulb Berry, Spin Drill |
+| `trap_percentage` | 0–100 [0] | share of filler items that become traps |
+| `trap_types` | list [all] | Fire, Shock, Freeze, Spike, Star Bit Thief, Quake, Confusion |
+| `shop_items` | 1–20 [8] | shelves in the Luma shop |
+| `shop_min_price`, `shop_max_price` | [100], [2000] | Star Bit prices, rising evenly from min to max |
+| `mario_color`, `luigi_color` | `default`, `red`, `green`, `blue`, `yellow`, `purple`, `orange`, `pink`, `black`, `white`, `random_color` | outfit color (shirt and cap; overalls and skin are unchanged; transformation suits are not recolored) |
+
+A full YAML:
+
+```yaml
+name: Kudo
+game: Super Mario Galaxy 2
+Super Mario Galaxy 2:
+  goal: bowser
+  bowser_stars: 70
+  power_stars: 120
+  green_stars: 0
+  world_unlock: keys
+  starting_world: random_world
+  shuffle_galaxies: inside_world
+  shuffle_music: true
+  hungry_lumas: random_medium
+  unlock_transformations: [Yoshi, Fire Flower]
+  trap_percentage: 10
+  shop_items: 8
+  mario_color: random_color
+  luigi_color: green
+```
+
+**Traps**: Fire (Mario burns), Shock (electric shock), Freeze (Mario is frozen), Spike (a hit that hurts), Star
+Bit Thief (takes up to 50 Star Bits), Quake (the camera shakes for 10 s), Confusion (the stick is inverted for
+20 s). The first four cost one health point. A trap that cannot start (Mario is hurt, in a cutscene, in the air
+for spikes) waits until it can.
+
+**Logic notes.** Star gates on the world maps (14 of them) are in the logic: a galaxy needs the biggest
+requirement of the gates on every path to it. Forms that a star needs (Green Stars included) are required
+before that star counts as reachable. The Hungry Lumas are not in the logic (Star Bits come from everywhere).
+
+## Updating
+
+The setup program makes the install folder a **git checkout of this repository**, so the launcher updates it:
+
+- Open the launcher's **Settings, Updates**. It checks as it starts. By default it follows **releases** (tags
+  `vMAJOR.MINOR.PATCH`, whose notes it shows); you can choose **nightly** to follow every commit of `main`.
+- An update fetches the new source and rebuilds with `sb4 build` from your own game files, keeping your
+  choices of the optional parts. The launcher holds no password or token: it goes through the git program.
+- The launcher refuses to update if you changed tracked files, are not on `main`, or are ahead of the
+  repository. If Git is missing, install it from [git-scm.com](https://git-scm.com) and run the setup program again.
+- A copy made by an older setup program (no `.git` folder) cannot update itself: run a newer setup program on the same folder.
+
+To add or leave out an optional part, run the setup program again and change it.
+
+## Everything the setup program and build do
+
+If you are building by hand, or want to know what the setup program runs:
 
 ```
-target/release/sb4 extract <disc image> --out extracted
-```
-
-or let the setup program do it (see [Installing](#installing)), or use the launcher's Extract
-Disc, or Dolphin (right-click the game, Properties, Filesystem, Extract Entire Disc). WIA and RVZ
-images need nothing else. WBFS, ISO and CISO images are encrypted: they also need the Wii's
-common key, which you supply as a file with `--common-key <file>` (the setup program looks for a
-small file with "key" in its name beside the image or itself, checks it against the disc, and
-otherwise asks for it).
-
-The recompiler reads the extracted folder and generates the game's code into `game/code`. That
-folder, the extracted files, saves (`game/nand`), the HD pack and build output are all
-git-ignored and stay on your machine.
-
-## Installing
-
-The simplest way is the setup program, one file that does everything. From the repository's
-Releases page, download the one for your system:
-
-- Windows 10 and 11: `FaceShip-Setup-v1.0.0-windows-x64.exe`
-- Linux, x86-64 (experimental): `FaceShip-Setup-v1.0.0-linux-x86_64`
-- macOS, Apple Silicon (experimental): `FaceShip-Setup-v1.0.0-macos-arm64`
-
-Put your disc image (or extracted game folder) beside it, or leave it in your Downloads, Desktop
-or Documents folder, and start it:
-
-- **Windows:** double-click it. It is not signed, so Windows may say "Windows protected your
-  PC": choose More info, then Run anyway.
-- **Linux:** allow it to run as a program (in the file manager's Properties, or
-  `chmod +x FaceShip-Setup-v1.0.0-linux-x86_64` in a terminal), then double-click it or start it
-  from a terminal. Its window needs Vulkan; where none can open, it asks in a terminal instead.
-- **macOS:** it is not signed, so start it from Terminal, in the folder it was downloaded to:
-  `xattr -d com.apple.quarantine FaceShip-Setup-v1.0.0-macos-arm64`, then
-  `chmod +x FaceShip-Setup-v1.0.0-macos-arm64` and `./FaceShip-Setup-v1.0.0-macos-arm64`.
-
-A small window opens, with everything on one page: your game (found by itself, or chosen with
-a button or dropped on the window), the Wii's common key if your image is encrypted, where
-FaceShip goes (a `FaceShip` folder in your home folder, unless you choose another), the optional
-parts (see [Building](#building)), and on Windows the desktop and Start menu shortcuts. It says
-what it installs first and how much room it needs. Press Install, and it works on its own,
-showing how far it has got:
-
-1. It installs what building needs where it is missing: Rust (from rust-lang.org, checked
-   against its checksum, and added to your PATH); on Windows, Microsoft's C++ build tools
-   (through winget, about 5 GB); on Linux, the system's packages (the desktop asks for your
-   password); on macOS, Homebrew's packages.
-2. It unpacks FaceShip's source, which it carries, into its folder.
-3. It extracts your game into `extracted/` there.
-4. It builds the launcher and the game from your game's files, as `sb4 build` does.
-5. It adds the shortcuts. Then Play starts the launcher.
-
-What it printed is kept in `setup-log.txt` in FaceShip's folder.
-
-What each system needs first:
-
-- **Windows:** nothing; the setup program installs the rest.
-- **Linux:** SDL 3.2 or newer, which Ubuntu 24.04 and older have no package of (see
-  [Building on Linux](#building-on-linux)); without it the game builds but cannot start.
-- **macOS:** [Homebrew](https://brew.sh). Where Apple's command line tools are missing, the setup
-  program starts their install, which macOS does in a window of its own; then run it again.
-
-The first time takes about 15 minutes on a recent PC: more when Rust or the build tools are
-installed first, and about 50 minutes more on a fast GPU for the HD texture pack. Your game is
-never downloaded; the internet is needed for Rust, the build's libraries and the optional parts.
-If your image is encrypted and you have no key file, make an RVZ image of it with Dolphin (right-
-click the game, Convert File), which needs none.
-
-To update, run a newer setup program: it offers the folder it used last, and keeps your game's
-files, your choices and the HD pack. To add or leave out an optional part, run it again and
-change them. `SHA256SUMS.txt` on the release lists the programs' checksums. The setup program is
-`sb4` with the release's source in it, so it takes `sb4`'s commands too, from a terminal:
-`FaceShip-Setup-v1.0.0-windows-x64.exe setup <disc image> --out <folder>` asks its questions
-there instead (`--common-key <file>`, `--no-shortcuts`, `--no-start`, `--yes` to agree to the
-installs beforehand, and `sb4 build`'s options also work). On Windows it is a windowed program,
-so start it with `start /wait` in cmd, or `Start-Process -Wait -NoNewWindow` in PowerShell, for
-the terminal to wait for it.
-
-Or clone the repository with git (or take the source of a release from its page) and build it
-as [Building](#building) says. In a checkout, `target/release/sb4 setup` does all of the above
-but the unpacking, with the checkout's own source. The launcher's updates need a git checkout:
-they fetch the new source and build it from your game files (see [Updates](#updates)).
-
-## Building
-
-Windows (or macOS: see [macOS](#macos); or x86-64 Linux: see
-[Building on Linux](#building-on-linux)), a Vulkan 1.3 GPU and a recent stable Rust
-([rustup](https://rustup.rs); on Windows with the Visual Studio Build Tools' C++ workload, which
-rustup offers to install).
-
-```
-cargo build --release -p sb4                      # the tools
-target/release/sb4 build                          # everything, from extracted/
+cargo build --release -p sb4            # the tools
+target/release/sb4 build                # everything, from extracted/
 ```
 
 `sb4 build` recompiles the game's code into `game/code`, builds the launcher
-(`target/release/sb4-launcher.exe`) and the game (`game/target/release/sb4-game.exe`) with their
-icons from your game's files (the ship for the launcher, the save file's icon for the game), and
-fetches what you chose of the optional parts below. Each step skips what is already up to date,
-and the launcher and the game build side by side (`--sequential` builds one at a time).
-At the end it lists what was installed, what was not, and how to add it. The first build takes
-a few minutes for the programs, and about 50 minutes more on a fast GPU if you choose the HD pack.
+(`target/release/sb4-launcher.exe`) and the game (`game/target/release/sb4-game.exe`) with icons taken from
+your game's files, and fetches the optional parts you chose. Each step skips what is up to date. `--dry-run`
+says what would be built; `--sequential` builds one program at a time. `sb4 extract <disc image> --out extracted`
+extracts a disc (with `--common-key <file>` for encrypted images).
 
-**Optional parts.** Each is your choice: `--hd` or `--no-hd` for the HD texture pack, `--dlss`,
-`--fsr` and `--xess` (or `--no-...`) for the upscaler kits. The first build on a terminal asks
-once what each is for, how long or how big, and its default (DLSS only where there is an NVIDIA
-card); a build with no terminal asks nothing and takes the defaults. The choice is kept in
-`hd/choices.txt` for the next build and for the launcher's updates, whose Updates screen has the
-HD texture pack and NVIDIA DLSS as rows. Turning a part off never removes what is built or
-fetched: a finished pack stays in use, and turning it on again goes on where it stopped.
-`sb4 build --dry-run` says what would be built.
+The recompiler reads the extracted folder and generates the game's code into `game/code`. That folder, the
+extracted files, saves (`game/nand`), the HD pack and build output are git-ignored and stay on your machine.
 
-**Upscaler kits.** Each is its maker's own program, fetched from the maker's release page into
-`hd/kits` (never into the repository), checked against a pinned hash, and optional: AMD FSR
-(73 MB; upscaling and frame generation, any graphics card), Intel XeSS (77 MB; any graphics card),
-and NVIDIA DLSS (276 MB; the Streamline kit with Ray Reconstruction, frame generation and Reflex;
-GeForce RTX cards only). NVIDIA's programs come under NVIDIA's own licences, which are kept with
-them in `hd/kits/dlss`, and while DLSS is on in the game, NVIDIA's driver updater runs at each
-start and contacts NVIDIA. `sb4 kits --list` lists the kits; `sb4 kits <kit>` fetches one alone.
+**Optional parts** (`--hd` / `--no-hd`, `--dlss`, `--fsr`, `--xess`, or `--no-…`): asked once on a terminal;
+the choice is kept in `hd/choices.txt`. Turning a part off never removes what is already built.
 
-If the checkout is deep, the Windows linker can fail with `LNK1104` (paths over 260 characters):
-`sb4 build` then points cargo's intermediate files at a short folder itself, and says when the
-folder is too deep to build in at all. It also stops at once, saying what to do, when cargo or
-the game files are missing, when the drive is too full, or when the launcher or the game is
-still running.
-
-**Gamepads.** Last, `sb4 build` puts `SDL3.dll` beside the game. It is from
-[SDL](https://github.com/libsdl-org/SDL) 3.4.22, the official Windows release, downloaded once
-into `sdl/` and checked against a pinned SHA-256, under the zlib licence. Through it, PlayStation
-and Switch pads point by turning and by their touchpad, spin with a shake, and vibrate. If the
-download fails, the build still finishes and those pads are read without these features;
-`sb4 sdl` tries again on its own.
-
-**HD texture pack** (optional, as above). Every texture stored in your game files (models, menus, HUD, fonts, effects)
-upscaled 4x per side on your GPU by neural networks, with the game's own mipmaps rebuilt to
-match, and compressed as BC7 into `hd/pack` (about 1.2 GB). The console's dither is taken out
-of each texture first, so the networks do not redraw it as hatching; a copy takes strong lines
-from one faithful network and finer detail only where every network draws it, so what one of
-them invents (cells on stone, strokes on bark) does not get in; it may sharpen only where the
-original has an edge or grain to sharpen, so glows and gradients stay soft; and colour the
-networks shifted is put back. No texture is left out for a bad copy: one the networks cannot
-draw well gets a gentler copy or a plain smooth enlargement. Only textures of one colour, ones
-whose copy would be the same picture, and any the review's list marks to be left as they are
-(one the game reads as numbers, where a changed texel would change the effect; the list names
-none at present) have no copy in the pack. Nor do the parts of Mii faces: they are kept in the
-Mii library's own file, which the builder does not read, and put together while the game runs.
-In the game a few more still show their originals: the hundred or so textures whose smaller
-mip levels are painted to change with distance (cloud layers, lava, some grass), whose copies
-are not finished, and any texture while a draw reads it as numbers and not as a picture (warp
-maps, depth). The first build takes about 50 minutes on a fast GPU; `sb4 hd-pack` makes or finishes it alone and picks up where an interrupted
-run stopped. The models' weights are downloaded once into `hd/models` and checked against a pinned
-SHA-256. The game and the launcher both draw from the pack by default; Settings, Graphics, HD
-textures turns it off for both. Like the rest of your game's files, the pack is git-ignored. Four models share
-the work:
-[4x-PBRify_UpscalerV4](https://github.com/Kim2091/Kim2091-Models) by Kim2091 (CC0), made for
-material surfaces (rock, soil, wood, metal), and three of Venomalia's
-[HDcube](https://github.com/Venomalia/HDcube) models, trained on GameCube and Wii textures:
-4xHDcube3, the faithful one that draws strong lines (outlines, lettering, faces and eyes),
-4xHDcubeDigital-A, a second faithful one, and 4xHDcube-Alpha for transparency and font letter
-shapes, which keeps cut-out edges and text outlines smooth. `sb4 hd-pack --model <name>` picks
-another surface model; `sb4-hd-pack build` also takes `--drawn-model`, `--agreeing-model` and
-`--alpha-model`, and `tools/hd-pack/target/release/sb4-hd-pack models` lists them all.
-
-By hand, the same steps are:
+**By hand**, the same steps are:
 
 ```
 target/release/sb4 recompile extracted            # generates game/code from your files
 target/release/sb4 hd-pack                        # the HD texture pack: hd/pack (optional)
 target/release/sb4 kits fsr xess dlss             # the upscaler kits: hd/kits (optional)
-cargo build --release -p sb4-launcher             # the launcher: target/release/sb4-launcher.exe
+cargo build --release -p sb4-launcher             # the launcher
 target/release/sb4-launcher --write-game-icon extracted game/app/icon.ico
 target/release/sb4-launcher --write-icon extracted launcher/icon.ico
 cargo build --release -p sb4-launcher             # the launcher again, now with its icon
-cd game && cargo build --release                  # the game: game/target/release/sb4-game.exe
-target/release/sb4 sdl                            # SDL3.dll beside the game (from the checkout)
+cd game && cargo build --release                  # the game
+target/release/sb4 sdl                            # SDL3.dll beside the game
 ```
 
-### macOS
+If the checkout is deep, the Windows linker can fail with `LNK1104` (paths over 260 characters); `sb4 build`
+then uses a short folder for cargo's intermediate files and says when the folder is too deep to build in.
 
-The macOS port is new. It was built and run on an Apple Silicon Mac with a stand-in for the
-game's generated code, but the full game has not been run on one yet, so expect rough edges:
-the app, HDR, Low latency, fullscreen modes and the GPU load below were tried with small test
-programs and tests, not yet with the full game.
-It needs an Apple Silicon Mac, a recent stable Rust and [Homebrew](https://brew.sh)'s Vulkan
-loader and MoltenVK (which draws Vulkan through Metal). SDL 3 is optional, for gamepad motion,
-touchpad and vibration. The setup program installs these; by hand:
+**Making a release (maintainers).** In the repository's *Actions* tab: run **release** with a version (it
+builds the APWorld, creates the annotated tag from `.github/release-notes.md` and the GitHub release), then
+run **Windows setup program** with that tag (it builds the installer and attaches it with `SHA256SUMS.txt`).
 
-```
-brew install vulkan-loader molten-vk sdl3
-cargo build --release -p sb4                      # the tools
-target/release/sb4 build                          # everything, from extracted/
-```
+## Building by hand, Linux and macOS
 
-`sb4 build` on a Mac ends by making `target/release/FaceShip.app`: one app with the launcher and
-the game, which plays on a Mac without Homebrew, because the Vulkan loader, MoltenVK and SDL are
-copied into it. Start it by double-clicking it, or with `open target/release/FaceShip.app`.
-`sb4 app` makes it again alone from the programs already built. Its icon is the ship from your
-game files. It is signed ad hoc and not notarized, so on another Mac the first start needs
-right-click, Open. It asks for the macOS the copied libraries were built for (Homebrew's, on the
-Mac that builds it). It says it is a game, which is what macOS gives Game Mode to in fullscreen;
-whether it does for the game the launcher starts has not been tried yet. Run
-from the app, the game keeps its saves in `~/Library/Application Support/sb4-recomp/nand`, not
-inside the app, and the launcher uses that folder too. An app left inside the checkout finds the
-checkout for updates and the game files, and an update makes the app again. An app moved to
-Applications uses the game folder the settings name, and says that updates need a checkout. The
-programs also run on their own as before: `target/release/sb4-launcher` and
-`game/target/release/sb4-game`, with their saves in `game/nand`.
+These are upstream's ports. They build, but the game has not been run with a window and a GPU on Linux, or on
+a Mac, and the Archipelago additions have not been tried there.
 
-`sb4 build` leaves out what is for Windows: the upscaler kits, which are Windows libraries (it
-does not ask about them), and the programs' `.ico` icons. For gamepads it copies Homebrew's
-`libSDL3.dylib` beside the game; without SDL installed it says `brew install sdl3` and goes on,
-and the pads are read without motion, touchpad and vibration. `sb4 sdl` does that step alone.
-`SB4_SDL3_PATH` names another SDL 3 library, and `SB4_VULKAN_LIB` another Vulkan loader. The HD
-texture pack is made on the Mac's GPU through Metal, with the same models and the same checks.
-
-**HDR** uses EDR, on a screen that can show it: a MacBook Pro's XDR display, a Pro Display XDR,
-or an HDR monitor with High Dynamic Range turned on under System Settings, Displays. Elsewhere
-the Display page says so and the game stays in SDR. The picture goes out as extended linear
-sRGB, so there is no HDR format to choose. A Mac says no nits, so 203 nits stands for the white
-of the Mac's own windows, which follows the brightness setting: an automatic paper white makes
-the HUD as bright as that white, and 406 makes it twice as bright. In the game the peak is how
-far above that white the screen reaches now, which is less the brighter the screen is set; the
-launcher, which shows no HDR itself, says the most the screen can reach. Calibrate HDR works as
-on Windows.
-
-**Low latency** (Graphics, off by default) is the Mac's counterpart of NVIDIA Reflex: the screen
-holds two frames and no more, and each frame starts as the one before reaches the screen, so
-what you do shows sooner. It is for when the Mac keeps up with the screen; a frame that takes
-longer than a refresh drops the rate a step (to 60 on a 120 Hz screen). With VSync off it keeps
-one frame ahead of the screen. It needs a MoltenVK that can wait for a present, as Homebrew's
-and the app's can. A Boost chosen on Windows is On here.
-
-**Fullscreen** switches the monitor to the resolution and refresh rate you choose, as exclusive
-fullscreen does on Windows (a ProMotion screen lists 120, 60, 50 and 48 Hz; Automatic keeps the
-current rate). The monitor keeps that mode only while the game is in front: Cmd+Tab, Cmd+H,
-leaving fullscreen (Ctrl+Cmd+F or the green button) and the game's end, even a crash, give the
-desktop its mode back. Where the monitor lists no such mode the game plays borderless and says
-so in its log. Borderless is the system's own fullscreen at the desktop's mode.
-
-The performance overlay's GPU load on a Mac is the whole graphics card's, marked "GPU (all)"
-(macOS keeps no figure for one program), so other apps using it raise it too. Where macOS gives
-none, the overlay estimates the game's own, marked "GPU", as before.
-
-Not on macOS: path tracing (MoltenVK has no ray tracing), DLSS, FSR and XeSS and their frame
-generation (Windows libraries), and VR. In the game, Cmd+, opens the settings menu as F2 does,
-and Ctrl+Cmd+F switches fullscreen. The settings file is kept in
-`~/Library/Application Support/sb4-recomp`.
-
-## Building on Linux
-
-x86-64 Linux, on Wayland or X11, with a Vulkan 1.3 driver (Mesa's RADV or ANV, or NVIDIA's
-own) and a recent stable Rust. Besides those, the build needs a C toolchain, pkg-config and
-libudev's development files (the launcher reads gamepads through it). The game and the launcher
-need the Vulkan loader and SDL 3.2 or newer. SDL gives the game its window, sound and gamepads,
-and the launcher its sound and the list of screens. Both programs load SDL as they start, so no
-ALSA or PipeWire headers are needed: SDL plays through whatever the system uses.
+**Linux (x86-64, Wayland or X11).** A Vulkan 1.3 driver, a C toolchain, pkg-config, libudev's development
+files and SDL 3.2 or newer (Ubuntu 24.04 and older have no package: build it from
+[source](https://github.com/libsdl-org/SDL/releases) or put its `libSDL3.so.0` beside the game).
 
 ```
-sudo apt install build-essential pkg-config libudev-dev libvulkan1 mesa-vulkan-drivers libsdl3-0   # Debian 13, Ubuntu 25.04 and newer
-sudo dnf install gcc pkgconf-pkg-config systemd-devel vulkan-loader mesa-vulkan-drivers SDL3       # Fedora 42 and newer
-sudo pacman -S --needed base-devel systemd-libs vulkan-icd-loader sdl3                            # Arch, with vulkan-radeon, vulkan-intel or nvidia-utils
+sudo apt install build-essential pkg-config libudev-dev libvulkan1 mesa-vulkan-drivers libsdl3-0   # Debian 13, Ubuntu 25.04+
+sudo dnf install gcc pkgconf-pkg-config systemd-devel vulkan-loader mesa-vulkan-drivers SDL3       # Fedora 42+
+sudo pacman -S --needed base-devel systemd-libs vulkan-icd-loader sdl3                             # Arch (+ vulkan-radeon / vulkan-intel / nvidia-utils)
+sh sb4.sh build
 ```
 
-Ubuntu 24.04 and older have no SDL 3 package. Build SDL 3.2 or newer from
-[its source](https://github.com/libsdl-org/SDL/releases) and either install it, or put its
-`libSDL3.so.0` beside the game (`game/target/release`), where the game looks first.
+Differences from Windows: no DLSS/FSR/XeSS kits; path tracing uses the port's own denoiser; Reflex where
+NVIDIA's driver offers it; HDR on KDE Plasma 6 (Wayland) or gamescope; OpenXR runtimes found through
+`XR_RUNTIME_JSON` or `~/.config/openxr/1/`. `sb4 build` also installs `.desktop` entries (`--no-desktop` skips them).
 
-```
-sh sb4.sh build                                   # builds the tools, then everything, from extracted/
-```
+**macOS (Apple Silicon).** Needs Rust and [Homebrew](https://brew.sh) (`brew install vulkan-loader molten-vk sdl3`).
+`sb4 build` ends by making `target/release/FaceShip.app`, with the Vulkan loader, MoltenVK and SDL copied into
+it (signed ad hoc, not notarized: right-click, Open on another Mac). No path tracing, upscalers or VR; HDR goes
+through EDR and a Low latency mode stands in for Reflex.
 
-`sb4.sh` builds `sb4` and runs it; `cargo build --release -p sb4` and `target/release/sb4 build` do
-the same. On Linux, `sb4 build` leaves out the upscaler kits (DLSS, FSR 3, XeSS and their
-frame generation are Windows programs) and SDL3.dll. Each program's icon is a PNG file beside it:
-`target/release/sb4-launcher.png` and `game/target/release/sb4-game.png`. Last, the build puts
-`sb4-launcher.desktop` and `sb4-game.desktop` in `~/.local/share/applications`, so the launcher
-is in the desktop's app menu as FaceShip Launcher, and the game's window has its name and icon.
-`--no-desktop` leaves them out. The build also says where the game's SDL 3 is, or that none was
-found. The programs are `target/release/sb4-launcher` and `game/target/release/sb4-game`.
+## What FaceShip itself gives you
 
-What is different from Windows:
+FaceShip is a static recompilation: every PowerPC function in the game's executable is translated ahead of time
+into Rust and runs natively against a Rust reimplementation of the console. No emulator core, interpreter or JIT.
 
-- **Graphics.** The upscaler and frame generation rows are not shown. Path tracing uses the
-  port's own denoiser. Reflex is offered where NVIDIA's driver has `VK_NV_low_latency2`.
-- **HDR.** HDR10 works where the desktop offers it to games: KDE Plasma 6 on Wayland, or
-  gamescope. Elsewhere the picture is SDR. Linux does not say whether a screen can show HDR, so
-  the settings say so. The brightness comes from the settings and the HDR calibration.
-- **Windows and screens.** SDL uses Wayland where there is one, else X11
-  (`SDL_VIDEO_DRIVER=x11` picks X11). Screens are named as SDL names them.
-- **Sound.** The game and the launcher play on the device chosen in the settings, or follow the
-  desktop's default device. The console's surround goes to rear speakers where the device has
-  them.
-- **VR.** OpenXR runtimes are found the Linux way: the file `XR_RUNTIME_JSON` names, else
-  `active_runtime.x86_64.json` or `active_runtime.json` in `~/.config/openxr/1/`, then in
-  `/etc/xdg/openxr/1/`. For example, Monado or SteamVR. It has not been tried with a headset.
+- **The whole game**: all 250 missions and the eight world maps, with music and sound, three languages
+  (English, French, Spanish) and saves.
+- **Any screen**: any aspect ratio (16:9, 21:9, 32:9 or custom) with the 3D view widened, not stretched;
+  windowed, borderless or exclusive fullscreen.
+- **Any frame rate**: the game keeps its 60 ticks a second and frames are drawn between them, uncapped or capped.
+- **Graphics**: Vulkan, MSAA, internal resolution from 480p to 4320p, native HDR (HDR10 and scRGB), NVIDIA DLSS
+  (Ray Reconstruction, frame generation), AMD FSR 3 (frame generation), Intel XeSS, NVIDIA Reflex.
+- **Path tracing**: light, shadows, bounce light and reflections on any GPU with Vulkan ray tracing.
+- **HD textures**: an optional pack of the game's own textures upscaled 4x per side, made on your PC from your
+  files (about 1.2 GB, about 50 minutes on a fast GPU). Dolphin-format texture packs also work, and the game can
+  dump its textures to make one (keep dumps out of the repository).
+- **Controls**: keyboard and mouse, XInput pads, PlayStation and Switch pads through SDL 3 (pointing by turning
+  the pad or by its touchpad, shake to spin, vibration). Everything is rebindable. A second player can join
+  (Co-Star Mode).
+- **In the game**: F2 opens a settings menu (graphics, sound, controls, mod options), a real pause, fast-forward,
+  text speed, saves with backups, kept crash reports.
+- **VR**: a theater mode through OpenXR.
+- **The launcher**: dressed in the game's own graphics and sounds (read from your files at run time), with every
+  setting, the controls, the game files, saves and updates.
 
-## Playing
+**Upscaler kits** are each their maker's own program, fetched into `hd/kits` (never into the repository) and
+checked against a pinned hash: AMD FSR (73 MB), Intel XeSS (77 MB), NVIDIA DLSS (276 MB, GeForce RTX only; NVIDIA's
+licences are kept with it, and while DLSS is on, NVIDIA's driver updater contacts NVIDIA at each start).
+`sb4 kits --list` lists them. **Gamepads** use `SDL3.dll` 3.4.22, downloaded once and checked against a pinned SHA-256.
 
-Start `target/release/sb4-launcher.exe` (on Linux and macOS `target/release/sb4-launcher`, which
-`sb4 build` on Linux also puts in the desktop's app menu as FaceShip Launcher), pick your game
-folder or disc image if it does not find it on its own, set your controls, and press Play. The
-launcher stays open while you play. The game can also be started on its own: from `game/`, run
-`target/release/sb4-game` (`.exe` on Windows). [PLAN.md](PLAN.md) lists its options.
+Left out on purpose: the Wii Remote wrist-strap warning at boot and the HOME menu.
 
-In the game, F2 opens the settings menu (on macOS also Cmd+,): graphics, sound, controls and the
-game's own options, and Quit Game. Settings are kept in one file the launcher and the game share
-(on Windows in `%APPDATA%\sb4-recomp`).
+[PLAN.md](PLAN.md) has upstream's design notes, measurements and the game's own command-line options.
+[docs/ARCHIPELAGO.md](docs/ARCHIPELAGO.md) is the detailed (French) developer log of the Archipelago mod:
+which game functions are hooked and why.
 
-A texture pack made for the game in the Dolphin emulator's format (a folder of `tex1_...` PNG or
-DDS pictures) can be shown too: choose its folder under Graphics in the launcher. Its pictures
-come before the HD pack's copies; a texture it has no picture for, or whose file cannot be read,
-keeps the HD pack's copy (or the game's own). To make one, turn on Dump textures there (the game then writes
-each texture it shows to `texture-dump` beside the settings file), or write them all at once with
-`sb4-hd-pack export <game-folder> <out-folder>`; [PLAN.md](PLAN.md), "Texture packs and texture
-dumping", says what is read and what is not. Dumped pictures are game data: keep them out of the
-repository.
+## Troubleshooting
 
-## Updates
+- **Nothing happens / the game is vanilla**: check `archipelago.toml` exists in `%APPDATA%\sb4-recomp\` with a
+  `server` and a `slot`, and that `enabled` is not `false`.
+- **Cannot connect**: read `archipelago.log`. Check the address, port, slot name (exact) and password. For a
+  local server use `ws://localhost:38281`.
+- **Setup says it needs a key**: your image is encrypted. Extract the game with Dolphin instead, or provide the
+  common key file ([The common key](#the-common-key)).
+- **The setup cannot find the game**: make sure it is the US copy (SB4E01).
+- **A galaxy crashes on load**: try `real_freeze = false`, then `count_stars = false` / `apply_stars = false`
+  to narrow it down, and send `archipelago.log` and the crash report.
+- **The launcher cannot update**: Git is missing, tracked files were modified, or the copy has no `.git` folder
+  ([Updating](#updating)).
+- **Wrong version of the game / strange behavior in an old save**: use a new empty save for each multiworld.
 
-A copy made by the setup program is updated by running a newer setup program (its Updates screen
-says so). In a git checkout, the launcher looks for a new version as it starts (Settings, Updates). It
-follows releases (`vMAJOR.MINOR.PATCH` tags on `main`, whose notes it shows), or every new commit
-of `main` if you choose nightly. An update fetches the new source into the checkout and builds it
-with `sb4 build` from your own game files, keeping your choices of the optional parts. The
-launcher holds no password or token: it goes through the git program, signed in as you are.
-See [launcher/README.md](launcher/README.md), "Updates".
+## Repository layout
 
-## Status
+| Path | What it holds |
+|---|---|
+| `apworld/` | the Archipelago world (Python), including the game's data and logic |
+| `ap/` | scripts that build the APWorld and its data |
+| `crates/archipelago/` | the Archipelago client and tracker logic (Rust) |
+| `game/` | the game: the recompiled code's host, `sb4.cfg` (functions and hooks) and `app/src/archipelago.rs` (the mod's hooks) |
+| `crates/look/`, `crates/render/` | the in-game menus, tracker, pop-ups and shop; the renderer |
+| `launcher/`, `tools/sb4/` | the launcher; the `sb4` tools and the setup program |
+| `.github/` | the release and Windows-setup workflows |
+| `docs/` | the Archipelago developer notes |
 
-1.0.0 is the first release. On Windows the whole game plays: every mission and world map has
-been visited, and each option above was tried in the game ([PLAN.md](PLAN.md) has the
-measurements). The Linux port builds and passes its tests, and the game runs headless (no window,
-built and run under WSL), but it has not yet been run with a window, a GPU and sound. The macOS
-port was built and run on a Mac with a stand-in for the game's code, but the game itself has not
-yet run on a Mac. Expect rough edges on both. The Windows setup program was run from a disc's
-files to a built launcher; the Linux one was run under WSL up to the build; the macOS one is
-built by GitHub Actions and has not yet been run.
-Known gaps:
+## Credits and license
 
-- In the HD pack, the textures whose smaller mip levels are painted to change with distance
-  (cloud layers, lava, some grass) still show their originals.
-- On Linux, the window, drawing, sound and pads have not yet been seen on a PC with a GPU; the
-  HD texture pack builder has not been tried (build with `sb4 build --no-hd`); VR has not been
-  tried with a headset; and HDR needs KDE Plasma 6 on Wayland or gamescope.
-- On macOS there is no path tracing, upscaler or VR; a Low latency mode stands in for Reflex, and
-  HDR goes through EDR. `sb4 build` makes `FaceShip.app`, which has not yet been tried on another
-  Mac.
+- **FaceShip**, the recompilation, renderer, launcher, HD pipeline and tools: [tangerineturtle1](https://github.com/tangerineturtle1/Faceship).
+- **FaceShip Archipelago**, the multiworld mod, APWorld, tracker, shop, setup and update changes: made with Claude (Anthropic).
+- HD upscaling models: [4x-PBRify_UpscalerV4](https://github.com/Kim2091/Kim2091-Models) by Kim2091 (CC0) and
+  [HDcube](https://github.com/Venomalia/HDcube) by Venomalia. [SDL](https://github.com/libsdl-org/SDL) is under the zlib licence.
+- [Archipelago](https://archipelago.gg) is a project of its community.
 
-[PLAN.md](PLAN.md) has the design, the measurements and what is open.
-
-## License
-
-FaceShip's own code is free software under the GNU General Public License, version 3 or (at your
-option) any later version; see [LICENSE](LICENSE). It covers this project's code only. The game,
-its code and its assets belong to their owners and are not part of this repository or its
-releases.
+FaceShip's own code is free software under the **GNU General Public License, version 3 or (at your option) any
+later version**; see [LICENSE](LICENSE). It covers this project's code only. *Super Mario Galaxy 2*, its code and
+its assets belong to Nintendo and are not part of this repository or its releases. This project is unofficial and
+not affiliated with or endorsed by Nintendo.
