@@ -131,7 +131,16 @@ one you leave is kept.
 
 ## Connecting the game
 
-Create a file called `archipelago.toml` next to FaceShip's `settings.toml`, in `%APPDATA%\sb4-recomp\`:
+There are two ways; use whichever you prefer.
+
+**From the launcher (easiest).** On the launcher's home screen, open **Archipelago Settings** and fill in
+**Server**, **Slot name** and **Password** (leave the password empty if the room has none). Click a field to
+type in it and press Enter when done. These are saved in FaceShip's settings file, which the game reads when it
+starts. With the server and slot left empty, the game is the plain game. (The password is stored in that file
+as you type it.)
+
+**Or with a file.** Create a file called `archipelago.toml` next to FaceShip's `settings.toml`, in
+`%APPDATA%\sb4-recomp\`:
 
 ```toml
 server = "archipelago.gg:38281"
@@ -143,7 +152,8 @@ For a server on your own PC, use `server = "ws://localhost:38281"`. The game tri
 reconnects by itself every 5 seconds. Without this file (or with `enabled = false`) the game is the plain
 game and nothing from the mod runs.
 
-Other keys of `archipelago.toml` (all optional; booleans are `true` / `false`):
+Other keys of `archipelago.toml` (all optional; booleans are `true` / `false`). The launcher's Archipelago
+Settings page also has an **Advanced** box where you can type these lines, one per line, instead of editing the file:
 
 | Key | Default | What it does |
 |---|---|---|
