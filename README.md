@@ -1,5 +1,11 @@
 # FaceShip
 
+> **FaceShip Archipelago** is a fork of [tangerineturtle1/Faceship](https://github.com/tangerineturtle1/Faceship) that adds
+> [Archipelago](https://archipelago.gg) multiworld support for Super Mario Galaxy 2 (an in-game client, an APWorld and an
+> in-game tracker). It was made with Claude. See [docs/ARCHIPELAGO.md](docs/ARCHIPELAGO.md). Its releases carry the
+> APWorld and the Windows setup program; the launcher updates from this repository.
+
+
 A static recompilation, in Rust, of the USA release of a Wii game (game ID `SB4E01`), with a
 Vulkan renderer and its own launcher. Every PowerPC function in the game's executable is
 translated ahead of time into Rust and runs natively against a Rust reimplementation of the

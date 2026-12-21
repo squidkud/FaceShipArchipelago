@@ -1,0 +1,66 @@
+# Builds the Windows setup program of a release (sb4 with the release's source in it; see
+# tools/sb4/src/setup.rs) and adds it, with its checksum, to that release's files. Started by hand
+# (Actions, "Windows setup program", Run workflow) with the release's tag, which has to be
+# pushed already (the "release" workflow makes the tag and the release).
+name: Windows setup program
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release's tag, such as v1.2.1"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the tag's name
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "not a release tag: $TAG"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Build the setup program, with the release's source in it
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git archive --format=zip -o "$RUNNER_TEMP/source.zip" HEAD
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          export SB4_SETUP_SOURCE="$(cygpath -w "$RUNNER_TEMP/source.zip")"
+          cargo build --release --locked -p sb4 --features gui
+          mkdir -p out
+          cp target/release/sb4.exe "out/FaceShip-Setup-$TAG-windows-x64.exe"
+
+      - name: Add it, and its line in SHA256SUMS.txt, to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          cd out
+          FILE="FaceShip-Setup-$TAG-windows-x64.exe"
+          ASSETS="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          if grep -qxF SHA256SUMS.txt <<< "$ASSETS"; then
+            gh release download "$TAG" --pattern SHA256SUMS.txt --output sums.txt
+          else
+            : > sums.txt
+          fi
+          grep -vF "  $FILE" sums.txt > SHA256SUMS.txt || true
+          sha256sum "$FILE" >> SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" "$FILE" SHA256SUMS.txt --clobber
