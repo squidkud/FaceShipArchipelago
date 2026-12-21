@@ -30,6 +30,12 @@ const SOURCE: Option<&[u8]> = Some(include_bytes!(concat!(env!("OUT_DIR"), "/sou
 #[cfg(not(setup_source))]
 const SOURCE: Option<&[u8]> = None;
 
+/// The release's tag, when the setup program was built (the release workflow sets it).
+const RELEASE_TAG: Option<&str> = option_env!("SB4_SETUP_TAG");
+
+/// Where this fork's updates come from: the folder is made a checkout of it, so that the launcher can update it.
+const UPDATE_REPO: &str = "https://github.com/squidkud/FaceShipArchipelago.git";
+
 /// Whether this program carries a release's source, and so is the setup program.
 pub fn is_setup_program() -> bool {
     SOURCE.is_some()
@@ -161,19 +167,22 @@ pub(crate) enum Install {
 /// Everything, as the module says. `alone` is a start with no arguments (a double-click).
 pub fn run(args: &Args, alone: bool) -> AnyResult<()> {
     let ask = Ask { can: build::on_a_terminal(), agreed: args.flags.contains_key("yes") };
-    println!("Starship {} setup", env!("CARGO_PKG_VERSION"));
+    println!("FaceShip Archipelago {} setup", env!("CARGO_PKG_VERSION"));
     println!();
     say(
-        "This builds Starship on this PC from your own copy of the game: nothing of the game is downloaded, and \
-         everything stays in one folder. Rust, the build's libraries and any optional parts you choose come from the \
-         internet. The questions come first; then it works on its own, for about 15 minutes the first time (longer if \
+        "This is FaceShip Archipelago: FaceShip, the PC version of Super Mario Galaxy 2, with Archipelago multiworld \
+         support. It builds on this PC from your own copy of the game: nothing of the game is downloaded, and \
+         everything stays in one folder. Use a US copy of the game (game ID SB4E01): it is the only one that works. \
+         The most reliable way is to extract the game first (in Dolphin: right-click the game, Properties, Filesystem, \
+         Extract Entire Disc) and choose that folder here; a disc image works too. Rust, Git (for updates), the build's \
+         libraries and any optional parts you choose come from the internet. The questions come first; then it works on its own, for about 15 minutes the first time (longer if \
          Rust or the build tools are installed first, and about 50 minutes more for the HD texture pack).",
     );
     if alone && !ask.can {
         say("Nobody can answer questions here, so every question takes its default, and nothing is installed.");
     }
 
-    heading("Where Starship goes");
+    heading("Where FaceShip Archipelago goes");
     let (root, unpack, remember) = place(args, &ask)?;
     println!("Folder: {}", root.display());
 
@@ -212,7 +221,7 @@ pub fn run(args: &Args, alone: bool) -> AnyResult<()> {
             .collect();
         println!("Built as they come: {}.", parts.join("; "));
     }
-    let shortcuts = cfg!(windows) && !args.flags.contains_key("no-shortcuts") && ask.yes("Put Starship on the desktop and in the Start menu?", true);
+    let shortcuts = cfg!(windows) && !args.flags.contains_key("no-shortcuts") && ask.yes("Put FaceShip Archipelago on the desktop and in the Start menu?", true);
 
     // Room for all of it, before any of it starts.
     let mut need = build::needed_gb(&root, &wanted);
@@ -244,11 +253,14 @@ pub fn run(args: &Args, alone: bool) -> AnyResult<()> {
     check_rust()?;
 
     if unpack {
-        heading("Starship's source");
+        heading("FaceShip Archipelago's source");
         unpack_source(&root)?;
         if remember {
             remember_folder(&root);
         }
+    }
+    if unpack && let Err(e) = link_updates(&root) {
+        println!("note: the launcher will not be able to update this folder ({e}).");
     }
     if changed && let Err(e) = choices.write(&root) {
         println!("note: your choices could not be kept ({e}); the build asks again");
@@ -274,8 +286,9 @@ pub fn run(args: &Args, alone: bool) -> AnyResult<()> {
     };
     println!("To play later, start {later}{}", launcher.display());
     say(
-        "To update Starship, run a newer setup program and choose this folder: it keeps your game's files, your choices \
-         and the HD pack. To add or leave out an optional part, run this one again and change them.",
+        "To update FaceShip Archipelago, open the launcher and use its Updates page: it fetches the new version from \
+         github.com/squidkud/FaceShipArchipelago and rebuilds, keeping your game's files, your choices and the HD pack. To add \
+         or leave out an optional part, run this setup program again and change them.",
     );
     if let Some(missing) = missing_to_play(&root) {
         say(&format!("The launcher is not started: {missing}"));
@@ -285,6 +298,63 @@ pub fn run(args: &Args, alone: bool) -> AnyResult<()> {
             Err(e) => println!("note: the launcher could not be started ({e}); start it from {}", launcher.display()),
         }
     }
+    Ok(())
+}
+
+/// Git, where it can be run from.
+fn find_git() -> Option<PathBuf> {
+    let works = |program: &Path| command(program).arg("--version").output().is_ok_and(|o| o.status.success());
+    let mut places = vec![PathBuf::from("git")];
+    if cfg!(windows) {
+        for var in ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(var) {
+                let base = PathBuf::from(base);
+                places.push(base.join("Git").join("cmd").join("git.exe"));
+                places.push(base.join("Programs").join("Git").join("cmd").join("git.exe"));
+            }
+        }
+    }
+    places.into_iter().find(|p| works(p))
+}
+
+/// Makes the folder a git checkout of this fork at the release's tag (the files are the tag's own), so that the
+/// launcher's Updates page can update it. Installs Git first on Windows where it is missing.
+fn link_updates(root: &Path) -> Result<(), String> {
+    let Some(tag) = RELEASE_TAG.filter(|t| !t.is_empty()) else { return Ok(()) };
+    if root.join(".git").exists() {
+        return Ok(());
+    }
+    let git = match find_git() {
+        Some(git) => git,
+        None => {
+            #[cfg(windows)]
+            {
+                println!("Installing Git (for updates), through winget.");
+                let _ = command("winget")
+                    .args(["install", "--id", "Git.Git", "--exact", "--source", "winget", "--silent"])
+                    .args(["--accept-package-agreements", "--accept-source-agreements"])
+                    .status();
+            }
+            find_git().ok_or("Git is not installed: install it from git-scm.com, then run this setup program again")?
+        }
+    };
+    let run = |args: &[&str]| -> Result<String, String> {
+        let output = command(&git).current_dir(root).args(args).stdin(Stdio::null()).output().map_err(|e| format!("git could not start: {e}"))?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        } else {
+            Err(format!("git {} failed: {}", args.first().copied().unwrap_or(""), String::from_utf8_lossy(&output.stderr).trim()))
+        }
+    };
+    run(&["init", "-q", "-b", "main"])?;
+    run(&["remote", "add", "origin", UPDATE_REPO])?;
+    let tag_ref = format!("+refs/tags/{tag}:refs/tags/{tag}");
+    run(&["fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main", &tag_ref])?;
+    let commit = run(&["rev-parse", &format!("refs/tags/{tag}^{{commit}}")])?;
+    run(&["update-ref", "HEAD", &commit])?;
+    // The index from that commit; the files stay as they are.
+    run(&["reset", "-q"])?;
+    println!("Updates: this folder follows {UPDATE_REPO} (at {tag}).");
     Ok(())
 }
 
@@ -328,7 +398,7 @@ fn place(args: &Args, ask: &Ask) -> AnyResult<(PathBuf, bool, bool)> {
         Some(dir) => (absolute(Path::new(dir)), false),
         None => {
             let suggested = suggested_folder();
-            let typed = ask.line(&format!("Starship goes in {}.\nPress Enter for that, or type (or drag in) another folder:", suggested.display()));
+            let typed = ask.line(&format!("FaceShip Archipelago goes in {}.\nPress Enter for that, or type (or drag in) another folder:", suggested.display()));
             match typed {
                 Some(typed) if !typed.is_empty() => (absolute(Path::new(&unquote(&typed))), true),
                 _ => (suggested, ask.can),
@@ -337,7 +407,7 @@ fn place(args: &Args, ask: &Ask) -> AnyResult<(PathBuf, bool, bool)> {
     };
     let (root, unpack) = resolve_folder(&chosen)?;
     if !unpack {
-        println!("That is a git checkout of Starship: its own source is built, and nothing is unpacked into it.");
+        println!("That is a git checkout of FaceShip Archipelago: its own source is built, and nothing is unpacked into it.");
         return Ok((root, false, false));
     }
     Ok((root, true, remember))
@@ -349,7 +419,7 @@ pub(crate) fn suggested_folder() -> PathBuf {
     let here = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
     here.filter(|dir| is_install(dir))
         .or_else(|| remembered_folder().filter(|dir| is_install(dir)))
-        .unwrap_or_else(|| home().join("Starship"))
+        .unwrap_or_else(|| home().join("FaceShipArchipelago"))
 }
 
 /// The folder Starship really goes in for a chosen one, and whether the source is unpacked there
@@ -371,13 +441,13 @@ pub(crate) fn resolve_folder(chosen: &Path) -> Result<(PathBuf, bool), String> {
             }))
     };
     if full(&root) {
-        root = root.join("Starship");
+        root = root.join("FaceShipArchipelago");
         if full(&root) {
             return Err(format!("{} has other things in it: choose another folder", root.display()));
         }
     }
     if root.is_file() {
-        return Err(format!("{} is a file, not a folder: choose a folder for Starship", root.display()));
+        return Err(format!("{} is a file, not a folder: choose a folder for FaceShip Archipelago", root.display()));
     }
     Ok((root, true))
 }
@@ -590,7 +660,7 @@ fn key_opens(image: &Path, key: &[u8; 16]) -> bool {
 }
 
 /// What to do about an encrypted image with no key.
-const NO_KEY: &str = "this disc image is encrypted and needs the Wii's common key, which Starship does not include. Put the key file \
+const NO_KEY: &str = "this disc image is encrypted and needs the Wii's common key, which FaceShip Archipelago does not include. Put the key file \
     beside the image (with \"key\" in its name) and run setup again, or give it as --common-key <file>. Or make an RVZ \
     image of the game with Dolphin (right-click it, Convert File): an RVZ image needs no key";
 
@@ -652,7 +722,7 @@ fn key_for(image: &Path, args: &Args, ask: &Ask) -> AnyResult<Option<[u8; 16]>> 
         return Ok(Some(load_key_file(&path)?));
     }
     say(
-        "This disc image keeps the game encrypted, so reading it needs the Wii's common key, which Starship does not \
+        "This disc image keeps the game encrypted, so reading it needs the Wii's common key, which FaceShip Archipelago does not \
          include. (An RVZ or WIA image made with Dolphin needs no key.)",
     );
     loop {
@@ -934,7 +1004,7 @@ fn plan_rust(ask: &Ask) -> AnyResult<Option<Install>> {
             println!("Rust: found.");
             return Ok(None);
         };
-        println!("Rust {}.{} is here, and Starship needs {major}.{minor} or newer.", version.0, version.1);
+        println!("Rust {}.{} is here, and FaceShip Archipelago needs {major}.{minor} or newer.", version.0, version.1);
         let Some(rustup) = rust_program("rustup") else {
             return Err(format!(
                 "this Rust is too old and did not come with rustup: remove it (your system's Rust package), then run setup again to install Rust {major}.{minor} or newer through rustup"
@@ -947,7 +1017,7 @@ fn plan_rust(ask: &Ask) -> AnyResult<Option<Install>> {
         return Ok(Some(Install::RustUpdate { rustup }));
     }
     say(
-        "Rust, the language Starship is written in, is needed to build it. Its installer, rustup, comes from rust-lang.org: \
+        "Rust, the language FaceShip Archipelago is written in, is needed to build it. Its installer, rustup, comes from rust-lang.org: \
          it puts Rust in your user folder (about 1 GB) and adds it to your PATH.",
     );
     if !ask.install("Install Rust now?") {
@@ -1014,7 +1084,7 @@ fn check_rust() -> AnyResult<()> {
     if let Some(version) = installed_rust()
         && version < OLDEST_RUST
     {
-        return Err(format!("Rust {}.{} is here, and Starship needs {major}.{minor} or newer: run `rustup update stable`, then run setup again", version.0, version.1).into());
+        return Err(format!("Rust {}.{} is here, and FaceShip Archipelago needs {major}.{minor} or newer: run `rustup update stable`, then run setup again", version.0, version.1).into());
     }
     Ok(())
 }
@@ -1157,7 +1227,7 @@ fn plan_mac(ask: &Ask) -> AnyResult<Vec<Install>> {
         return Ok(Vec::new());
     }
     let names = missing.join(" ");
-    if !ask.install(&format!("Starship needs Homebrew's {}. Install them now (brew install {names})?", missing.join(", "))) {
+    if !ask.install(&format!("FaceShip Archipelago needs Homebrew's {}. Install them now (brew install {names})?", missing.join(", "))) {
         return Err(format!("run `brew install {names}` in Terminal, then run setup again").into());
     }
     Ok(vec![Install::Brew { brew, names: missing }])
@@ -1345,7 +1415,7 @@ fn add_shortcuts(root: &Path) {
                 if let Some(path) = line.strip_prefix("made ") {
                     println!("Shortcut: {path}");
                 } else if let Some(path) = line.strip_prefix("kept ") {
-                    println!("note: {path} starts another copy of Starship, so it was left as it is");
+                    println!("note: {path} starts another copy of FaceShip Archipelago, so it was left as it is");
                 }
             }
         }

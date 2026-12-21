@@ -44,7 +44,7 @@ impl UpdateError {
             Self::NoNetwork => "Could not reach GitHub. Check the internet connection, then check again.".into(),
             Self::NotSignedIn => "GitHub did not let git in. Sign in to GitHub in git, then check again.".into(),
             Self::TimedOut => "GitHub took too long to answer. Try again in a moment.".into(),
-            Self::NotCheckout => "This copy of the launcher is not inside a git checkout of the project, so it cannot update itself. To update it, run a newer Starship setup program.".into(),
+            Self::NotCheckout => "This copy of the launcher is not inside a git checkout of the project, so it cannot update itself. To update it, run the FaceShip Archipelago setup program again.".into(),
             Self::NoOrigin => "This copy of the project has no GitHub address, so it cannot update itself.".into(),
             Self::CargoMissing => format!("Rust was not found on this {}, so the update cannot be built. Install it from rustup.rs, then try again.", this_computer()),
             Self::Refused(why) => why.clone(),

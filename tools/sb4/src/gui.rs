@@ -43,7 +43,7 @@ pub fn run() -> bool {
     let backends = if cfg!(target_os = "macos") { eframe::wgpu::Backends::METAL } else { eframe::wgpu::Backends::VULKAN };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(format!("Starship {} setup", env!("CARGO_PKG_VERSION")))
+            .with_title(format!("FaceShip Archipelago {} setup", env!("CARGO_PKG_VERSION")))
             .with_app_id("starship-setup")
             .with_inner_size(SIZE)
             .with_resizable(false)
@@ -60,7 +60,7 @@ pub fn run() -> bool {
     let flag = opened.clone();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         eframe::run_native(
-            "Starship setup",
+            "FaceShip Archipelago setup",
             options,
             Box::new(move |cc| {
                 flag.store(true, Ordering::SeqCst);
@@ -522,7 +522,7 @@ impl Setup {
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.add_space(4.0);
-                ui.label(RichText::new("Starship").size(27.0).strong().color(TEXT));
+                ui.label(RichText::new("FaceShip Archipelago").size(27.0).strong().color(TEXT));
                 ui.label(RichText::new(line).color(DIM));
             });
         });
@@ -537,9 +537,10 @@ impl Setup {
                 status(ui, "✔", GOOD, "Your game's files are in this folder already.");
                 return;
             }
+            ui.label(RichText::new("Use a US copy of the game (ID SB4E01). Best: the extracted game folder (in Dolphin: right-click the game, Properties, Filesystem, Extract Entire Disc).").small().color(WARN));
             match &self.game_state {
                 GameState::NotChosen => {
-                    ui.label(RichText::new("Choose your disc image (ISO, WBFS, CISO, WIA or RVZ) or extracted game folder, or drop it on this window.").color(DIM));
+                    ui.label(RichText::new("Choose your extracted game folder (best) or your disc image (ISO, WBFS, CISO, WIA or RVZ), or drop it on this window.").color(DIM));
                 }
                 GameState::Ready => {
                     if let Some(game) = &self.game {
@@ -591,7 +592,7 @@ impl Setup {
                     if let KeyState::Bad(e) = &self.key {
                         status(ui, "✖", BAD, e);
                     } else {
-                        status(ui, "⚠", WARN, "This disc image is encrypted: reading it needs the Wii common key, which Starship does not include.");
+                        status(ui, "⚠", WARN, "This disc image is encrypted: reading it needs the Wii common key, which FaceShip Archipelago does not include.");
                     }
                     ui.horizontal(|ui| {
                         if ui.button("Choose key file…").clicked() {
@@ -608,13 +609,13 @@ impl Setup {
             match &self.root {
                 Ok((root, false)) => {
                     let _ = root;
-                    ui.label(RichText::new("A git checkout of Starship: it is built as it is.").small().color(DIM));
+                    ui.label(RichText::new("A git checkout of FaceShip Archipelago: it is built as it is.").small().color(DIM));
                 }
                 Ok((root, true)) if *root != self.folder => {
-                    ui.label(RichText::new(format!("That folder has other things in it, so Starship goes in {}.", root.display())).small().color(DIM));
+                    ui.label(RichText::new(format!("That folder has other things in it, so FaceShip Archipelago goes in {}.", root.display())).small().color(DIM));
                 }
                 Ok((root, true)) if setup::is_install(root) => {
-                    ui.label(RichText::new("Starship is here already: it is updated, and your game's files and choices are kept.").small().color(DIM));
+                    ui.label(RichText::new("FaceShip Archipelago is here already: it is updated, and your game's files and choices are kept.").small().color(DIM));
                 }
                 Ok(_) => {}
                 Err(e) => status(ui, "✖", BAD, e),
@@ -647,7 +648,7 @@ impl Setup {
             let what = match kind {
                 Pick::Image | Pick::GameFolder => "Your disc image or game folder",
                 Pick::Key => "The key file",
-                Pick::Folder => "Where Starship goes",
+                Pick::Folder => "Where FaceShip Archipelago goes",
             };
             let mut done = false;
             ui.horizontal(|ui| {
@@ -744,7 +745,7 @@ impl Setup {
         if finished.ok {
             self.header(ui, "Setup is finished");
             card(ui, "Ready", |ui| {
-                ui.label(RichText::new("✔  Starship is ready to play.").size(20.0).strong().color(GOOD));
+                ui.label(RichText::new("✔  FaceShip Archipelago is ready to play.").size(20.0).strong().color(GOOD));
                 if finished.took > Duration::ZERO {
                     ui.label(RichText::new(format!("Set up in {}.", clock(finished.took))).color(DIM));
                 }
@@ -759,7 +760,7 @@ impl Setup {
                     }
                 };
                 ui.add(egui::Label::new(RichText::new(later).color(DIM)).wrap());
-                ui.add(egui::Label::new(RichText::new("To update Starship later, run a newer setup program and choose the same folder.").small().color(DIM)).wrap());
+                ui.add(egui::Label::new(RichText::new("To update FaceShip Archipelago later, open the launcher and use its Updates page.").small().color(DIM)).wrap());
                 if let Some(note) = &finished.note {
                     ui.add_space(4.0);
                     status(ui, "⚠", WARN, note);
@@ -1049,9 +1050,9 @@ impl Progress {
                     self.begin(0.0, 0.12, 240.0);
                     "Installing what building needs"
                 }
-                "Starship's source" => {
+                "FaceShip Archipelago's source" => {
                     self.begin(0.12, 0.14, 3.0);
-                    "Unpacking Starship"
+                    "Unpacking FaceShip Archipelago"
                 }
                 "The game's files" => {
                     self.begin(0.14, 0.25, 0.0);
@@ -1282,7 +1283,7 @@ fn pick_native(kind: Pick, start: Option<&Path>, frame: &eframe::Frame) -> Optio
         Pick::Image => dialog.set_title("Your disc image").add_filter("Disc images", setup::IMAGE_EXTENSIONS).add_filter("All files", &["*"]).pick_file(),
         Pick::GameFolder => dialog.set_title("Your extracted game folder").pick_folder(),
         Pick::Key => dialog.set_title("The Wii common key").pick_file(),
-        Pick::Folder => dialog.set_title("Where Starship goes").pick_folder(),
+        Pick::Folder => dialog.set_title("Where FaceShip Archipelago goes").pick_folder(),
     }
 }
 
@@ -1302,7 +1303,7 @@ fn pick_linux(kind: Pick, start: Option<&Path>) -> Option<PathBuf> {
         Pick::Image => "Your disc image",
         Pick::GameFolder => "Your extracted game folder",
         Pick::Key => "The Wii common key",
-        Pick::Folder => "Where Starship goes",
+        Pick::Folder => "Where FaceShip Archipelago goes",
     };
     let patterns: Vec<String> = setup::IMAGE_EXTENSIONS.iter().flat_map(|e| [format!("*.{e}"), format!("*.{}", e.to_ascii_uppercase())]).collect();
     let mut command = if build::find_on_path("zenity", path.as_deref()).is_some() {
@@ -1363,7 +1364,7 @@ mod tests {
         progress.began = Some(Instant::now() - Duration::from_secs(100_000));
         assert!((progress.shown() - 0.92).abs() < 1e-3);
         // A stage never takes the bar back.
-        progress.line("== Starship's source");
+        progress.line("== FaceShip Archipelago's source");
         assert!(progress.shown() > 0.9);
         progress.line("error: the build failed");
         assert_eq!(progress.error.as_deref(), Some("the build failed"));
