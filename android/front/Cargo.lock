@@ -3020,11 +3020,11 @@ dependencies = [
 
 [[package]]
 name = "sb4-assets"
-version = "1.1.4"
+version = "1.3.0"
 
 [[package]]
 name = "sb4-disc"
-version = "1.1.4"
+version = "1.3.0"
 dependencies = [
  "bzip2 0.4.4",
  "liblzma",
@@ -3033,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "sb4-formats"
-version = "1.1.4"
+version = "1.3.0"
 dependencies = [
  "sb4-assets",
  "sb4-hd",
@@ -3041,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "sb4-hd"
-version = "1.1.4"
+version = "1.3.0"
 dependencies = [
  "bcdec_rs",
  "png 0.17.16",
@@ -3050,7 +3050,7 @@ dependencies = [
 
 [[package]]
 name = "sb4-input"
-version = "1.1.4"
+version = "1.3.0"
 dependencies = [
  "gilrs",
  "libloading",
@@ -3062,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "sb4-kits"
-version = "1.1.4"
+version = "1.3.0"
 dependencies = [
  "flate2",
  "sb4-hd",
@@ -3074,7 +3074,7 @@ dependencies = [
 
 [[package]]
 name = "sb4-launcher"
-version = "1.1.4"
+version = "1.3.0"
 dependencies = [
  "cpal",
  "eframe",
@@ -3111,7 +3111,7 @@ dependencies = [
 
 [[package]]
 name = "sb4-look"
-version = "1.1.4"
+version = "1.3.0"
 dependencies = [
  "egui",
  "objc2 0.6.5",
@@ -3134,18 +3134,18 @@ dependencies = [
 
 [[package]]
 name = "sb4-presence"
-version = "1.1.4"
+version = "1.3.0"
 
 [[package]]
 name = "sb4-sdl"
-version = "1.1.4"
+version = "1.3.0"
 dependencies = [
  "libloading",
 ]
 
 [[package]]
 name = "sb4-settings"
-version = "1.1.4"
+version = "1.3.0"
 dependencies = [
  "objc2-foundation 0.3.2",
  "serde",
