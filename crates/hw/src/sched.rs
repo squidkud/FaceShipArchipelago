@@ -26,7 +26,7 @@ use sb4_runtime::cpu::MSR_EE;
 use sb4_runtime::{Cpu, Mem};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Offsets inside the guest OS context block.
@@ -53,12 +53,36 @@ struct State {
     saved: HashMap<u32, u64>,
     /// Host thread → the context it was last asked to resume.
     resume: HashMap<u64, u32>,
+    /// What each host thread waits on for its turn: only the one whose turn it is wakes. (With one
+    /// for all of them, every switch, ten and more a frame, woke a dozen threads, which took the
+    /// lock one after another to find that it was not theirs.)
+    turns: HashMap<u64, Arc<Condvar>>,
     next_id: u64,
+}
+
+impl State {
+    /// Lets the host thread `target` run guest code, and nobody else.
+    fn hand_to(&mut self, target: u64) {
+        self.running = target;
+        if let Some(turn) = self.turns.get(&target) {
+            turn.notify_one();
+        }
+    }
 }
 
 pub struct Sched {
     state: Mutex<State>,
-    baton: Condvar,
+}
+
+impl Sched {
+    /// Waits, with `state` let go of meanwhile, until it is `me`'s turn to run guest code.
+    fn wait_for_turn<'a>(&self, mut state: MutexGuard<'a, State>, me: u64) -> MutexGuard<'a, State> {
+        let turn = state.turns.entry(me).or_default().clone();
+        while state.running != me {
+            state = turn.wait(state).unwrap();
+        }
+        state
+    }
 }
 
 thread_local! {
@@ -71,8 +95,13 @@ thread_local! {
 impl Default for Sched {
     fn default() -> Self {
         Sched {
-            state: Mutex::new(State { running: MAIN_HOST, saved: HashMap::new(), resume: HashMap::new(), next_id: MAIN_HOST + 1 }),
-            baton: Condvar::new(),
+            state: Mutex::new(State {
+                running: MAIN_HOST,
+                saved: HashMap::new(),
+                resume: HashMap::new(),
+                turns: HashMap::from([(MAIN_HOST, Arc::default())]),
+                next_id: MAIN_HOST + 1,
+            }),
         }
     }
 }
@@ -149,16 +178,14 @@ pub fn load_context(cpu: &mut Cpu) {
                 None => {
                     let id = state.next_id;
                     state.next_id += 1;
+                    state.turns.insert(id, Arc::default());
                     spawn_guest_thread(id, context, cpu.mem);
                     id
                 }
             };
             log_at!(2, "[thread] host {me} -> host {target} (context {context:08x})");
-            state.running = target;
-            sched.baton.notify_all();
-            while state.running != me {
-                state = sched.baton.wait(state).unwrap();
-            }
+            state.hand_to(target);
+            state = sched.wait_for_turn(state, me);
             state.resume.remove(&me).expect("resumed host thread has a context to resume")
         }
     };
@@ -179,12 +206,7 @@ fn spawn_guest_thread(id: u64, context: u32, mem: Mem) {
             crate::start_thread();
             HOST_ID.set(id);
             let sched = &machine().sched;
-            {
-                let mut state = sched.state.lock().unwrap();
-                while state.running != id {
-                    state = sched.baton.wait(state).unwrap();
-                }
-            }
+            drop(sched.wait_for_turn(sched.state.lock().unwrap(), id));
             let mut cpu = Cpu::new(mem);
             CURRENT_CPU.set(&*cpu);
             restore_registers(&mut cpu, context, true);
@@ -279,4 +301,38 @@ fn deliver(cpu: &mut Cpu, pending: Pending) {
     cpu.call_indirect(handler);
     IRQ_FRAMES.with_borrow_mut(|frames| frames.pop());
     cpu.restore_registers(&saved);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_baton_goes_to_the_thread_named_whether_it_waits_yet_or_not() {
+        let sched = Sched::default();
+        let said = Mutex::new(Vec::new());
+        const THREADS: u64 = 5;
+        const ROUNDS: usize = 400;
+        std::thread::scope(|scope| {
+            for id in 2..2 + THREADS {
+                sched.state.lock().unwrap().turns.insert(id, Arc::default());
+                let (sched, said) = (&sched, &said);
+                scope.spawn(move || {
+                    let next = if id == 1 + THREADS { MAIN_HOST } else { id + 1 };
+                    for _ in 0..ROUNDS {
+                        let mut state = sched.wait_for_turn(sched.state.lock().unwrap(), id);
+                        said.lock().unwrap().push(id);
+                        state.hand_to(next);
+                    }
+                });
+            }
+            for _ in 0..ROUNDS {
+                let mut state = sched.wait_for_turn(sched.state.lock().unwrap(), MAIN_HOST);
+                said.lock().unwrap().push(MAIN_HOST);
+                state.hand_to(2);
+            }
+        });
+        let round: Vec<u64> = (1..2 + THREADS).collect();
+        assert!(said.into_inner().unwrap().chunks(round.len()).all(|said| said == round));
+    }
 }

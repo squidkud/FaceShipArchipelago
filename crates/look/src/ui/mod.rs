@@ -142,21 +142,34 @@ impl NavInput {
                 down: i.key_pressed(Key::ArrowDown),
                 left: i.key_pressed(Key::ArrowLeft),
                 right: i.key_pressed(Key::ArrowRight),
-                select: i.key_pressed(Key::Enter) || i.key_pressed(Key::Space),
+                // Only a fresh press selects: a held key repeats, and the repeat would answer the
+                // question that the first press has just opened.
+                select: i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat: false, .. })),
                 back: i.key_pressed(Key::Escape) || i.key_pressed(Key::Backspace),
             }
         });
+        nav.add_pad(pad);
+        nav
+    }
+
+    /// The gamepad's moves only: while a box is typed into, the keys are the text's.
+    pub fn from_pad(pad: &[Nav]) -> NavInput {
+        let mut nav = NavInput::default();
+        nav.add_pad(pad);
+        nav
+    }
+
+    fn add_pad(&mut self, pad: &[Nav]) {
         for n in pad {
             match n {
-                Nav::Up => nav.up = true,
-                Nav::Down => nav.down = true,
-                Nav::Left => nav.left = true,
-                Nav::Right => nav.right = true,
-                Nav::Select => nav.select = true,
-                Nav::Back => nav.back = true,
+                Nav::Up => self.up = true,
+                Nav::Down => self.down = true,
+                Nav::Left => self.left = true,
+                Nav::Right => self.right = true,
+                Nav::Select => self.select = true,
+                Nav::Back => self.back = true,
             }
         }
-        nav
     }
 
     pub fn any(&self) -> bool {
@@ -164,11 +177,69 @@ impl NavInput {
     }
 }
 
-/// The interface scale for a window: 1.0 at 1180 x 720 points.
+thread_local! {
+    /// Whether the screens are a phone's (see [`phone`]).
+    static PHONE: Cell<bool> = const { Cell::new(cfg!(target_os = "android")) };
+    /// Whether keys or a gamepad did the last thing on a phone's screens (see [`by_finger`]).
+    static BY_KEYS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread's screens are a phone's or an Android handheld's: they are worked with
+/// fingers (a page is dragged to scroll it), and what only a computer has is left out. So on
+/// Android, and where [`set_phone`] asked for it: a test, or a look at them on a computer.
+pub fn phone() -> bool {
+    PHONE.with(Cell::get)
+}
+
+/// Draws this thread's screens as a phone's from now on (see [`phone`]), or as a computer's.
+pub fn set_phone(on: bool) {
+    PHONE.with(|phone| phone.set(on));
+}
+
+/// Whether a phone's screens are worked with a finger now, and not with keys or a gamepad: no row
+/// is marked then as the one the keys are on, and no buttons are named that would do something.
+pub fn by_finger() -> bool {
+    phone() && !BY_KEYS.with(Cell::get)
+}
+
+/// Notes what this frame's input came from (see [`by_finger`]): `nav`, the moves of the keys and
+/// the gamepad, or a finger put down. Called before anything of the frame is laid out.
+pub fn note_hand(ctx: &egui::Context, nav: &NavInput) {
+    if nav.any() {
+        BY_KEYS.with(|keys| keys.set(true));
+    } else if ctx.input(|i| i.pointer.any_pressed()) {
+        BY_KEYS.with(|keys| keys.set(false));
+    }
+}
+
+/// Sets egui up for fingers, on a phone (see [`phone`]): a tap may slip a little, and one beside
+/// a control still finds it.
+pub fn use_fingers(ctx: &egui::Context) {
+    if !phone() {
+        return;
+    }
+    ctx.options_mut(|options| options.input_options.max_click_dist = 10.0);
+    ctx.style_mut(|style| style.interaction.interact_radius = 8.0);
+}
+
+/// How large a window is beside the 1180 x 720 points the screens are laid out for.
+fn window_scale(screen: egui::Rect) -> f32 {
+    (screen.height() / 720.0).min(screen.width() / 1180.0)
+}
+
+/// Whether `screen` is a phone's that is too small for a menu and its window side by side: one of
+/// them has the whole of it then (see `settings::layout`). A tablet has room for both.
+pub fn compact(screen: egui::Rect) -> bool {
+    phone() && window_scale(screen) < 0.9
+}
+
+/// The interface scale for a window: 1.0 at 1180 x 720 points; on a small phone's screen, which
+/// holds less, at 680 x 420.
 pub fn interface_scale(screen: egui::Rect) -> f32 {
-    (screen.height() / 720.0)
-        .min(screen.width() / 1180.0)
-        .clamp(0.7, 2.5)
+    if compact(screen) {
+        return (screen.height() / 420.0).min(screen.width() / 680.0).clamp(0.7, 1.15);
+    }
+    window_scale(screen).clamp(0.7, 2.5)
 }
 
 /// Everything a control needs in order to draw itself and make a sound.
@@ -177,7 +248,8 @@ pub struct Cx<'a> {
     pub sounds: &'a dyn Sounds,
     /// Interface scale: 1.0 at a 720-point-tall window.
     pub s: f32,
-    /// Seconds since the launcher started.
+    /// Seconds since the launcher started. What only moves (the sky, the logo's bob, a glow's
+    /// pulse) goes by [`Cx::motion`] instead.
     pub time: f64,
     /// Menu moves this frame.
     pub nav: NavInput,
@@ -229,6 +301,25 @@ fn sfx_allowed(kind: Sfx, now: f64) -> bool {
     })
 }
 
+thread_local! {
+    /// The clock what only moves is drawn by, where it is not the screen's own (see
+    /// [`set_motion_clock`]).
+    static MOTION: Cell<Option<f64>> = const { Cell::new(None) };
+}
+
+/// From now on, on this thread, what only moves (the sky, the logo's bob, a glow's pulse) is
+/// drawn as at `time` (seconds), and not by [`Cx::time`]; with none, by `Cx::time` again. The
+/// launcher sets it every frame: it holds it still while the game runs, so that nothing moves
+/// on its window then. The game's own settings menu does not, and moves by its clock.
+pub fn set_motion_clock(time: Option<f64>) {
+    MOTION.with(|motion| motion.set(time));
+}
+
+/// The time what only moves is drawn at, on a screen drawn at `time`.
+fn motion_at(time: f64) -> f64 {
+    MOTION.with(Cell::get).unwrap_or(time)
+}
+
 /// Plays the interface sound of `kind` at `time` (seconds on the clock the screen is drawn by),
 /// unless the look has none or one like it has only just played. For a sound that goes with
 /// something happening to the screen as a whole, where there is no [`Cx`]: a menu popping up.
@@ -248,6 +339,13 @@ pub fn play_sfx(theme: &Theme, sounds: &dyn Sounds, kind: Sfx, time: f64) {
 }
 
 impl Cx<'_> {
+    /// The time what only moves is drawn at: [`Cx::time`], unless [`set_motion_clock`] says
+    /// otherwise. Not for anything that goes by the time (how long a prompt waits, when a
+    /// screen changed): only for the look of what moves by itself.
+    pub fn motion(&self) -> f64 {
+        motion_at(self.time)
+    }
+
     pub fn sfx(&self, kind: Sfx) {
         play_sfx(self.theme, self.sounds, kind, self.time);
     }
@@ -429,6 +527,30 @@ mod tests {
         assert!(nav.down && nav.select && !nav.up && !nav.back);
         assert!(nav.any());
         assert!(!NavInput::default().any());
+    }
+
+    #[test]
+    fn what_only_moves_goes_by_the_motion_clock_where_one_is_set() {
+        // Each test runs on its own thread, so this starts from nothing: the screen's clock.
+        assert_eq!(motion_at(12.5), 12.5);
+        set_motion_clock(Some(3.0));
+        assert_eq!((motion_at(12.5), motion_at(40.0)), (3.0, 3.0));
+        set_motion_clock(None);
+        assert_eq!(motion_at(12.5), 12.5);
+    }
+
+    #[test]
+    fn a_phones_screen_holds_less_and_only_where_it_is_one() {
+        let screen = |w, h| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+        // (Each test runs on its own thread, and so sets its own.)
+        assert!(!compact(screen(780.0, 360.0)));
+        assert_eq!(interface_scale(screen(780.0, 360.0)), 0.7);
+        set_phone(true);
+        assert!(compact(screen(780.0, 360.0)) && compact(screen(960.0, 540.0)));
+        assert!(interface_scale(screen(780.0, 360.0)) > 0.85, "large enough for a finger");
+        // A tablet has the computer's screens.
+        assert!(!compact(screen(1280.0, 800.0)));
+        assert_eq!(interface_scale(screen(1180.0, 720.0)), 1.0);
     }
 
     #[test]

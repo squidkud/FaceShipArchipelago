@@ -57,10 +57,12 @@ pub struct Irq {
 impl Irq {
     fn update(&self, change: impl FnOnce(&mut State)) {
         let mut state = self.state.lock().unwrap();
+        let was_pending = state.deliverable() || state.attention;
         change(&mut state);
         let pending = state.deliverable() || state.attention;
         POLL_REQUEST.store(pending as u32, Ordering::Relaxed);
-        if pending {
+        // (While something is pending nobody waits: `wait` looks first.)
+        if pending && !was_pending {
             self.wake.notify_all();
         }
     }

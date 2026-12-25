@@ -12,7 +12,7 @@
 //! Sizes passed in are already scaled; `cx.s` is used only for small details.
 
 use super::theme::{BoxStyle, CutKind, Face, Fade, Ink, Pic};
-use super::{Cx, NavInput, Sfx, color, fade, mix};
+use super::{Cx, NavInput, Sfx, color, fade, mix, phone};
 use crate::gamefiles::Check;
 use egui::scroll_area::ScrollAreaOutput;
 use egui::{Align2, Color32, Id, Rect, Sense, Ui, pos2, vec2};
@@ -129,6 +129,27 @@ pub fn panel_title(ui: &Ui, cx: &Cx, rect: Rect, title: &str) {
     );
     // Inside the window's ring.
     cx.theme.check_room(title, drawn, rect.shrink2(vec2(24.0 * s, 0.0)));
+}
+
+/// The way back out of a [`panel`] that has the screen to itself (a phone's): the game's own
+/// "back" arrow at the left of its top band. Returns true when it is pressed.
+pub fn panel_back(ui: &Ui, cx: &Cx, rect: Rect) -> bool {
+    let s = cx.s;
+    let id = Id::new("panel_back");
+    // (All of the band's corner answers to the finger, not the arrow alone.)
+    let reach = Rect::from_min_size(rect.min, vec2(96.0 * s, BAND_TOP * s));
+    let response = ui.interact(reach, id, Sense::click());
+    let held = response.is_pointer_button_down_on();
+    let side = 40.0 * s * if held { 0.88 } else { 1.0 };
+    let arrow = Rect::from_center_size(pos2(rect.left() + 44.0 * s, rect.top() + (BAND_TOP * 0.5 + 3.0) * s), vec2(side, side));
+    if !cx.theme.paint_back_arrow(ui.painter(), arrow, Color32::WHITE) {
+        cx.theme.pic(ui.painter(), Pic::Arrow, arrow.shrink(8.0 * s), Color32::WHITE, true);
+    }
+    let clicked = response.clicked();
+    if clicked {
+        cx.sfx(Sfx::Back);
+    }
+    clicked
 }
 
 /// A short note at the right of a [`panel`]'s bottom band, in the game's white page-number
@@ -451,13 +472,23 @@ pub fn menu(
         pos2(left - 26.0 * s, rows[shown].top() + row * 0.06),
         vec2((width + 26.0 * s).min(size * 9.6), row * 0.88),
     );
-    let pulse = 0.72 + 0.28 * (cx.time as f32 * 2.6).sin().abs();
+    let pulse = 0.72 + 0.28 * (cx.motion() as f32 * 2.6).sin().abs();
     let around = bar.expand(4.0 * s);
     cx.theme
         .game_box(ui.painter(), around, cx.glow_style(around.height(), 0.85 * pulse));
     cx.theme
         .game_box(ui.painter(), bar, cx.menu_button_style(bar.height()));
 
+    // On a phone every line is lettered a little smaller where one would not fit its place.
+    let letters = if phone() {
+        let fits = |item: &MenuItem| {
+            let value = item.value.as_ref().map_or(0.0, |v| cx.theme.measure(Face::Body, v, size * 0.62) + (left + width + 30.0 * s - bar.right()).max(0.0));
+            (width - value) / cx.theme.measure(Face::Body, item.label, size).max(1.0)
+        };
+        size * items.iter().map(fits).fold(1.0, f32::min).max(0.6)
+    } else {
+        size
+    };
     for (i, (item, rect)) in items.iter().zip(&rows).enumerate() {
         let on_bar = i == shown;
         let text_rect = Rect::from_min_max(pos2(left, rect.top()), pos2(left + width, rect.bottom()));
@@ -476,7 +507,7 @@ pub fn menu(
             text_rect.left_center(),
             Align2::LEFT_CENTER,
             item.label,
-            size,
+            letters,
             ink,
         );
         // Clear of the value at the right, if there is one.
@@ -720,6 +751,12 @@ pub fn segmented(
     choices(ui, cx, rect, id, labels, &[], selected, enabled)
 }
 
+/// Whether [`segmented`] shows all of `labels` in `rect` at their own size.
+pub fn segments_fit(cx: &Cx, rect: Rect, labels: &[&str]) -> bool {
+    let size = rect.height() * 0.42;
+    labels.iter().map(|l| cx.theme.measure(Face::Body, l, size) + size * 0.6).sum::<f32>() <= rect.width()
+}
+
 /// An Off / On switch, marked with the game's cross and tick. Returns true when flipped.
 #[track_caller]
 pub fn toggle(ui: &Ui, cx: &Cx, rect: Rect, id: Id, value: &mut bool, enabled: bool) -> bool {
@@ -743,6 +780,37 @@ pub fn toggle(ui: &Ui, cx: &Cx, rect: Rect, id: Id, value: &mut bool, enabled: b
         }
         None => false,
     }
+}
+
+/// Whether the finger on slider `id` moves its value now. A finger that comes down on a slider may
+/// be about to scroll the page: which of the two it does is told by the way it goes first, and
+/// going up or down it takes the page along from here. One lifted without having gone anywhere
+/// puts the value where it was.
+fn finger_slides(ui: &Ui, id: Id, response: &egui::Response) -> bool {
+    /// How far it goes before it is told, in points.
+    const TOLD: f32 = 8.0;
+    let way = id.with("way");
+    let sideways = ui.ctx().data(|d| d.get_temp::<bool>(way));
+    if !response.is_pointer_button_down_on() {
+        ui.ctx().data_mut(|d| d.remove::<bool>(way));
+        // (Taken away by the system and not lifted, it ends far outside the screen: no value.)
+        let lifted = response.interact_pointer_pos().is_some_and(|at| ui.ctx().screen_rect().contains(at));
+        return response.drag_stopped() && lifted && sideways != Some(false);
+    }
+    let sideways = sideways.or_else(|| {
+        let (from, at) = (ui.input(|i| i.pointer.press_origin())?, response.interact_pointer_pos()?);
+        let gone = at - from;
+        let told = (gone.length() > TOLD).then_some(gone.x.abs() > gone.y.abs());
+        if let Some(told) = told {
+            ui.ctx().data_mut(|d| d.insert_temp(way, told));
+        }
+        told
+    });
+    if sideways == Some(false) {
+        let down = ui.input(|i| i.pointer.delta().y);
+        ui.scroll_with_delta_animation(vec2(0.0, down), egui::style::ScrollAnimation::none());
+    }
+    sideways == Some(true)
 }
 
 /// A horizontal slider with its value written to the right: an orange track filling from the
@@ -774,14 +842,18 @@ pub fn slider(
     let response = ui.interact(
         track,
         id,
-        if enabled {
-            Sense::click_and_drag()
-        } else {
+        if !enabled {
             Sense::hover()
+        } else if phone() {
+            // (Without the click: a finger that rests would end the drag, as a long press.)
+            Sense::drag()
+        } else {
+            Sense::click_and_drag()
         },
     );
     let mut changed = false;
-    if enabled && (response.dragged() || response.is_pointer_button_down_on()) {
+    let follows = if phone() { finger_slides(ui, id, &response) } else { response.dragged() || response.is_pointer_button_down_on() };
+    if enabled && follows {
         if let Some(pointer) = response.interact_pointer_pos() {
             let t = ((pointer.x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
             let mut v = min + t * (max - min);
@@ -799,7 +871,7 @@ pub fn slider(
     if hovered {
         cx.hover(id);
     }
-    if response.drag_stopped() {
+    if response.drag_stopped() && (follows || !phone()) {
         cx.sfx(Sfx::Select);
     }
     let hot = lit(hovered);
@@ -966,8 +1038,7 @@ pub fn list_item(
 }
 
 /// A value between the game's two arrows: the left one lowers it, the right one raises it.
-/// Returns how many steps to move: holding an arrow repeats, and the mouse wheel over the value
-/// steps too.
+/// Returns how many steps to move: holding an arrow repeats.
 #[track_caller]
 pub fn stepper(ui: &Ui, cx: &Cx, rect: Rect, id: Id, text: &str, enabled: bool) -> i32 {
     let side = rect.height();
@@ -1029,13 +1100,8 @@ pub fn stepper(ui: &Ui, cx: &Cx, rect: Rect, id: Id, text: &str, enabled: bool) 
             });
         }
     }
-    let response = ui.interact(middle, id.with("value"), Sense::hover());
-    if enabled && response.hovered() {
-        let wheel = ui.input(|i| i.raw_scroll_delta.y);
-        if wheel != 0.0 {
-            delta += wheel.signum() as i32;
-        }
-    }
+    // (The wheel scrolls the page: it stepped the value too, of whichever stepper came under the
+    // pointer on the way.)
     centered_text(ui, cx, middle, text, TEXT * cx.s, fade(color::TEXT, alpha));
     delta
 }
@@ -1148,7 +1214,7 @@ pub fn bind_button(
     let listening = state == BindState::Listening;
     // While it waits for a press, its edge pulses.
     let pulse = if listening {
-        0.5 + 0.5 * (cx.time as f32 * 6.0).sin()
+        0.5 + 0.5 * (cx.motion() as f32 * 6.0).sin()
     } else {
         0.0
     };
@@ -1219,7 +1285,8 @@ pub fn heading(ui: &Ui, cx: &Cx, rect: Rect, text: &str) {
 /// dotted rule as the track, a name plate as the handle, and the Star Bit bank's arrows above
 /// and below while there is more that way. The handle can be dragged and stays under the
 /// pointer; pressing the track brings the handle there; the arrows step. Drawn only when there
-/// is more than fits.
+/// is more than fits. On a phone it only shows where the page is, which is dragged itself: it is
+/// too narrow for a finger, and would take what was meant for the row beside it.
 pub fn scroll_marker<R>(ui: &Ui, cx: &Cx, out: &ScrollAreaOutput<R>) {
     let view = out.inner_rect;
     let content = out.content_size.y;
@@ -1252,7 +1319,8 @@ pub fn scroll_marker<R>(ui: &Ui, cx: &Cx, out: &ScrollAreaOutput<R>) {
         pos2(x - arrow.x * 0.5, track.top()),
         pos2(x + arrow.x * 0.5, track.bottom()),
     );
-    let response = ui.interact(reach, id, Sense::click_and_drag());
+    let (takes, taps) = if phone() { (Sense::hover(), Sense::hover()) } else { (Sense::click_and_drag(), Sense::click()) };
+    let response = ui.interact(reach, id, takes);
     let grip_id = id.with("grip");
     if let Some(pointer) = response.interact_pointer_pos() {
         if response.is_pointer_button_down_on() {
@@ -1275,7 +1343,7 @@ pub fn scroll_marker<R>(ui: &Ui, cx: &Cx, out: &ScrollAreaOutput<R>) {
     }
     // The arrows step a third of a page.
     for (rect, direction, name) in [(up, -1.0, "up"), (down, 1.0, "down")] {
-        if ui.interact(rect, id.with(name), Sense::click()).clicked() {
+        if ui.interact(rect, id.with(name), taps).clicked() {
             offset = (offset + direction * view.height() * 0.33).clamp(0.0, range);
         }
     }
@@ -1394,6 +1462,20 @@ impl Rows {
             focus_band(ui, cx, band);
         } else if ui.rect_contains_pointer(band) {
             hover_band(ui, cx, band);
+        }
+        rect
+    }
+
+    /// A row the keyboard and gamepad can stop on that is a box of its own, as a text field
+    /// is: the box itself shows that they are on it ([`Rows::keys`]), so no plate is drawn
+    /// around it.
+    pub fn box_row(&mut self, height: f32) -> Rect {
+        let rect = self.strip(height);
+        let index = self.count;
+        self.count += 1;
+        self.current = self.focus == Some(index);
+        if self.current {
+            self.focused_rect = Some(rect);
         }
         rect
     }

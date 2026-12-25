@@ -171,7 +171,7 @@ pub fn export(found: &[Found], sampled: &HashMap<u64, Sampled>, out: &Path, only
                 })
             })
             .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_else(|stopped| std::panic::resume_unwind(stopped))).collect()
     });
     // The index lists every file the folder has been given, by this export and those before
     // it: an export of some textures only adds its lines to the ones already there.

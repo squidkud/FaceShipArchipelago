@@ -41,6 +41,14 @@ pub const WORDS: usize = 84;
 /// The words, in the order of their constants.
 pub type Words = [u32; WORDS];
 
+/// The most texture stages the uber shader's build for few has (`FEW_STAGES` in uber.wgsl).
+pub const FEW_STAGES: u32 = 4;
+
+/// How many texture stages a material has.
+pub fn stages(words: &Words) -> u32 {
+    (words[GENMODE] >> 10 & 15) + 1
+}
+
 const GENMODE: usize = 0;
 const ORDER: usize = 1;
 const CENV: usize = 9;
@@ -133,7 +141,54 @@ struct Queue {
 
 /// The most specialised pipelines made at once: they come in the middle of play, where the game
 /// needs the processors. Generic ones come as the game starts, and take every thread there is.
-const SPECIALISING: usize = 3;
+const SPECIALISING: usize = if cfg!(any(target_os = "linux", target_os = "android")) { 2 } else { 3 };
+
+/// Linux: the memory one compilation takes while it runs, in bytes. (Mesa's driver for AMD's
+/// cards, RADV, takes some hundreds of megabytes for each pipeline of the uber shader, for a second
+/// or two.)
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const COMPILATION: u64 = 450 << 20;
+
+/// How many pipelines may be made at once where `available` bytes of memory are free: no more
+/// than a quarter of it for them all, and not more than four, which take 1.8 GB. Eight at once
+/// took 3.6 GB as the game started for the first time.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn at_once(available: u64) -> usize {
+    (available / 4 / COMPILATION).clamp(1, 4) as usize
+}
+
+/// How many of `wanted` compilations that go on beside the threads' own may run at once: on Linux
+/// as many as there is memory for (see `at_once`).
+pub(crate) fn beside(wanted: usize) -> usize {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let wanted = wanted.min(sb4_perf::system::available_memory().map_or(4, at_once));
+    wanted.max(1)
+}
+
+/// Gives the system back the memory a compilation took. Linux's C library keeps what is freed for
+/// the thread that had it, for good: with a compiling thread's peak of 400 MB kept for each, the
+/// game held 1.3 GB that nothing used, and more with each new place's materials. (It takes 10 to
+/// 20 ms, on the thread that compiled.)
+pub fn give_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it only returns free memory, and may be called from any thread.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    *LAST_GIVEN_BACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
+
+/// When memory was last given back (see [`give_back`]).
+static LAST_GIVEN_BACK: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Whether memory a compiling thread owes back is given back while it has more to compile: every
+/// twenty seconds. Giving it back holds the C library's own locks for its 10 to 20 ms, in which
+/// no thread takes or frees memory, the drawing thread among them: after each of the dozens of
+/// pipelines a new place brings, it was a stall each time. It is given back once the thread has
+/// nothing left to make, and now and then until then.
+fn give_back_due() -> bool {
+    LAST_GIVEN_BACK.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(20))
+}
 
 struct Shared {
     queue: Mutex<Queue>,
@@ -144,12 +199,28 @@ struct Shared {
 pub struct Pool {
     shared: Arc<Shared>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// Linux: the threads as the system numbers them, each once it runs (0 before).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    ids: Vec<Arc<std::sync::atomic::AtomicI32>>,
+    /// macOS: what lifts the threads while the drawing thread waits for one of them (see
+    /// `hurry`), to be given back: one for each thread, none while they are not hurried.
+    #[cfg(target_os = "macos")]
+    lifted: Mutex<Vec<usize>>,
     pub done: Receiver<Done>,
 }
 
 impl Pool {
-    /// How many threads to have: half the processors, within reason.
+    /// How many threads to have: half the processors, within reason, and on Linux no more than
+    /// there is memory for (see `at_once`).
     pub fn threads() -> usize {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let most = sb4_perf::system::available_memory().map_or(SPECIALISING, at_once);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let most = usize::MAX;
+        Self::threads_by_processors().min(most)
+    }
+
+    fn threads_by_processors() -> usize {
         std::thread::available_parallelism().map_or(SPECIALISING, |n| (n.get() / 2).clamp(SPECIALISING, 8))
     }
 
@@ -158,13 +229,34 @@ impl Pool {
         let shared = Arc::new(Shared { queue: Mutex::new(Queue { jobs: Vec::new(), specialising: 0, stop: false }), wake: Condvar::new() });
         let (send, done) = std::sync::mpsc::channel();
         let build = Arc::new(build);
+        #[cfg(target_os = "android")]
+        priority::note_ordinary();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let ids: Vec<Arc<std::sync::atomic::AtomicI32>> = (0..threads).map(|_| Arc::default()).collect();
         let threads = (0..threads)
             .filter_map(|n| {
                 let (shared, send, build) = (shared.clone(), send.clone(), build.clone());
-                std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || work(&shared, &send, &|job| build(job, cache))).ok()
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let id = ids[n].clone();
+                std::thread::Builder::new()
+                    .name(format!("pipelines {n}"))
+                    .spawn(move || {
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        id.store(priority::this_thread(), Ordering::Release);
+                        work(&shared, &send, &|job| build(job, cache))
+                    })
+                    .ok()
             })
             .collect();
-        Pool { shared, threads, done }
+        Pool {
+            shared,
+            threads,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            ids,
+            #[cfg(target_os = "macos")]
+            lifted: Mutex::new(Vec::new()),
+            done,
+        }
     }
 
     pub fn push(&self, job: Job) {
@@ -191,13 +283,52 @@ impl Pool {
             use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL};
             unsafe { SetThreadPriority(thread.as_raw_handle(), if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL }) };
         }
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        for id in self.ids.iter().map(|id| id.load(Ordering::Acquire)).filter(|&id| id > 0) {
+            priority::step_back(id, !on);
+        }
+        // macOS: the threads run in the utility class (see `lower_priority`), which the system
+        // may keep on its slow processors and hold back while others are busy. While the drawing
+        // thread waits for one of them, each is lifted to the class of work a person waits for,
+        // and let down again after. (Never lifted, a Mac waited for its one pipeline at the
+        // utility class's pace, as a PC did a step below everything else.)
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::thread::JoinHandleExt;
+            const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+            unsafe extern "C" {
+                fn pthread_override_qos_class_start_np(thread: libc_pthread_t, qos_class: u32, relative_priority: i32) -> *mut std::ffi::c_void;
+                fn pthread_override_qos_class_end_np(lift: *mut std::ffi::c_void) -> i32;
+            }
+            #[allow(non_camel_case_types)]
+            type libc_pthread_t = std::os::unix::thread::RawPthread;
+            let mut lifted = self.lifted.lock().unwrap_or_else(|e| e.into_inner());
+            if on && lifted.is_empty() {
+                for thread in &self.threads {
+                    // SAFETY: the thread is one of this pool's, joined only in `stop`, which lets
+                    // the lift go first; what is returned is kept to be given back once.
+                    let lift = unsafe { pthread_override_qos_class_start_np(thread.as_pthread_t(), QOS_CLASS_USER_INITIATED, 0) };
+                    if !lift.is_null() {
+                        lifted.push(lift as usize);
+                    }
+                }
+            } else if !on {
+                for lift in lifted.drain(..) {
+                    // SAFETY: each was returned by the call above and is given back once.
+                    unsafe { pthread_override_qos_class_end_np(lift as *mut std::ffi::c_void) };
+                }
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
         let _ = on;
     }
 
     /// Drops the jobs not yet started and waits for those under way.
     pub fn stop(&mut self) {
         self.drop_jobs();
+        // (macOS: what lifted the threads is given back while they are still there.)
+        #[cfg(target_os = "macos")]
+        self.hurry(false);
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -213,6 +344,8 @@ impl Pool {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         // (What they are at goes with the program.)
+        #[cfg(target_os = "macos")]
+        self.hurry(false);
         self.threads.clear();
     }
 
@@ -227,6 +360,8 @@ impl Pool {
 
 fn work(shared: &Shared, send: &Sender<Done>, build: &dyn Fn(&Job) -> Result<vk::Pipeline, String>) {
     lower_priority();
+    // (Whether a compilation of this thread's took memory not yet given back.)
+    let mut owed = false;
     let mut queue = shared.queue.lock().unwrap();
     loop {
         if queue.stop {
@@ -241,7 +376,10 @@ fn work(shared: &Shared, send: &Sender<Done>, build: &dyn Fn(&Job) -> Result<vk:
             queue.specialising += special;
             drop(queue);
             let building = sb4_perf::timing();
+            let began = std::time::Instant::now();
             let pipeline = build(&job);
+            // (One the cache had took no memory to speak of.)
+            owed |= began.elapsed() > std::time::Duration::from_millis(100);
             sb4_perf::slow(if special > 0 { "pipeline for a material made" } else { "generic pipeline made" }, building);
             let sent = send.send(Done { key: job.key, pipeline });
             queue = shared.queue.lock().unwrap();
@@ -253,6 +391,12 @@ fn work(shared: &Shared, send: &Sender<Done>, build: &dyn Fn(&Job) -> Result<vk:
                 // A thread may be waiting for there to be room for another.
                 shared.wake.notify_one();
             }
+            if owed && (queue.jobs.is_empty() || give_back_due()) {
+                drop(queue);
+                give_back();
+                owed = false;
+                queue = shared.queue.lock().unwrap();
+            }
             continue;
         }
         queue = shared.wake.wait(queue).unwrap();
@@ -262,7 +406,7 @@ fn work(shared: &Shared, send: &Sender<Done>, build: &dyn Fn(&Job) -> Result<vk:
 /// The compiling threads must not take the game's own work from it. One step down is enough for
 /// that: the lowest priority of all could leave one that holds a lock of the driver or of the
 /// memory allocator waiting for a processor for as long as the others are busy, with whoever needs that lock.
-fn lower_priority() {
+pub(crate) fn lower_priority() {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
@@ -277,6 +421,87 @@ fn lower_priority() {
         }
         // SAFETY: only the calling thread's own class is set.
         unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    priority::step_back(priority::this_thread(), true);
+}
+
+/// Linux: how a thread steps back behind the others. As batch work it takes a processor from no
+/// thread that runs, which anyone may ask for and take back. A lower share of the processors
+/// (its niceness, which Linux keeps for each thread) is only for who may raise it again: by
+/// default a program may not, and the game would wait for its one pipeline at the low share.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) mod priority {
+    /// A third of an ordinary thread's share of a processor that both want.
+    const NICE: i32 = 5;
+
+    /// The calling thread, as the system numbers it.
+    pub fn this_thread() -> i32 {
+        // SAFETY: it has no preconditions.
+        unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+    }
+
+    /// The niceness of the program's ordinary threads (its first one's).
+    #[cfg(target_os = "linux")]
+    fn ordinary() -> i32 {
+        // SAFETY: only reads it.
+        unsafe { libc::getpriority(libc::PRIO_PROCESS, libc::getpid() as libc::id_t) }
+    }
+
+    /// On Android the first thread is the app's own, which the system raises while the app is in
+    /// front: the compiling threads, set a step behind that, would be ahead of the game. The
+    /// niceness of the thread that starts them is taken (see [`note_ordinary`]).
+    #[cfg(target_os = "android")]
+    fn ordinary() -> i32 {
+        ORDINARY.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(target_os = "android")]
+    static ORDINARY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+    /// The calling thread's niceness is an ordinary thread's.
+    #[cfg(target_os = "android")]
+    pub fn note_ordinary() {
+        // SAFETY: only reads the calling thread's.
+        ORDINARY.store(unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether a thread that is nicer may go back to niceness `to` (see `RLIMIT_NICE` in
+    /// getrlimit(2)).
+    fn may_go_back(to: i32) -> bool {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: the call fills in the structure.
+        unsafe { libc::getrlimit(libc::RLIMIT_NICE, &mut limit) == 0 && i64::try_from(limit.rlim_cur).unwrap_or(i64::MAX) >= i64::from(20 - to) }
+    }
+
+    /// Thread `id` of this program steps back behind the others (`back`), or takes its turn
+    /// with them again.
+    pub fn step_back(id: i32, back: bool) {
+        let ordinary = ordinary();
+        // SAFETY: both only set how the thread is scheduled; for one that has ended they fail.
+        unsafe {
+            let policy = if back { libc::SCHED_BATCH } else { libc::SCHED_NORMAL };
+            libc::sched_setscheduler(id, policy, &libc::sched_param { sched_priority: 0 });
+            if may_go_back(ordinary) {
+                libc::setpriority(libc::PRIO_PROCESS, id as libc::id_t, (ordinary + if back { NICE } else { 0 }).min(19));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_thread_that_stepped_back_takes_its_turn_again() {
+        std::thread::spawn(|| {
+            let id = this_thread();
+            let now = || unsafe { (libc::sched_getscheduler(id), libc::getpriority(libc::PRIO_PROCESS, id as libc::id_t)) };
+            let before = now();
+            assert_eq!(before.0, libc::SCHED_NORMAL);
+            step_back(id, true);
+            assert_eq!(now(), (libc::SCHED_BATCH, if may_go_back(before.1) { (before.1 + NICE).min(19) } else { before.1 }));
+            step_back(id, false);
+            assert_eq!(now(), before);
+        })
+        .join()
+        .unwrap();
     }
 }
 
@@ -337,6 +562,12 @@ impl Saved {
     }
 }
 
+/// How `data`, written to a file now, is known again as unchanged (see [`unchanged`]).
+#[cfg(target_os = "android")]
+pub fn guarded(data: &[u8]) -> (usize, u64) {
+    (data.len(), guard(data))
+}
+
 /// Whether `data` is what a file read with `guarded` (see [`Saved::guarded`]) held, so that
 /// writing it again would change nothing.
 pub fn unchanged(guarded: Option<(usize, u64)>, data: &[u8]) -> bool {
@@ -394,6 +625,12 @@ pub fn save_cache(path: &Path, shader: &[u8], data: &[u8]) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn no_more_pipelines_are_made_at_once_than_there_is_memory_for() {
+        assert_eq!([0, 2 << 30, 4 << 30, 8 << 30, 64 << 30].map(at_once), [1, 1, 2, 4, 4]);
+    }
 
     #[test]
     fn unused_stages_and_lights_leave_no_trace() {

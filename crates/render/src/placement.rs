@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     CDS_FULLSCREEN, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
-    DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR,
+    DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows_sys::core::BOOL;
@@ -32,6 +32,12 @@ pub struct Monitor {
 /// Fullscreen's monitor and the mode it asked for, while the window is fullscreen; and whether
 /// that mode is in effect now (it is put back while the game is in the background).
 static FULLSCREEN: Mutex<Option<(Monitor, DevMode, bool)>> = Mutex::new(None);
+
+/// `f` with [`FULLSCREEN`], held no longer than that: a change of mode hands the window its messages
+/// before it is done, and what they are answered by asks for it too.
+fn with_fullscreen<T>(f: impl FnOnce(&mut Option<(Monitor, DevMode, bool)>) -> T) -> T {
+    f(&mut FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner()))
+}
 
 /// A display mode to ask for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,11 +130,20 @@ pub fn refresh_rate(monitor: &Monitor) -> Option<u32> {
 
 /// The mode `device` is in now.
 fn current_mode(device: &[u16; 32]) -> Option<DevMode> {
+    mode_of(device, ENUM_CURRENT_SETTINGS)
+}
+
+/// The mode the desktop has on `device`, whatever fullscreen has put there meanwhile.
+fn desktop_mode(device: &[u16; 32]) -> Option<DevMode> {
+    mode_of(device, ENUM_REGISTRY_SETTINGS).filter(|m| m.refresh > 1)
+}
+
+fn mode_of(device: &[u16; 32], which: u32) -> Option<DevMode> {
     // SAFETY: DEVMODEW is plain data; `dmSize` tells the system its size.
     let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
     dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
     // SAFETY: `device` is NUL-terminated (from the system); `dm` is a valid out-parameter.
-    let ok = unsafe { EnumDisplaySettingsW(device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } != 0;
+    let ok = unsafe { EnumDisplaySettingsW(device.as_ptr(), which, &mut dm) } != 0;
     ok.then_some(DevMode { width: dm.dmPelsWidth, height: dm.dmPelsHeight, refresh: dm.dmDisplayFrequency })
 }
 
@@ -161,18 +176,20 @@ fn area_now(monitor: &Monitor) -> Option<RECT> {
     monitors().into_iter().find(|m| name(&m.device) == name(&monitor.device)).map(|m| m.area)
 }
 
-/// For fullscreen: switches `monitor` to the settings' resolution and refresh rate (the one it
-/// has now, if they say none) and returns its area afterwards. `None` if the monitor would not
+/// For fullscreen: switches `monitor` to the settings' resolution and refresh rate (the
+/// desktop's, if they say none) and returns its area afterwards. `None` if the monitor would not
 /// take the mode (then nothing changed). A mode the monitor is in already is left as it is:
 /// switching to it would black the screen out for nothing, at the start and at every return
 /// from the background.
 pub fn enter_fullscreen(monitor: &Monitor, display: &DisplaySettings) -> Option<RECT> {
     let current = current_mode(&monitor.device);
     let mut mode = DevMode { width: display.width, height: display.height, refresh: display.refresh_rate };
+    // (With a mode of the game's own on the screen, the desktop's is the one saved.)
+    let own = with_fullscreen(|state| state.as_ref().is_some_and(|(on, _, in_effect)| *in_effect && name(&on.device) == name(&monitor.device)));
     if mode.refresh == 0
-        && let Some(now) = current
+        && let Some(desktop) = desktop_mode(&monitor.device).filter(|_| own).or(current)
     {
-        mode.refresh = now.refresh;
+        mode.refresh = desktop.refresh;
     }
     if current == Some(mode) {
         return Some(monitor.area);
@@ -187,7 +204,8 @@ pub fn enter_fullscreen(monitor: &Monitor, display: &DisplaySettings) -> Option<
         eprintln!("[window] {} would not switch to {}x{}: using borderless", name(&monitor.device), mode.width, mode.height);
         return None;
     }
-    *FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((monitor.clone(), mode, true));
+    with_fullscreen(|state| *state = Some((monitor.clone(), mode, true)));
+    sb4_input::steam::display_mode_taken(true);
     area_now(monitor)
 }
 
@@ -196,7 +214,7 @@ pub fn enter_fullscreen(monitor: &Monitor, display: &DisplaySettings) -> Option<
 /// (see [`enter_fullscreen`]). `None` if the monitor would not take the mode; on the same
 /// monitor, the mode before stays then.
 pub fn switch_fullscreen(monitor: &Monitor, display: &DisplaySettings) -> Option<RECT> {
-    let moved = FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(on, ..)| name(&on.device) != name(&monitor.device));
+    let moved = with_fullscreen(|state| state.as_ref().is_some_and(|(on, ..)| name(&on.device) != name(&monitor.device)));
     if moved {
         leave_fullscreen();
     }
@@ -207,29 +225,35 @@ pub fn switch_fullscreen(monitor: &Monitor, display: &DisplaySettings) -> Option
 /// fullscreen's mode again when it returns (`true`). Returns the monitor's area when fullscreen
 /// is back in effect, for the window to cover.
 pub fn fullscreen_active(active: bool) -> Option<RECT> {
-    let mut state = FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner());
-    let (monitor, mode, in_effect) = state.as_mut()?;
-    if active == *in_effect {
+    let (monitor, mode, in_effect) = with_fullscreen(|state| state.clone())?;
+    if active == in_effect {
         return None;
     }
-    if active {
-        *in_effect = set_mode(&monitor.device, *mode);
-        return if *in_effect { area_now(monitor) } else { None };
-    }
-    reset_mode(&monitor.device);
-    *in_effect = false;
-    None
+    let now = if active {
+        set_mode(&monitor.device, mode)
+    } else {
+        reset_mode(&monitor.device);
+        false
+    };
+    with_fullscreen(|state| {
+        if let Some((.., in_effect)) = state {
+            *in_effect = now;
+        }
+    });
+    if now { area_now(&monitor) } else { None }
 }
 
 /// Whether the window is fullscreen with a display mode of its own (one the desktop did not
 /// have).
 pub fn is_fullscreen() -> bool {
-    FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    with_fullscreen(|state| state.is_some())
 }
 
 /// Puts the desktop's display mode back if fullscreen changed it.
 pub fn leave_fullscreen() {
-    if let Some((monitor, _, true)) = FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    let was = with_fullscreen(Option::take);
+    sb4_input::steam::display_mode_taken(false);
+    if let Some((monitor, _, true)) = was {
         reset_mode(&monitor.device);
     }
 }

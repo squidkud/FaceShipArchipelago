@@ -29,6 +29,9 @@ const DRAWS_PER_SLOT: usize = 2;
 pub struct Page {
     pub primitives: Arc<Vec<ClippedPrimitive>>,
     pub size: [f32; 2],
+    /// It covers the whole window, not only the game's picture in it: a touch screen's controls,
+    /// which may be beside the picture.
+    pub whole: bool,
     /// HDR calibration: test patches on the page, their rectangles in the layout's points.
     pub patches: Vec<Patch>,
 }

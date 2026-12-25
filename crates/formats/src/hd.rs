@@ -139,7 +139,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let copy = Texture { format: Format::Rgba8, width: 32, height: 32, levels: vec![vec![7; 32 * 32 * 4]] };
         std::fs::write(dir.join(sb4_hd::file_name(key)), sb4_hd::dds::write(&copy)).unwrap();
-        let manifest = sb4_hd::Manifest { version: sb4_hd::PACK_VERSION, model: "test".into(), textures: 1 };
+        let manifest = sb4_hd::Manifest { version: sb4_hd::PACK_VERSION, model: "test".into(), textures: 1, versions: Vec::new() };
         std::fs::write(dir.join(sb4_hd::MANIFEST), manifest.to_text()).unwrap();
 
         // The pack is opened directly: the launcher-wide one is shared with other tests.

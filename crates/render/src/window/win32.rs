@@ -2,7 +2,7 @@
 //! the decoding of keyboard and mouse messages, and everything the game asks Windows about the
 //! window and its monitor. What is drawn, and the input's meaning, is in the parent module.
 
-use super::{APP, App, FOCUSED, MESSAGES_EVERY, MODAL, Placed, VrStep, Wake, WindowShape, fail, finish_create, focus, key_event, mouse_button, mouse_leave, mouse_move, shutdown, cursor_hidden, settle_now, waiting, wheel, with_app};
+use super::{APP, App, FOCUSED, MESSAGES_EVERY, MODAL, Placed, VR_MESSAGES_EVERY, VrStep, Wake, WindowShape, fail, finish_create, focus, key_event, mouse_button, mouse_leave, mouse_move, shutdown, cursor_hidden, settle_now, waiting, wheel, with_app};
 use crate::gpu::NativeWindow;
 use crate::{Options, placement, titlebar};
 use sb4_gx::FrameSink;
@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_S
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LSHIFT, VK_RSHIFT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// The cursor left the client area (requested with `TrackMouseEvent`).
@@ -253,6 +253,16 @@ fn input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option
                 // (The function keys do nothing with Alt held, or when the key repeats.)
                 key_event(key, down, msg == WM_SYSKEYDOWN || (lparam >> 30) & 1 != 0);
             }
+            // With both Shift keys held, Windows tells of the second release only: the other one,
+            // if it is up by now, is let go with it. (If: with Num Lock on, Windows makes up
+            // releases of a Shift that is held.)
+            if !down && !extended && matches!(code, 0x2A | 0x36) {
+                for (shift, key) in [(VK_LSHIFT, sb4_settings::Key::ShiftLeft), (VK_RSHIFT, sb4_settings::Key::ShiftRight)] {
+                    if Some(key) != sb4_input::scancode::key(code, false) && unsafe { GetKeyState(shift as i32) } >= 0 {
+                        key_event(key, false, false);
+                    }
+                }
+            }
             // Alt+F4 still closes the window; other Alt combinations must not open the
             // window menu, which would pause input.
             if msg == WM_SYSKEYDOWN && key == Some(sb4_settings::Key::F4) {
@@ -384,7 +394,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         // Windows is shutting down or the player signing out, and ends the program after this: a
         // save being written is finished first.
-        WM_ENDSESSION if wparam != 0 => shutdown(0),
+        WM_ENDSESSION if wparam != 0 => {
+            // (Steam ends with the session.)
+            sb4_input::steam::leave_alone();
+            shutdown(0)
+        }
         WM_SETTLE => {
             settle_now();
             0
@@ -657,13 +671,17 @@ impl Display {
     /// the runtime sets the pace); while it shows nothing, waits for messages a little.
     fn run_vr(&self, mut msg: MSG) -> ! {
         loop {
-            while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            let began = Instant::now();
+            while unsafe { next_message(&mut msg) } {
                 if msg.message == WM_QUIT {
                     shutdown(0);
                 }
                 unsafe {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                }
+                if began.elapsed() >= VR_MESSAGES_EVERY {
+                    break;
                 }
             }
             // Quitting and failing release the app, so they come after it is let go.

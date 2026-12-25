@@ -2,8 +2,8 @@
 //! the game's program, the game reads PlayStation and Switch pads through SDL 3 with their motion
 //! sensors, touchpad and vibration (`crates/input/src/sdl.rs`); without it they are read as before.
 //!
-//! On macOS `sb4 build` copies the `libSDL3.dylib` that Homebrew installs (`brew install sdl3`)
-//! beside the game, and says so when there is none.
+//! On macOS `sb4 build` copies the `libSDL3.dylib` that Homebrew installs, or else the one from SDL's own release (`libs.rs`),
+//! beside the game. On Linux it does the same with Debian's package, where the system has no SDL 3.
 //!
 //! On Windows `sb4 build` takes SDL's official Windows release from its GitHub page once, checks it against
 //! the SHA-256 below, keeps the zip in `sdl/`, and puts the `SDL3.dll` from it beside the game. A
@@ -33,10 +33,10 @@ const MAX_UNPACKED: usize = 64 << 20;
 const DLL: &str = "SDL3.dll";
 #[cfg(target_os = "macos")]
 const DLL: &str = "libSDL3.dylib";
-/// (Linux uses the system's SDL 3: nothing is placed but in the tests.)
+/// On Linux the system's SDL 3 is used where it has one; else Debian's, kept in `sdl/` and put beside the programs.
 #[cfg(not(any(windows, target_os = "macos")))]
 #[cfg_attr(not(test), allow(dead_code))]
-const DLL: &str = "libSDL3.so";
+const DLL: &str = "libSDL3.so.0";
 
 #[cfg(windows)]
 fn sha256(bytes: &[u8]) -> String {
@@ -85,21 +85,22 @@ fn release(cache: &Path) -> Result<Vec<u8>, String> {
 #[cfg(windows)]
 pub fn place(cache: &Path, dirs: &[PathBuf]) -> Result<(), String> {
     let dll = entry(&release(cache)?, DLL)?;
-    put(&dll, dirs)
+    put(DLL, &dll, dirs)
 }
 
 /// Puts Homebrew's `libSDL3.dylib` in each of `dirs`. SDL is optional, so a Mac without it gets a
 /// note and the game goes without the pad features.
 #[cfg(target_os = "macos")]
-pub fn place(_cache: &Path, dirs: &[PathBuf]) -> Result<(), String> {
-    let Some(from) = homebrew_dylib() else {
-        println!("note: brew install sdl3 for PlayStation and Switch pad features");
-        return Ok(());
+pub fn place(cache: &Path, dirs: &[PathBuf]) -> Result<(), String> {
+    // Homebrew's where it is installed, else SDL's own release (`libs.rs`).
+    let from = match homebrew_dylib() {
+        Some(from) => from,
+        None => crate::libs::mac_sdl(cache)?,
     };
     // The file in Homebrew's folder is a link into its Cellar: the game gets the library itself.
     let dll = std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
     println!("copying {}", from.display());
-    put(&dll, dirs)
+    put(DLL, &dll, dirs)
 }
 
 /// Homebrew's `libSDL3.dylib`, with its links followed, when SDL 3 is installed.
@@ -108,21 +109,50 @@ fn homebrew_dylib() -> Option<PathBuf> {
     crate::bundle::homebrew_library("sdl3", DLL)
 }
 
-/// Nothing is placed where the game has no SDL 3 to look for.
-#[cfg(not(any(windows, target_os = "macos")))]
-pub fn place(_cache: &Path, _dirs: &[PathBuf]) -> Result<(), String> {
-    Err("SDL 3 is placed for the Windows and macOS games only".into())
+/// macOS: the programs run from `target/release` as well as from the app, and load MoltenVK
+/// themselves where there is no Vulkan loader (`crates/render/src/gpu.rs`): so MoltenVK is put
+/// beside them, Homebrew's where it has one, else the release downloaded into `cache`.
+#[cfg(target_os = "macos")]
+pub fn place_moltenvk(cache: &Path, dirs: &[PathBuf]) -> Result<(), String> {
+    const NAME: &str = "libMoltenVK.dylib";
+    let from = match crate::bundle::homebrew_library("molten-vk", NAME) {
+        Some(from) => from,
+        None => crate::libs::mac_moltenvk(cache)?,
+    };
+    let bytes = std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+    put(NAME, &bytes, dirs)
 }
 
-/// Writes `dll` as `DLL` in each folder that does not hold that same file already.
-#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
-fn put(dll: &[u8], dirs: &[PathBuf]) -> Result<(), String> {
+/// Linux: nothing where the system has an SDL 3 the programs accept; else the one from Debian's
+/// package (`libs.rs`), kept in `cache` and put in each of `dirs`, where the programs look first.
+#[cfg(target_os = "linux")]
+pub fn place(cache: &Path, dirs: &[PathBuf]) -> Result<(), String> {
+    use crate::libs;
+    if let Some(version) = libs::system_sdl_version().filter(|version| *version >= libs::SDL_OLDEST) {
+        println!("SDL {} is installed on the system: it is used.", words(version));
+        return Ok(());
+    }
+    let library = libs::linux_sdl(cache)?;
+    let bytes = std::fs::read(&library).map_err(|e| format!("{}: {e}", library.display()))?;
+    put(DLL, &bytes, dirs)
+}
+
+/// SDL's packed version as words: 3.2.20.
+#[cfg(target_os = "linux")]
+fn words(version: i32) -> String {
+    format!("{}.{}.{}", version / 1_000_000, version / 1000 % 1000, version % 1000)
+}
+
+/// Writes `dll` as `name` in each folder that does not hold that same file already: beside it
+/// first and then over it, so that a game that runs keeps the file it has, whole.
+#[cfg_attr(not(any(windows, target_os = "macos", target_os = "linux", test)), allow(dead_code))]
+fn put(name: &str, dll: &[u8], dirs: &[PathBuf]) -> Result<(), String> {
     for dir in dirs {
-        let to = dir.join(DLL);
+        let to = dir.join(name);
         if std::fs::read(&to).is_ok_and(|have| have == dll) {
             continue;
         }
-        let part = dir.join(format!("{DLL}.part"));
+        let part = dir.join(format!("{name}.part"));
         let written = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&part, dll)).and_then(|()| std::fs::rename(&part, &to));
         if let Err(e) = written {
             let _ = std::fs::remove_file(&part);
@@ -333,7 +363,7 @@ mod tests {
         let before = std::fs::metadata(same.join(DLL)).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
 
-        put(&dll(), &[missing.clone(), different.clone(), same.clone()]).unwrap();
+        put(DLL, &dll(), &[missing.clone(), different.clone(), same.clone()]).unwrap();
         for dir in [&missing, &different, &same] {
             assert_eq!(std::fs::read(dir.join(DLL)).unwrap(), dll());
             assert!(!dir.join(format!("{DLL}.part")).exists());
@@ -348,7 +378,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         // A folder of that name stands for a file that cannot be written over.
         std::fs::create_dir_all(dir.join(DLL)).unwrap();
-        let e = put(&dll(), std::slice::from_ref(&dir)).unwrap_err();
+        let e = put(DLL, &dll(), std::slice::from_ref(&dir)).unwrap_err();
         assert!(e.contains(DLL) && e.contains("is the game running?"), "{e}");
         assert!(!dir.join(format!("{DLL}.part")).exists());
         let _ = std::fs::remove_dir_all(&dir);

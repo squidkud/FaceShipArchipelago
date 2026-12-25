@@ -3,8 +3,8 @@
 //!
 //! The models are read from the player's copy of the game (its `files` folder) and placed as
 //! the game places them: a world's scenery all round, its map's routes, and its galaxies'
-//! miniatures on the map's points, from the map's own tables, every galaxy shown open; or the
-//! Starship with its parts, seen from its deck. Each model is lit with the game's own light set
+//! miniatures on the map's points, from the map's own tables, every galaxy shown open; or
+//! Starship Mario with its parts, seen from its deck. Each model is lit with the game's own light set
 //! for its kind, from the stage's light data. Each eye's picture is written as GX commands into
 //! a graphics command stream of the room's own, with guest memory of its own holding the model
 //! files, so the room is drawn exactly as the game draws (and with the HD texture pack's copies
@@ -131,12 +131,48 @@ struct Placed {
 /// Every model's joints as their animations have them at one moment: the same for both eyes,
 /// so worked out once a frame. For each of the scene's loaded models (empty for one nothing
 /// shows): its joints' local matrices, the joints' matrices in model space, and its draw
-/// matrices' values.
+/// matrices' values; and how it looks.
 struct Posed {
     frame_no: f64,
+    looks: Vec<Looks>,
     local: Vec<Vec<Mtx>>,
     world: Vec<Vec<Mtx>>,
     draws: Vec<Vec<Mtx>>,
+}
+
+/// What a model's animations change of how it looks at a moment: its materials' texture places,
+/// colours, textures and material colours, and its shapes that are not drawn.
+#[derive(Default)]
+struct Looks {
+    tex: Vec<(u16, u8, TexSrt)>,
+    colors: Vec<(u16, ColorReg, [i16; 4])>,
+    patterns: Vec<(u16, u8, u16)>,
+    material_colors: Vec<(u16, [u8; 4])>,
+    hidden: Vec<u16>,
+}
+
+impl Looks {
+    fn of(loaded: &Loaded, frame_no: f64) -> Looks {
+        // A list of looks is shown at the frame the game stops it on; motion runs.
+        let look = loaded.held.map_or(frame_no, f64::from);
+        let mut looks = Looks::default();
+        if let Some((anim, materials)) = &loaded.textures {
+            looks.tex.extend(anim.at(look).zip(materials).filter_map(|((_, slot, srt), m)| m.map(|m| (m, slot, srt))));
+        }
+        if let Some((anim, materials)) = &loaded.colors {
+            looks.colors.extend(anim.at(look).zip(materials).filter_map(|((_, reg, rgba), m)| m.map(|m| (m, reg, rgba))));
+        }
+        if let Some((anim, materials)) = &loaded.patterns {
+            looks.patterns.extend(anim.at(look).zip(materials).filter_map(|((_, map, texture), m)| m.map(|m| (m, map, texture))));
+        }
+        if let Some((anim, materials)) = &loaded.material_colors {
+            looks.material_colors.extend(anim.at(look).zip(materials).filter_map(|((_, rgba), m)| m.map(|m| (m, rgba))));
+        }
+        if let Some(visibility) = &loaded.visibility {
+            looks.hidden.extend(visibility.hidden(frame_no));
+        }
+        looks
+    }
 }
 
 impl Posed {
@@ -153,8 +189,9 @@ impl Posed {
                 needed[carrier.loaded] = true;
             }
         }
-        let mut posed = Posed { frame_no, local: Vec::new(), world: Vec::new(), draws: Vec::new() };
+        let mut posed = Posed { frame_no, looks: Vec::new(), local: Vec::new(), world: Vec::new(), draws: Vec::new() };
         for (loaded, needed) in scene.loaded.iter().zip(needed) {
+            posed.looks.push(if needed { Looks::of(loaded, frame_no) } else { Looks::default() });
             let (local, world, draws) = if needed {
                 let local = pose_of(loaded, frame_no);
                 let world = loaded.model.world_matrices(&local);
@@ -171,6 +208,14 @@ impl Posed {
     }
 }
 
+/// [`Room::settled`], of what it goes by: the theme of the room `shown`, the one `wanted`,
+/// whether one is being read (`loading`) and whether the wanted one could not be had (`failed`).
+/// A room chosen and not yet there is still to come, though the one before is shown meanwhile:
+/// a picture that came back from black with that one would show the change.
+fn settled(shown: Option<VrTheme>, wanted: VrTheme, loading: bool, failed: bool) -> bool {
+    failed || (!loading && shown == Some(wanted))
+}
+
 /// The room.
 pub struct Room {
     files: PathBuf,
@@ -184,11 +229,15 @@ pub struct Room {
     /// wanted one is read next if it changed meanwhile).
     wanted: VrTheme,
     loading: Option<(VrTheme, Receiver<Result<Scene, String>>)>,
+    /// When the wanted theme could not be read (a file locked for a moment, a thread that
+    /// ended): choosing it again reads it again, a few seconds on at the soonest.
+    failed: Option<Instant>,
     half: usize,
     started: Instant,
-    commands: Vec<u8>,
     /// The room's textures whose mip levels are painted (see [`with_small_levels`]).
     painted: HashSet<u64>,
+    /// Starship Mario is seen from its helm (see [`HELM_SEAT`]), not its deck's seat.
+    helm: bool,
 }
 
 impl Room {
@@ -221,13 +270,21 @@ impl Room {
             posed: None,
             wanted: theme,
             loading: None,
+            failed: None,
             half: 0,
             started: Instant::now(),
-            commands: Vec::new(),
             painted: HashSet::new(),
+            helm: false,
         };
         room.load(theme);
         room
+    }
+
+    /// Whether there is nothing more to wait for: the room wanted is the one shown, or it could
+    /// not be read or placed (the room before stays then, or none, with the screen in it).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn settled(&self) -> bool {
+        settled(self.placed.as_ref().map(|placed| placed.scene.theme), self.wanted, self.loading.is_some(), self.failed.is_some())
     }
 
     /// Whether a theme has been read and is shown.
@@ -235,11 +292,20 @@ impl Room {
         self.placed.is_some()
     }
 
+    /// Starship Mario seen from its helm (`true`) or its deck's seat, from now on.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn set_helm(&mut self, helm: bool) {
+        self.helm = helm;
+    }
+
     /// Shows `theme` from now on (once it has been read; the room before stays until then).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_theme(&mut self, theme: VrTheme) {
-        if theme != self.wanted {
+        // (The same theme again, where it could not be read: once more, not at every call.)
+        let again = self.loading.is_none() && self.failed.is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(3));
+        if theme != self.wanted || again {
             self.wanted = theme;
+            self.failed = None;
             // Flicking through the themes reads only the one stopped at, after the one being read.
             if self.loading.is_none() {
                 self.load(theme);
@@ -254,6 +320,10 @@ impl Room {
             let _ = tx.send(read_scene(&files, theme));
         });
         self.loading = spawned.is_ok().then_some((theme, rx));
+        if self.loading.is_none() {
+            // (No thread to read it on: not read, as far as whoever waits for it goes.)
+            self.failed = Some(Instant::now());
+        }
     }
 
     /// Takes a scene that has finished being read, and puts its models in memory.
@@ -275,13 +345,19 @@ impl Room {
             Some(Ok(scene)) => scene,
             Some(Err(e)) => {
                 eprintln!("[vr] the room could not be read: {e}");
+                self.failed = Some(Instant::now());
                 return;
             }
-            None => return,
+            None => {
+                self.failed = Some(Instant::now());
+                return;
+            }
         };
         debug_assert_eq!(scene.theme, theme);
-        self.half = (self.half + 1) % HALVES.len();
-        let start = HALVES[self.half];
+        // (The half the room shows is not written in: the other is, and is the room's once all of
+        // it is placed there. A scene that does not fit leaves the shown one as it was.)
+        let half = (self.half + 1) % HALVES.len();
+        let start = HALVES[half];
         let mut next = start;
         let mut bases = Vec::with_capacity(scene.loaded.len());
         let mut normals = Vec::with_capacity(scene.loaded.len());
@@ -297,6 +373,7 @@ impl Room {
             let normals_at = (next + len).next_multiple_of(apart);
             if normals_at + posed > start + HALF_SIZE {
                 eprintln!("[vr] the room's models do not fit in its memory");
+                self.failed = Some(Instant::now());
                 return;
             }
             self.mem.write_bytes(next, &loaded.model.bytes);
@@ -304,6 +381,7 @@ impl Room {
             normals.push(users.filter(|_| posed > 0).map(|users| (normals_at, users)));
             next = (normals_at + posed).next_multiple_of(apart);
         }
+        self.half = half;
         self.placed = Some(Placed { scene, bases, normals });
         self.posed = None;
     }
@@ -321,11 +399,10 @@ impl Room {
             pose_normals(placed, &posed, self.mem);
             self.posed = Some(posed);
         }
-        let picture = picture_posed(self.placed.as_ref().zip(self.posed.as_ref()), view, units, frame_no);
-        self.commands.clear();
-        self.commands.extend_from_slice(&picture.bytes);
+        let seat = self.placed.as_ref().filter(|p| self.helm && p.scene.theme == VrTheme::Starship).map(|_| (HELM_SEAT, HELM_YAW));
+        let picture = picture_posed(self.placed.as_ref().zip(self.posed.as_ref()), view, units, seat);
         let mut markers = Vec::new();
-        self.stream.write(&self.commands, self.mem, &mut markers);
+        self.stream.write(&picture.bytes, self.mem, &mut markers);
         let mut frame = None;
         while let Ok(f) = self.frames.try_recv() {
             frame = Some(f);
@@ -363,13 +440,14 @@ fn pose_normals(placed: &Placed, posed: &Posed, mem: Mem) {
 #[cfg(test)]
 fn picture(placed: Option<&Placed>, view: &sb4_xr::View, units: (u32, u32), frame_no: f64) -> feed::Commands {
     let posed = placed.map(|placed| Posed::of(placed, frame_no));
-    picture_posed(placed.zip(posed.as_ref()), view, units, frame_no)
+    picture_posed(placed.zip(posed.as_ref()), view, units, None)
 }
 
-/// [`picture`], with the scene's models as [`Posed`] at `frame_no`.
-fn picture_posed(placed: Option<(&Placed, &Posed)>, view: &sb4_xr::View, units: (u32, u32), frame_no: f64) -> feed::Commands {
+/// [`picture`], with the scene's models as [`Posed`] at `frame_no`, from `seat` (a place and turn
+/// in place of the scene's own).
+fn picture_posed(placed: Option<(&Placed, &Posed)>, view: &sb4_xr::View, units: (u32, u32), seat: Option<([f32; 3], f32)>) -> feed::Commands {
     let (eye_in_room, scale) = match placed.map(|(placed, _)| placed) {
-        Some(p) => (eye_in_room(&p.scene, view), p.scene.scale),
+        Some(p) => (eye_in_room(&p.scene, view, seat), p.scene.scale),
         None => (eye_in_room_default(view), 100.0),
     };
     let fov = view.fov;
@@ -383,36 +461,10 @@ fn picture_posed(placed: Option<(&Placed, &Posed)>, view: &sb4_xr::View, units: 
     if let Some((placed, posed)) = placed {
         let scene = &placed.scene;
         let eye_at = [eye_in_room[0][3], eye_in_room[1][3], eye_in_room[2][3]];
-        let mut hidden = Vec::new();
         for piece in &scene.pieces {
             let loaded = &scene.loaded[piece.loaded];
             let pose = &posed.local[piece.loaded];
-            // A list of looks is shown at the frame the game stops it on; motion runs.
-            let look = loaded.held.map_or(frame_no, f64::from);
-            let tex: Vec<(u16, u8, TexSrt)> = match &loaded.textures {
-                Some((anim, materials)) => {
-                    anim.at(look).zip(materials).filter_map(|((_, slot, srt), m)| m.map(|m| (m, slot, srt))).collect()
-                }
-                None => Vec::new(),
-            };
-            let colors: Vec<(u16, ColorReg, [i16; 4])> = match &loaded.colors {
-                Some((anim, materials)) => {
-                    anim.at(look).zip(materials).filter_map(|((_, reg, rgba), m)| m.map(|m| (m, reg, rgba))).collect()
-                }
-                None => Vec::new(),
-            };
-            let patterns: Vec<(u16, u8, u16)> = match &loaded.patterns {
-                Some((anim, materials)) => anim.at(look).zip(materials).filter_map(|((_, map, texture), m)| m.map(|m| (m, map, texture))).collect(),
-                None => Vec::new(),
-            };
-            let material_colors: Vec<(u16, [u8; 4])> = match &loaded.material_colors {
-                Some((anim, materials)) => anim.at(look).zip(materials).filter_map(|((_, rgba), m)| m.map(|m| (m, rgba))).collect(),
-                None => Vec::new(),
-            };
-            hidden.clear();
-            if let Some(visibility) = &loaded.visibility {
-                hidden.extend(visibility.hidden(frame_no));
-            }
+            let looks = &posed.looks[piece.loaded];
             let world = match piece.on {
                 // Carried: the carrier's place, its joint as it is posed now, then its own.
                 Some((carrier, joint)) => {
@@ -431,13 +483,13 @@ fn picture_posed(placed: Option<(&Placed, &Posed)>, view: &sb4_xr::View, units: 
                 world,
                 pose,
                 draw_matrices: Some(&posed.draws[piece.loaded]),
-                tex: &tex,
-                colors: &colors,
-                patterns: &patterns,
-                material_colors: &material_colors,
+                tex: &looks.tex,
+                colors: &looks.colors,
+                patterns: &looks.patterns,
+                material_colors: &looks.material_colors,
                 lighting: scene.lights.get(piece.light),
                 normals: placed.normals[piece.loaded].as_ref().map(|n| n.0),
-                hidden: &hidden,
+                hidden: &looks.hidden,
                 // The game draws a sky, see-through layers and all, before anything else.
                 sky: piece.sky,
             });
@@ -563,8 +615,9 @@ fn namespace(frame: &mut Frame) {
 
 /// Where the eye is in the room, in game units, looking down its -Z: the seat's place and
 /// turn, then the eye's place in the seat's space (metres, scaled) and its turn.
-fn eye_in_room(scene: &Scene, view: &sb4_xr::View) -> Mtx {
-    let seat = math::mul(&math::translation(scene.seat), &math::rotation_y(scene.yaw));
+fn eye_in_room(scene: &Scene, view: &sb4_xr::View, seat: Option<([f32; 3], f32)>) -> Mtx {
+    let (at, yaw) = seat.unwrap_or((scene.seat, scene.yaw));
+    let seat = math::mul(&math::translation(at), &math::rotation_y(yaw));
     math::mul(&seat, &eye_in_seat(view, scene.scale))
 }
 
@@ -632,6 +685,12 @@ const SHIP_SCALE: f32 = 100.0;
 const SHIP_DECK: f32 = 2_120.0;
 const SHIP_SEAT: [f32; 3] = [100.0, SHIP_DECK + 160.0, 700.0];
 const SHIP_YAW: f32 = std::f32::consts::FRAC_PI_2;
+
+/// Starship Mario's helm, where the player stands while a galaxy and its star are picked: on the
+/// yellow world map panel right behind the wheel (its rim spans 1538 to 1746 down the ship, the
+/// panel from 1139), facing it and the stern, the screen over the panel's far end.
+const HELM_SEAT: [f32; 3] = [0.0, SHIP_DECK + 160.0, 1430.0];
+const HELM_YAW: f32 = std::f32::consts::PI;
 
 /// Reads a theme's models and where they go.
 fn read_scene(files: &Path, theme: VrTheme) -> Result<Scene, String> {
@@ -738,7 +797,7 @@ fn read_world(reader: &mut Reader, pieces: &mut Vec<Piece>, world: u8) -> Result
         }
     }
 
-    // The Starship's marker where the world's route starts.
+    // Starship Mario's marker where the world's route starts.
     if let Some(start) = points.get(&0) {
         let at = [start.at[0], start.at[1] + MINIATURE_LIFT, start.at[2]];
         place(reader, pieces, "MiniPlayerRocket", Anims { joints: Some("Wait"), colors: Some(""), ..Anims::DEFAULT }, at, LightKind::Player);
@@ -842,7 +901,7 @@ struct Reader {
 
 impl Reader {
     fn archive(&self, name: &str) -> Result<Archive, String> {
-        let path = self.objects.join(format!("{name}.arc"));
+        let path = sb4_look::gamefiles::replaced(self.objects.join(format!("{name}.arc")));
         let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
         Archive::open(bytes).ok_or_else(|| format!("{name}.arc is not an archive"))
     }
@@ -999,9 +1058,35 @@ fn number(table: &Table, row: usize, column: &str) -> Option<f32> {
     }
 }
 
+/// The places of the game's lights that go with the camera, of every set in its light data:
+/// the game gives those to the graphics chip as they are written there, in the camera's space
+/// (so that what is seen is lit from where it is seen), and the others by where the camera
+/// sees them. None where the light data cannot be read.
+pub(crate) fn lights_with_camera(files: &Path) -> sb4_gx::hash::FastSet<[u32; 3]> {
+    let mut with = sb4_gx::hash::FastSet::default();
+    // (A mod's own light data, where one is on, as the game reads it.)
+    let open = |path: PathBuf| std::fs::read(sb4_look::gamefiles::replaced(path)).ok().and_then(Archive::open);
+    let Some(data) = open(files.join("LightData/LightData.arc")).and_then(|arc| Table::decode(arc.bytes(arc.find_suffix("lightdata.bcsv")?))) else {
+        return with;
+    };
+    for row in 0..data.len() {
+        for kind in ["Player", "Strong", "Weak", "Planet"] {
+            for i in 0..2 {
+                if data.int(row, &format!("{kind}Light{i}FollowCamera")).unwrap_or(0) == 0 {
+                    continue;
+                }
+                if let [Some(x), Some(y), Some(z)] = ["X", "Y", "Z"].map(|c| number(&data, row, &format!("{kind}Light{i}Pos{c}"))) {
+                    with.insert([x.to_bits(), y.to_bits(), z.to_bits()]);
+                }
+            }
+        }
+    }
+    with
+}
+
 /// A stage's light sets: the light data's row for the area light the stage names.
 fn read_lights(files: &Path, stage: &str) -> Lights {
-    let open = |path: PathBuf| std::fs::read(path).ok().and_then(Archive::open);
+    let open = |path: PathBuf| std::fs::read(sb4_look::gamefiles::replaced(path)).ok().and_then(Archive::open);
     let Some(name) = open(files.join(format!("StageData/{stage}/{stage}Light.arc"))).and_then(|arc| {
         let table = Table::decode(arc.bytes(arc.find_suffix("light.bcsv")?))?;
         Some(table.text_bytes(0, "AreaLightName")?.to_vec())
@@ -1041,6 +1126,24 @@ fn read_lights(files: &Path, stage: &str) -> Lights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_room_chosen_is_waited_for_and_one_that_cannot_be_had_is_not() {
+        let (grass, ship) = (VrTheme::World1, VrTheme::Starship);
+        // The first room: not until it is read; then it is.
+        assert!(!settled(None, ship, true, false));
+        assert!(settled(Some(ship), ship, false, false));
+        // Another one chosen: the one before is still shown, and is not what is waited for,
+        // neither while the new one is read nor in the moment before its reading starts.
+        assert!(!settled(Some(ship), grass, true, false));
+        assert!(!settled(Some(ship), grass, false, false));
+        assert!(settled(Some(grass), grass, false, false));
+        // Flicking on while one is read: the one stopped at is read next.
+        assert!(!settled(Some(grass), grass, true, false));
+        // What could not be read or placed is not waited for, with a room before or none.
+        assert!(settled(Some(ship), grass, false, true));
+        assert!(settled(None, ship, false, true));
+    }
 
     /// The game's files, where `sb4` extracts them in a checkout; the tests that need them
     /// pass without looking when they are not there.
@@ -1249,7 +1352,7 @@ mod tests {
                     if az < 0.0 { left += 1 } else { right += 1 }
                 }
             }
-            // Some to both sides (the first world's seat has the Starship's marker alone to its
+            // Some to both sides (the first world's seat has Starship Mario's marker alone to its
             // left, large).
             assert!(left >= 1 && right >= 1 && left + right >= 4, "{}: {left} galaxies in view to the left of the screen and {right} to the right", theme.label());
         }
@@ -1276,7 +1379,7 @@ mod tests {
     }
 
     fn upload(width: u32, height: u32, levels: u32, rgba: Vec<u8>) -> sb4_gx::frame::TextureUpload {
-        sb4_gx::frame::TextureUpload { id: 7, width, height, levels, painted_mips: Default::default(), rgba, hd: None }
+        sb4_gx::frame::TextureUpload { id: 7, width, height, levels, painted_mips: Default::default(), rgba, hd: None, content: None }
     }
 
     #[test]
@@ -1420,7 +1523,7 @@ mod tests {
         Placed { scene, bases, normals }
     }
 
-    /// The pieces of a world map, or of the Starship (world 0), as read from the game's files.
+    /// The pieces of a world map, or of Starship Mario (world 0), as read from the game's files.
     fn pieces_of(files: &Path, world: u8) -> (Reader, Vec<Piece>) {
         let mut reader = Reader { objects: files.join("ObjectData"), loaded: Vec::new(), keys: Vec::new() };
         let mut pieces = Vec::new();
@@ -1503,7 +1606,7 @@ mod tests {
         let expected = |frame: f64| {
             let carrier = &scene.loaded[scene.pieces[luma].loaded];
             let joints = carrier.model.world_matrices(&pose_of(carrier, frame));
-            let eye = math::inverse(&eye_in_room(scene, &straight_ahead())).unwrap();
+            let eye = math::inverse(&eye_in_room(scene, &straight_ahead(), None)).unwrap();
             math::mul(&eye, &math::mul(&scene.pieces[luma].world, &joints[joint as usize]))
         };
         for frame in [0.0, 20.0, 42.0] {

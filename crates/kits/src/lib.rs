@@ -13,7 +13,8 @@
 //! in it: its super resolution, Ray Reconstruction (the path tracer's denoiser), and its frame
 //! generation with the Reflex and PC latency plugins that needs. The kit is fetched on the
 //! user's yes, and kept apart from the game: a separate, optional folder, never in the
-//! repository or linked into the game.
+//! repository or linked into the game. On Linux (x86-64) DLSS's kit is instead DLSS's own Linux
+//! programs, from NVIDIA's DLSS SDK, which the NVIDIA driver's NGX runs ([`DLSS_LINUX`]).
 //!
 //! Frame generation comes with the kits: AMD's FSR 3 with FidelityFX (its program replaces the
 //! game's swapchain while it is on), NVIDIA's with Streamline (its plugin hooks the swapchain's
@@ -21,10 +22,16 @@
 //! frame generation, which needs it; otherwise Reflex is Vulkan's `VK_NV_low_latency2`, with no
 //! kit.
 //!
+//! Beside the kits: [`mend`], which puts right the crates of a build that are damaged on the
+//! player's drive, for `sb4` and the launcher.
+//!
 //! Not here, and why (see PLAN.md, "Upscalers"): Intel's frame generation and XeLL, which have
 //! no Vulkan path.
+#![forbid(unsafe_code)]
 
+pub mod mend;
 pub mod net;
+pub mod tar;
 
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -77,6 +84,8 @@ macro_rules! ffx {
 pub const KITS: &[Kit] = &[
     Kit {
         id: "fsr",
+        // (These words are what a fetched kit's stamp says: changing them has every player who has the kit fetch it again.
+        // The kit has FSR 4.1.2 too, which these words leave out for that reason; the game and `sb4 build` say it.)
         about: "AMD FidelityFX SDK 2.4.0 (FSR 3.1 upscaling and FSR 3 frame generation, Vulkan), AMD's signed programs under its MIT licence",
         source: Source::Files(&[
             File {
@@ -163,6 +172,103 @@ pub fn find(id: &str) -> Option<&'static Kit> {
     KITS.iter().find(|k| k.id == id)
 }
 
+/// The release of this project that has FSR's upscaler built for Linux, by
+/// `.github/workflows/fsr-linux.yml` (`tools/fsr-linux/build.sh`).
+pub const FSR_LINUX_RELEASE: &str = "fsr-linux-1";
+
+/// The size and SHA-256 of the two libraries of [`FSR_LINUX_RELEASE`], as its workflow run prints
+/// them: the API library the game loads, then the Vulkan backend beside it. None until that
+/// release is made, and FSR is not offered on Linux till then.
+pub const FSR_LINUX_PINS: Option<[(u64, &str); 2]> = None;
+
+/// AMD FSR 3.1's upscaler for Linux: the two libraries of [`FSR_LINUX_RELEASE`], and the licence
+/// of the port of AMD's SDK they are built from (AMD's MIT licence), at the commit built. None
+/// while [`FSR_LINUX_PINS`] is.
+pub fn fsr_linux() -> Option<&'static Kit> {
+    static KIT: std::sync::OnceLock<Option<Kit>> = std::sync::OnceLock::new();
+    KIT.get_or_init(|| fsr_linux_kit(FSR_LINUX_PINS?)).as_ref()
+}
+
+fn fsr_linux_kit(pins: [(u64, &'static str); 2]) -> Option<Kit> {
+    let release = |name: &'static str, (size, sum): (u64, &'static str)| File {
+        name,
+        url: format!("https://github.com/tangerineturtle1/Starship/releases/download/{FSR_LINUX_RELEASE}/{name}").leak(),
+        size,
+        check: Check::Sha256(sum),
+    };
+    let files = vec![
+        release(sb4_hd::FSR_LINUX_LIBRARY, pins[0]),
+        release("libffx_backend_vk_x64.so", pins[1]),
+        File {
+            name: "LICENSE.txt",
+            url: "https://raw.githubusercontent.com/ychwch/FidelityFX-SDK-Linux/2c90b7f4b877b97e5779aa4d09d338c1e29cb75c/LICENSE.txt",
+            size: 1115,
+            check: Check::GitBlob("3712e34adea415aa00dab08625ce7224b27f1706"),
+        },
+    ];
+    Some(Kit {
+        id: "fsr",
+        about: "AMD FSR 3.1 upscaling for Linux (Vulkan), built by this project from a port of AMD's FidelityFX SDK under AMD's MIT licence",
+        source: Source::Files(files.leak()),
+        used: true,
+    })
+}
+
+/// A file of NVIDIA's DLSS SDK at its tag v310.9.16, as GitHub serves it.
+macro_rules! dlss_sdk {
+    ($path:literal) => {
+        concat!("https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/", $path)
+    };
+}
+
+/// NVIDIA DLSS on Linux (x86-64). Streamline has no Linux release, so the game runs DLSS through
+/// NGX, which comes with NVIDIA's Linux driver (`libnvidia-ngx.so.1`) and loads these, DLSS's own
+/// Linux programs from NVIDIA's DLSS SDK: super resolution and Ray Reconstruction. There is no
+/// frame generation (NGX on Linux has it only for a program that presents its pictures itself).
+/// The files are pinned by the SDK's git blobs, as GitHub serves them.
+pub static DLSS_LINUX: Kit = Kit {
+    id: "dlss",
+    about: "NVIDIA DLSS SDK 310.9.16 for Linux (DLSS super resolution and Ray Reconstruction, run by the NVIDIA driver's NGX, Vulkan), NVIDIA's programs under the NVIDIA RTX SDKs licence",
+    source: Source::Files(&[
+        File {
+            name: sb4_hd::DLSS_LINUX_LIBRARY,
+            url: dlss_sdk!("lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16"),
+            size: 59481944,
+            check: Check::GitBlob("c0d8c62499ba768b125243a975dd8bc861d46dee"),
+        },
+        File {
+            name: "libnvidia-ngx-dlssd.so.310.9.16",
+            url: dlss_sdk!("lib/Linux_x86_64/rel/libnvidia-ngx-dlssd.so.310.9.16"),
+            size: 48238232,
+            check: Check::GitBlob("67670efa30ef264066013468b8ebca73bc1c44e0"),
+        },
+        File {
+            name: "LICENSE.txt",
+            url: dlss_sdk!("LICENSE.txt"),
+            size: 26620,
+            check: Check::GitBlob("80756566d773cdac55179c5ae16c4495df7f73b5"),
+        },
+    ]),
+    used: true,
+};
+
+/// The kit `id` as this system takes it: on Windows each kit's own programs; on Linux FSR's
+/// upscaler built for it ([`fsr_linux`]) and on x86-64 DLSS's Linux programs ([`DLSS_LINUX`]),
+/// and no other; elsewhere none.
+pub fn for_this_system(id: &str) -> Option<&'static Kit> {
+    if cfg!(windows) {
+        find(id)
+    } else if cfg!(target_os = "linux") {
+        match id {
+            "fsr" => fsr_linux(),
+            "dlss" if cfg!(target_arch = "x86_64") => Some(&DLSS_LINUX),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 impl Kit {
     /// How many bytes a first fetch downloads.
     pub fn download_size(&self) -> u64 {
@@ -219,13 +325,25 @@ fn matches(path: &Path, size: u64, check: Check) -> std::io::Result<bool> {
 
 /// `file` in `dir`, downloading it first when it is missing or does not match.
 fn ensure_file(file: &File, dir: &Path) -> Result<PathBuf, String> {
+    if is_there(file, dir)? { Ok(dir.join(file.name)) } else { fetch_file(file, dir) }
+}
+
+/// Whether `file` is in `dir`, and the one it is pinned to.
+fn is_there(file: &File, dir: &Path) -> Result<bool, String> {
     let path = dir.join(file.name);
-    if path.is_file() {
-        if matches(&path, file.size, file.check).map_err(|e| format!("{}: {e}", path.display()))? {
-            return Ok(path);
-        }
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let whole = matches(&path, file.size, file.check).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !whole {
         eprintln!("[kits] {} does not match its pin; downloading it again", path.display());
     }
+    Ok(whole)
+}
+
+/// Downloads `file` into `dir`, over whatever is there by its name.
+fn fetch_file(file: &File, dir: &Path) -> Result<PathBuf, String> {
+    let path = dir.join(file.name);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     eprintln!("[kits] downloading {} ({:.0} MB) from {}", file.name, file.size as f64 / 1e6, file.url);
     let part = dir.join(format!("{}.part", file.name));
@@ -251,22 +369,40 @@ pub fn ensure(kit: &Kit, kits: &Path) -> Result<PathBuf, String> {
     // (The words are the ones kit folders were stamped with before this was a crate of its own:
     // a kit already fetched stays whole.)
     let text = format!("# {}, fetched by sb4-hd-pack kits.\nid = \"{}\"\nabout = \"{}\"\n", kit.id, kit.id, kit.about);
+    // The stamp says the folder is whole, as this kit: it is taken away before the files of
+    // another version are replaced one by one, and written last. (Left there, a fetch that
+    // stopped half way, the network gone, left a folder of two versions' files that its old
+    // stamp still vouched for.)
+    let mut stamped_so = stamped.as_deref() == Some(text.as_str());
+    if !stamped_so && stamped.is_some() {
+        let _ = std::fs::remove_file(&stamp);
+    }
     match &kit.source {
         Source::Files(files) => {
             for file in *files {
-                ensure_file(file, &dir)?;
+                if !is_there(file, &dir)? {
+                    // Not whole from here, and not vouched for should the download fail: a file that
+                    // does not match is never used.
+                    if std::mem::take(&mut stamped_so) {
+                        let _ = std::fs::remove_file(&stamp);
+                    }
+                    fetch_file(file, &dir)?;
+                }
             }
         }
         Source::Archive { archive, take } => {
             // Whole only as this kit (its stamp says so): files of another version are replaced.
-            let whole = stamped.as_deref() == Some(text.as_str()) && take.iter().all(|name| dir.join(saved_as(name)).is_file());
+            let whole = stamped_so && take.iter().all(|name| dir.join(saved_as(name)).is_file());
             if !whole {
+                if std::mem::take(&mut stamped_so) {
+                    let _ = std::fs::remove_file(&stamp);
+                }
                 let zip = ensure_file(archive, &kits.join("downloads"))?;
                 unpack(&zip, take, &dir)?;
             }
         }
     }
-    if stamped.as_deref() != Some(text.as_str()) {
+    if !stamped_so {
         std::fs::write(&stamp, text).map_err(|e| format!("{}: {e}", stamp.display()))?;
     }
     Ok(dir)
@@ -318,17 +454,24 @@ fn unpack(zip: &Path, take: &[&str], dir: &Path) -> Result<(), String> {
 
 /// A server that does not answer, or a download that stops moving, is given up on.
 fn download(url: &str, to: &Path) -> Result<(), String> {
+    // (The tests serve from this machine, over plain `http`.)
+    #[cfg(test)]
+    return net::download_plain(url, to);
+    #[cfg(not(test))]
     net::download(url, to)
 }
 
 /// What `sb4 kits` and `sb4-hd-pack kits` take.
 pub const COMMAND_USAGE: &str = "  kits [--dir <dir>] [--all | <kit>...] [--list]
-        Fetch the upscaler kits the game has bindings for (default folder: hd/kits), or with
-        --all every kit, or those named; each file is checked against its pin and kept only if
-        it matches. --list lists the kits and what each downloads";
+        Fetch the upscaler kits the game has bindings for on this system (default folder:
+        hd/kits), or with --all every kit this system takes, or those named; each file is
+        checked against its pin and kept only if it matches. --list lists the kits and what
+        each downloads";
 
 /// The `kits` command: fetches upscaler kits into `--dir` (default `hd/kits`), those the game
-/// uses, every one with `--all`, or those named; `--list` lists them.
+/// uses on this system, every one this system takes with `--all` (as [`for_this_system`] gives
+/// them: on Linux DLSS's is its Linux programs, never Windows' kit of the same name), or those
+/// named; `--list` lists them.
 pub fn command(args: &[String]) -> Result<(), String> {
     let mut dir = PathBuf::from("hd").join("kits");
     let (mut all, mut list, mut named) = (false, false, Vec::new());
@@ -338,22 +481,37 @@ pub fn command(args: &[String]) -> Result<(), String> {
             "--dir" => dir = PathBuf::from(rest.next().ok_or("--dir needs a folder")?),
             "--all" => all = true,
             "--list" => list = true,
-            id if !id.starts_with("--") => named.push(find(id).ok_or_else(|| format!("no kit named {id}"))?),
+            // (A kit as this system takes it where it has its own, as DLSS's on Linux.)
+            id if !id.starts_with("--") => named.push(for_this_system(id).or(find(id)).ok_or_else(|| format!("no kit named {id}"))?),
             other => return Err(format!("unknown argument {other}\n\n{COMMAND_USAGE}")),
         }
     }
+    let here = this_systems_kits();
     if list {
-        for kit in KITS {
+        for kit in &here {
             let used = if kit.used { "" } else { " (the game has no bindings for it yet)" };
             println!("{:<6} {}, {} to download{used}", kit.id, kit.about, kit.download_words());
         }
+        for kit in KITS.iter().filter(|k| !here.iter().any(|h| h.id == k.id)) {
+            println!("{:<6} {}, {} to download (not for this system: fetched only when named)", kit.id, kit.about, kit.download_words());
+        }
         return Ok(());
     }
-    let wanted: Vec<&Kit> = if !named.is_empty() { named } else { KITS.iter().filter(|k| all || k.used).collect() };
+    let wanted: Vec<&Kit> = if !named.is_empty() { named } else { here.iter().copied().filter(|k| all || k.used).collect() };
     for kit in KITS.iter().filter(|k| !wanted.iter().any(|w| w.id == k.id)) {
-        eprintln!("[kits] {} not fetched{}", kit.id, if kit.used { "" } else { ": the game has no bindings for it yet" });
+        let why = match here.iter().find(|h| h.id == kit.id) {
+            None => ": not for this system",
+            Some(h) if !h.used => ": the game has no bindings for it yet",
+            Some(_) => "",
+        };
+        eprintln!("[kits] {} not fetched{why}", kit.id);
     }
     fetch(&wanted, &dir)
+}
+
+/// The kits this system takes, one for each of [`KITS`]' that it has ([`for_this_system`]).
+fn this_systems_kits() -> Vec<&'static Kit> {
+    KITS.iter().filter_map(|k| for_this_system(k.id)).collect()
 }
 
 /// Fetches each of `kits` into `dir`, whichever failed before it; fails with the names of those
@@ -432,14 +590,45 @@ mod tests {
     /// What the launcher says of the DLSS kit's size is what the table downloads.
     #[test]
     fn the_size_the_launcher_names_is_the_kits() {
-        assert_eq!(find("dlss").unwrap().download_words(), sb4_hd::choices::DLSS_DOWNLOAD);
+        assert_eq!(for_this_system("dlss").or(find("dlss")).unwrap().download_words(), sb4_hd::choices::DLSS_DOWNLOAD);
         assert_eq!(find("xess").unwrap().download_words(), "77 MB");
         assert_eq!(find("fsr").unwrap().download_words(), "73 MB");
     }
 
     #[test]
+    fn fsr_for_linux_is_its_releases_two_libraries_and_the_ports_licence() {
+        assert!(FSR_LINUX_PINS.is_none() || fsr_linux().is_some());
+        let kit = fsr_linux_kit([(10, "aa"), (20, "bb")]).unwrap();
+        let Source::Files(files) = kit.source else { panic!("files") };
+        let names: Vec<&str> = files.iter().map(|f| f.name).collect();
+        assert_eq!(names, [sb4_hd::FSR_LINUX_LIBRARY, "libffx_backend_vk_x64.so", "LICENSE.txt"]);
+        assert_eq!(files[0].url, format!("https://github.com/tangerineturtle1/Starship/releases/download/{FSR_LINUX_RELEASE}/libamd_fidelityfx_vk.so"));
+        assert!(matches!(files[1].check, Check::Sha256("bb")) && files[1].size == 20);
+        assert!(files.iter().all(|f| f.url.starts_with("https://")));
+        assert_eq!(kit.id, "fsr");
+        if !cfg!(windows) {
+            assert!(for_this_system("xess").is_none());
+            // DLSS's own Linux programs, on x86-64 Linux alone.
+            let linux = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+            assert_eq!(for_this_system("dlss").is_some_and(|k| std::ptr::eq(k, &DLSS_LINUX)), linux);
+        }
+    }
+
+    /// DLSS on Linux: its two programs, the first the one the game looks for, and NVIDIA's licence,
+    /// from the SDK's tag.
+    #[test]
+    fn dlss_for_linux_is_the_sdks_two_programs_and_its_licence() {
+        let Source::Files(files) = DLSS_LINUX.source else { panic!("files") };
+        let names: Vec<&str> = files.iter().map(|f| f.name).collect();
+        assert_eq!(names, [sb4_hd::DLSS_LINUX_LIBRARY, "libnvidia-ngx-dlssd.so.310.9.16", "LICENSE.txt"]);
+        assert!(files.iter().all(|f| f.url.starts_with("https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/") && f.url.ends_with(f.name)));
+        assert!(files.iter().all(|f| matches!(f.check, Check::GitBlob(_))));
+        assert_eq!(DLSS_LINUX.download_words(), "108 MB");
+    }
+
+    #[test]
     fn every_kit_is_pinned_and_fetched_over_https() {
-        for kit in KITS {
+        for kit in KITS.iter().chain([&DLSS_LINUX]) {
             let files: Vec<&File> = match &kit.source {
                 Source::Files(files) => files.iter().collect(),
                 Source::Archive { archive, .. } => vec![archive],
@@ -607,6 +796,23 @@ mod tests {
         assert_eq!(error, "could not fetch test-gone");
         assert!(sb4_hd::kit_fetched(&kits, "test-good") && !sb4_hd::kit_fetched(&kits, "test-gone"));
         let _ = std::fs::remove_dir_all(&kits);
+    }
+
+    /// What `sb4 kits` fetches by itself and lists first is this system's: on Linux never
+    /// Windows' DLSS kit, which has the same name as DLSS's Linux programs.
+    #[test]
+    fn the_kits_command_takes_this_systems_kits() {
+        let here = this_systems_kits();
+        assert!(here.iter().all(|k| for_this_system(k.id).is_some_and(|own| std::ptr::eq(own, *k))));
+        let dlss = here.iter().find(|k| k.id == "dlss");
+        if cfg!(windows) {
+            assert_eq!(here.len(), KITS.len());
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert!(dlss.is_some_and(|k| std::ptr::eq(*k, &DLSS_LINUX)));
+            assert!(!here.iter().any(|k| k.id == "xess"));
+        } else {
+            assert!(dlss.is_none());
+        }
     }
 
     #[test]

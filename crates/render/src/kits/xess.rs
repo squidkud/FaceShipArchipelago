@@ -188,7 +188,7 @@ impl Xess {
     /// Readies `context` for pictures drawn at `input` and shown at `output` (a blocking call;
     /// the GPU must be done with the context's work before). Nothing is done when it is ready
     /// for these already.
-    pub(crate) fn fit(&self, context: &mut Context, input: vk::Extent2D, output: vk::Extent2D) -> Result<(), String> {
+    pub(crate) fn fit(&self, context: &mut Context, input: vk::Extent2D, output: vk::Extent2D, cache: vk::PipelineCache) -> Result<(), String> {
         if context.ready.is_some_and(|(i, o)| i == input && o == output) {
             return Ok(());
         }
@@ -196,7 +196,10 @@ impl Xess {
         let ratio = (output.width as f32 / input.width.max(1) as f32).max(output.height as f32 / input.height.max(1) as f32);
         let quality = quality_for(ratio, input == output).ok_or_else(|| format!("XeSS takes pictures at most 3x smaller than shown, not {ratio:.2}x"))?;
         let out = Size { x: output.width, y: output.height };
-        let params = InitParams { output_resolution: out, quality_setting: quality, init_flags: LDR_INPUT_COLOR | RESPONSIVE_PIXEL_MASK, ..Default::default() };
+        // (Its pipelines made with the renderer's cache, which is kept from one run to the next:
+        // given none, XeSS compiled every one of its shaders anew at each start and at each new
+        // size of the window, all frames waiting.)
+        let params = InitParams { output_resolution: out, quality_setting: quality, init_flags: LDR_INPUT_COLOR | RESPONSIVE_PIXEL_MASK, pipeline_cache: cache, ..Default::default() };
         let code = unsafe { (self.init)(context.raw(), &params) };
         if code != SUCCESS {
             return Err(format!("XeSS could not be readied for {}x{} (XeSS code {code})", output.width, output.height));

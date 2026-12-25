@@ -9,7 +9,7 @@
 //! what moves the pointer, a word for the controller where the remote itself was meant.
 //!
 //! The messages that speak to the second player (the Co-Star Luma's: the pause menu's pages on
-//! it, the guide shown as that player joins, a Luma on the Starship) show that player's buttons
+//! it, the guide shown as that player joins, a Luma on Starship Mario) show that player's buttons
 //! with the first player's pictures. While there is a second player, they are handed to the game
 //! with three other pictures in place of A, B and the remote's own (the shake), which the button
 //! prompts paint with what that player plays on (`prompts::Wii::SECOND`), and in the words for
@@ -18,10 +18,17 @@
 //! Nothing of the game's text is in the program. The messages are found by their files and
 //! labels, each checked for the number of remote pictures it should have; what changes in one
 //! is given by where it is in the message (the n-th picture, the clause around it, the
-//! remote's name, the words of the Nunchuk's stick) and written in our own words, in each of
-//! the three languages the game has. The game's text is read from the player's files at start,
-//! and the changed messages are only ever held in memory ([`Rewrites`]); the game is handed them
-//! as it takes its text (`game/app/src/messages.rs`).
+//! remote's name, a few words) and written in our own words, in each of the languages the game
+//! has: English, French, Spanish, German, Italian, Japanese and traditional Chinese, for each
+//! of its four versions (America's, Europe's, Japan's and Asia's; Europe's English, French and
+//! Spanish are not America's word for word). The game's text is read from the player's files at
+//! start, and the changed messages are only ever held in memory ([`Rewrites`]); the game is
+//! handed them as it takes its text (`game/app/src/messages.rs`).
+//!
+//! What a message says is in `messages/table.rs`. The cutting into words, names and clauses
+//! here knows spaces, the punctuation of the Latin languages, and that of Japanese and Chinese
+//! (which have no spaces, full-width marks, and in Japanese the furigana codes above the
+//! kanji).
 
 use crate::assets::open_archive;
 use crate::gamefiles::GameDir;
@@ -67,333 +74,8 @@ impl Class {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Language {
-    English,
-    French,
-    Spanish,
-}
-
-impl Language {
-    /// The language of a folder under `LocalizeData` (`UsEnglish`, `UsFrench`, `UsSpanish`).
-    fn of_folder(folder: &str) -> Option<Language> {
-        let lower = folder.to_ascii_lowercase();
-        [("english", Language::English), ("french", Language::French), ("spanish", Language::Spanish)]
-            .into_iter()
-            .find(|(name, _)| lower.ends_with(name))
-            .map(|(_, language)| language)
-    }
-
-    /// What moves the pointer, with its article: the right stick, the mouse, a headset's
-    /// controller (pointed at the screen as the remote was).
-    fn pointer(self, class: Class) -> &'static str {
-        match (self, class) {
-            (Language::English, Class::Pad) => "the right stick",
-            (Language::English, Class::Keys) => "the mouse",
-            (Language::English, Class::Vr) => "the controller",
-            (Language::French, Class::Pad) => "le stick droit",
-            (Language::French, Class::Keys) => "la souris",
-            (Language::French, Class::Vr) => "la manette",
-            (Language::Spanish, Class::Pad) => "la palanca derecha",
-            (Language::Spanish, Class::Keys) => "el mouse",
-            (Language::Spanish, Class::Vr) => "el control",
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// What changes
-// ---------------------------------------------------------------------------------------------
-
-/// The controllers' names, which the game's text has the same in all three of its languages.
-const REMOTE: &str = "Wii Remote";
-const NUNCHUK: &str = "Nunchuk";
-/// The words before the Nunchuk's name that, with it, name the Nunchuk's stick ("the [stick] of
-/// the Nunchuk" is five words in each language).
-const STICK_WORDS_BEFORE: usize = 4;
-
-/// One change to a message. Pictures and names are counted from 1, in the message as the game
-/// has it. What is put in is a template in the message's language: `{stick}` is the picture of
-/// the stick that moves Mario (painted as the player's own), `{cursor}` the pointer's picture,
-/// `{pad}` the picture of the controller itself, `{pointer}` the words for what moves the
-/// pointer; `[` and `]` put the words between them in the colour the game picks out directions
-/// with.
-#[derive(Clone, Copy, Debug)]
-enum Edit {
-    /// The n-th picture of the Wii Remote.
-    Picture(usize, &'static str),
-    /// The n-th picture of the Wii Remote and the word before it (its article).
-    PictureAndWordBefore(usize, &'static str),
-    /// The clause around the n-th picture of the Wii Remote, from the punctuation before it to
-    /// that after it, and `more` clauses after that one.
-    Clause { picture: usize, more: usize, put: &'static str },
-    /// The n-th Wii Remote by name; put nothing, it goes with a space beside it.
-    Name(usize, &'static str),
-    /// The n-th Wii Remote by name and the word before it (its article), as with `Name`.
-    NameAndWordBefore(usize, &'static str),
-    /// The word before the n-th picture of the Wii Remote (its article), the picture kept; put
-    /// nothing, it goes with the space before it.
-    WordBeforePicture(usize, &'static str),
-    /// The words for the n-th Nunchuk's stick.
-    NunchukStick(usize, &'static str),
-}
-
-/// What changes in a message in one language: how many pictures of the Wii Remote it has (a
-/// message that does not have as many is left as it is), and the edits.
-#[derive(Clone, Copy, Debug)]
-struct Change {
-    pictures: usize,
-    edits: &'static [Edit],
-}
-
-/// A message, by its archive (under the language's `MessageData`), file and label, and what
-/// changes in it in English, French and Spanish.
-struct Target {
-    archive: &'static str,
-    file: &'static str,
-    label: &'static str,
-    changes: [Change; 3],
-}
-
-impl Target {
-    fn change(&self, language: Language) -> Change {
-        self.changes[language as usize]
-    }
-
-    /// Whether it speaks to the second player, whose buttons it shows.
-    fn for_second(&self) -> bool {
-        SECOND_PLAYER.contains(&(self.file, self.label))
-    }
-}
-
-/// The messages that tell the second player what to press, by file and label: the pause menu's
-/// pages on that player, the guide shown as that player joins, and the Starship Luma's word on
-/// what a friend can do ("stop enemies with A, then shake").
-const SECOND_PLAYER: [(&str, &str); 7] = [
-    ("Layout_P2Manual.msbt", "2PGuidance001"),
-    ("Layout_P2Manual.msbt", "2PGuidance002"),
-    ("Layout_P2Manual.msbt", "2PGuidance003"),
-    ("Layout_P2Manual.msbt", "2PGuidance004"),
-    ("Layout_P2Manual.msbt", "2PGuidance005"),
-    ("Layout_SupportPlayGuidance.msbt", "SupportPlayGuidance_Text"),
-    ("MarioFaceShipZone.msbt", "Tico061"),
-];
-
-const fn change(pictures: usize, edits: &'static [Edit]) -> Change {
-    Change { pictures, edits }
-}
-
-use Edit::{Clause, Name, NameAndWordBefore, NunchukStick, Picture, PictureAndWordBefore, WordBeforePicture};
-
-/// The messages that speak of the Wii Remote in a way the other controllers do not fit. Those
-/// of the game's test stages, which are never played, are left out.
-const TARGETS: &[Target] = &[
-    // Fluzzard (the stick steers it as the remote's tilt did: pushed forward it dives, pulled
-    // back it climbs, let go it flies level). The signboard in the Fluzzard race galaxy: turn,
-    // then dive.
-    Target {
-        archive: "ChallengeGliderGalaxy.arc",
-        file: "ChallengeGliderGalaxy.msbt",
-        label: "SignBoard000",
-        changes: [
-            change(2, &[Picture(1, "{stick}"), Clause { picture: 2, more: 0, put: "Tilt {stick} [forward] for a nosedive!" }]),
-            change(2, &[Picture(1, "{stick}"), Clause { picture: 2, more: 0, put: "Inclinez {stick} [vers l'avant]\npour piquer!" }]),
-            change(2, &[Picture(1, "{stick}"), Clause { picture: 2, more: 0, put: "Inclina el {stick}\n[hacia adelante] para bajar en picado." }]),
-        ],
-    },
-    // Fluzzard's lessons in its first galaxy: level, turn, dive, slow down.
-    Target {
-        archive: "JungleGliderGalaxy.arc",
-        file: "JungleGliderGalaxy.msbt",
-        label: "GliBirdTutorial_Flow001",
-        changes: [
-            change(1, &[Clause { picture: 1, more: 0, put: "[Let go] of {stick}!" }]),
-            change(1, &[Clause { picture: 1, more: 1, put: "[Lâche] {stick} et vole\nà [plat]!" }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "¡[Suelta] el {stick}!" }]),
-        ],
-    },
-    Target {
-        archive: "JungleGliderGalaxy.arc",
-        file: "JungleGliderGalaxy.msbt",
-        label: "GliBirdTutorial_Flow003",
-        changes: [
-            change(1, &[Picture(1, "{stick}")]),
-            // With the clause after it, whose pronoun is the remote's gender.
-            change(1, &[Clause { picture: 1, more: 1, put: "[incline] {stick} [vers la gauche]!" }]),
-            change(1, &[Picture(1, "{stick}")]),
-        ],
-    },
-    Target {
-        archive: "JungleGliderGalaxy.arc",
-        file: "JungleGliderGalaxy.msbt",
-        label: "GliBirdTutorial_Flow005",
-        changes: [
-            change(1, &[Clause { picture: 1, more: 0, put: "Gently tilt {stick} [forward]\nto dive!" }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "incline doucement {stick}\n[vers l'avant] pour piquer." }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "¡Inclina el {stick}\n[hacia adelante] para bajar\nen picada!" }]),
-        ],
-    },
-    Target {
-        archive: "JungleGliderGalaxy.arc",
-        file: "JungleGliderGalaxy.msbt",
-        label: "GliBirdTutorial_Flow006",
-        changes: [
-            change(1, &[Clause { picture: 1, more: 0, put: "tilt {stick} [back]!" }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "incline {stick}\n[vers toi]!" }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "inclina el {stick} [hacia atrás]!" }]),
-        ],
-    },
-    // On the Starship: a tip for diving with Fluzzard.
-    Target {
-        archive: "MarioFaceShipZone.arc",
-        file: "MarioFaceShipZone.msbt",
-        label: "Pichan000_Flow000",
-        changes: [
-            change(1, &[Clause { picture: 1, more: 0, put: "Tilt {stick} [forward] to dive!" }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "Incline {stick} [vers l'avant] pour piquer!" }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "¡Inclina el {stick} [hacia adelante]\npara bajar en picada!" }]),
-        ],
-    },
-    // The Star Ball's lesson (the stick rolls it as the remote's tilt did): hold still, then
-    // tilt to roll.
-    Target {
-        archive: "SceneCommonMessage.arc",
-        file: "Tamakoro.msbt",
-        label: "TamakoroTutorial_Flow003",
-        changes: [
-            change(1, &[Clause { picture: 1, more: 0, put: "Now [let go] of {stick},\nlike this." }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "[lâchez] {stick}," }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "[suelta] el {stick}," }]),
-        ],
-    },
-    Target {
-        archive: "SceneCommonMessage.arc",
-        file: "Tamakoro.msbt",
-        label: "TamakoroTutorial_Flow005",
-        changes: [
-            change(1, &[Picture(1, "{stick}")]),
-            change(1, &[Picture(1, "{stick}")]),
-            // The remote's name beside its picture.
-            change(1, &[Picture(1, "{stick}"), Name(1, "")]),
-        ],
-    },
-    // The pointer: on the Starship, where a Luma first shows it, and in the castle's courtyard.
-    Target {
-        archive: "MarioFaceShipZone.arc",
-        file: "MarioFaceShipZone.msbt",
-        label: "Tico000",
-        changes: [
-            change(1, &[Clause { picture: 1, more: 0, put: "Move the {cursor} cursor\nwith {pointer}!" }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "Déplace le curseur {cursor}\navec {pointer}!" }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "¡Mueve el cursor {cursor}\ncon {pointer}!" }]),
-        ],
-    },
-    Target {
-        archive: "PeachCastle2DZone.arc",
-        file: "PeachCastle2DZone.msbt",
-        label: "Kinopio004",
-        changes: [
-            change(1, &[Clause { picture: 1, more: 0, put: "Move the cursor with {pointer} and..." }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "Déplace le curseur avec {pointer} et..." }]),
-            change(1, &[Clause { picture: 1, more: 0, put: "¡Mueve el cursor con {pointer}!" }]),
-        ],
-    },
-    // The notice shown while the pointer is off the screen.
-    Target {
-        archive: "LayoutMessage.arc",
-        file: "Layout_PointerGuidance.msbt",
-        label: "PointerGuidance_Frame1",
-        changes: [
-            change(1, &[Picture(1, "{pointer}")]),
-            change(1, &[Picture(1, "{pointer}")]),
-            change(1, &[PictureAndWordBefore(1, "{pointer}")]),
-        ],
-    },
-    // A second player: the pause menu's pages on it, a Luma on the Starship, the Starship's
-    // captain. Those of them that speak to that player show that player's buttons (see
-    // `SECOND_PLAYER`); the others only change, when at all, for the shake's picture.
-    Target {
-        archive: "LayoutMessage.arc",
-        file: "Layout_P2Manual.msbt",
-        label: "2PGuidance001",
-        changes: [
-            change(1, &[Name(1, "controller"), PictureAndWordBefore(1, "point")]),
-            change(0, &[Name(1, "manettes")]),
-            change(2, &[Picture(1, "controles"), Picture(2, "control")]),
-        ],
-    },
-    Target { archive: "LayoutMessage.arc", file: "Layout_P2Manual.msbt", label: "2PGuidance002", changes: [change(0, &[]); 3] },
-    Target { archive: "LayoutMessage.arc", file: "Layout_P2Manual.msbt", label: "2PGuidance003", changes: [change(0, &[]); 3] },
-    // The remote's picture is the shake's.
-    Target { archive: "LayoutMessage.arc", file: "Layout_P2Manual.msbt", label: "2PGuidance004", changes: [change(1, &[]); 3] },
-    Target { archive: "LayoutMessage.arc", file: "Layout_P2Manual.msbt", label: "2PGuidance005", changes: [change(0, &[]); 3] },
-    // The guide shown as the second player joins; the remote's picture is the shake's.
-    Target {
-        archive: "LayoutMessage.arc",
-        file: "Layout_SupportPlayGuidance.msbt",
-        label: "SupportPlayGuidance_Text",
-        changes: [change(1, &[]); 3],
-    },
-    Target {
-        archive: "MarioFaceShipZone.arc",
-        file: "MarioFaceShipZone.msbt",
-        label: "Tico061",
-        // The second picture is the spin's.
-        changes: [change(2, &[Picture(1, "controller")]), change(2, &[Picture(1, "manette")]), change(2, &[Picture(1, "control")])],
-    },
-    Target {
-        archive: "SceneCommonMessage.arc",
-        file: "Meister.msbt",
-        label: "Meister_10EventTalk_Flow000",
-        changes: [change(1, &[Picture(1, "controller")]), change(1, &[Picture(1, "manette")]), change(1, &[Picture(1, "control")])],
-    },
-    // The captain's warning that the batteries are low, and the picture that goes with it.
-    Target {
-        archive: "SceneCommonMessage.arc",
-        file: "MeisterTalk.msbt",
-        label: "Meister_PriorityTalkBatteryEmpty_Flow000",
-        changes: [change(1, &[Picture(1, "controller's")]), change(1, &[Picture(1, "ta manette")]), change(1, &[Picture(1, "control")])],
-    },
-    Target {
-        archive: "SceneCommonMessage.arc",
-        file: "MeisterTalk.msbt",
-        label: "Meister_PriorityTalkBatteryEmpty_Flow001",
-        changes: [change(1, &[Picture(1, "{pad}")]), change(1, &[Picture(1, "{pad}")]), change(1, &[Picture(1, "{pad}")])],
-    },
-    // The notices of a remote that has stopped answering.
-    Target {
-        archive: "SystemMessage.arc",
-        file: "GuideLine.msbt",
-        label: "CONT_10",
-        changes: [
-            change(0, &[Name(1, "controller"), NunchukStick(1, "{stick}")]),
-            change(0, &[Name(1, ""), NunchukStick(1, "{stick}")]),
-            change(0, &[Name(1, "control"), NunchukStick(1, "{stick}")]),
-        ],
-    },
-    Target {
-        archive: "SystemMessage.arc",
-        file: "GuideLine.msbt",
-        label: "CONT_10_2",
-        changes: [
-            change(0, &[Name(1, "controller"), NunchukStick(1, "{stick}")]),
-            change(0, &[Name(1, ""), NunchukStick(1, "{stick}")]),
-            change(0, &[Name(1, "control"), NunchukStick(1, "{stick}")]),
-        ],
-    },
-    // Rock Mario: shake, beside the remote's name. English shakes the picture without an
-    // article, as everywhere else in the game; Spanish keeps its article, as it does elsewhere.
-    Target {
-        archive: "SystemMessage.arc",
-        file: "InformationMessage.msbt",
-        label: "InformationObserverRock",
-        changes: [
-            change(1, &[Name(1, ""), WordBeforePicture(1, "")]),
-            change(1, &[NameAndWordBefore(1, "")]),
-            change(1, &[Name(1, "")]),
-        ],
-    },
-];
+mod table;
+use table::{Change, Dialect, Edit, Says, NUNCHUK, STICK_WORDS_BEFORE, TARGETS};
 
 // ---------------------------------------------------------------------------------------------
 // Text as the game has it
@@ -417,6 +99,9 @@ const STICK_PICTURE: u16 = 15;
 const COLOUR: (u16, u16) = (0, 3);
 const EMPHASIS: u16 = 0x0003;
 const OWN_COLOUR: u16 = 0xFFFF;
+/// The furigana code (group 0, type 0): the number of bytes of the kanji it goes over, of the
+/// reading, and the reading's letters. The kanji follow it as ordinary letters.
+const RUBY: (u16, u16) = (0, 0);
 /// The page break (group 1, type 1): the next box of text.
 const PAGE: (u16, u16) = (1, 1);
 /// The player's name (group 5), about as wide as five letters.
@@ -446,6 +131,27 @@ impl Piece {
         }
     }
 
+    /// A code that only sets the colour of the text after it.
+    fn is_colour(&self) -> bool {
+        self.code() == Some(COLOUR)
+    }
+
+    /// The furigana code, which puts the reading above the kanji that follow it.
+    fn ruby(base: &str, reading: &str) -> Vec<Piece> {
+        let (base, reading): (Vec<u16>, Vec<u16>) = (base.encode_utf16().collect(), reading.encode_utf16().collect());
+        let mut code = vec![CODE, RUBY.0, RUBY.1, (2 * (2 + reading.len())) as u16, (2 * base.len()) as u16, (2 * reading.len()) as u16];
+        code.extend(&reading);
+        std::iter::once(Piece::Code(code)).chain(base.into_iter().map(Piece::Char)).collect()
+    }
+
+    /// How many letters a furigana code puts its reading over (the kanji that follow it).
+    fn ruby_base(&self) -> Option<usize> {
+        match self {
+            Piece::Code(units) if self.code() == Some(RUBY) => Some(*units.get(4)? as usize / 2),
+            _ => None,
+        }
+    }
+
     fn is_remote(&self) -> bool {
         matches!(self, Piece::Code(units) if units[..] == [CODE, PICTURES, REMOTE_PICTURE, 2, REMOTE_PICTURE])
     }
@@ -469,9 +175,11 @@ impl Piece {
         matches!(self, Piece::Char(SPACE | NEWLINE))
     }
 
-    /// How wide it is drawn, in letters: a picture is about two, the player's name five.
+    /// How wide it is drawn, in letters: a picture is about two, the player's name five, a
+    /// full-width character (kanji, kana and the marks of Japanese and Chinese) two.
     fn width(&self) -> usize {
         match self {
+            Piece::Char(c) if is_full_width(*c) => 2,
             Piece::Char(_) => 1,
             Piece::Code(_) => match self.code() {
                 Some((PICTURES, _)) => 2,
@@ -509,15 +217,46 @@ fn units(pieces: &[Piece]) -> Vec<u16> {
     out
 }
 
-/// Punctuation that ends a clause (and a sentence).
-fn ends_clause(piece: &Piece) -> bool {
-    ['.', '!', '?', ',', ';', ':', '…'].iter().any(|&c| piece.is(c))
+/// Whether a character is drawn a full width: the kana, the kanji and the full-width marks (the
+/// half-width katakana, which are one, are not).
+fn is_full_width(c: u16) -> bool {
+    matches!(c, 0x1100..=0x11FF | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE6F | 0xFF01..=0xFF60 | 0xFFE0..=0xFFE6)
 }
 
-/// The pieces of `text` that spell `word` at `at`, ignoring nothing.
-fn spells(text: &[Piece], at: usize, word: &str) -> bool {
-    let word: Vec<u16> = word.encode_utf16().collect();
-    text.get(at..at + word.len()).is_some_and(|p| p.iter().zip(&word).all(|(p, &c)| *p == Piece::Char(c)))
+/// Whether the text at `i` ends a clause (and a sentence): the Latin marks and the full-width
+/// ones of Japanese and Chinese; a row of middle dots is Japanese's ellipsis.
+fn ends_clause(text: &[Piece], i: usize) -> bool {
+    const MARKS: &str = ".!?,;:…。！？，、；：";
+    const DOTS: [char; 2] = ['・', '･'];
+    let Piece::Char(c) = text[i] else { return false };
+    let Some(c) = char::from_u32(c as u32) else { return false };
+    let dot_at = |j: usize| matches!(text.get(j), Some(Piece::Char(d)) if char::from_u32(*d as u32).is_some_and(|d| DOTS.contains(&d)));
+    MARKS.contains(c) || (DOTS.contains(&c) && (dot_at(i + 1) || (i > 0 && dot_at(i - 1))))
+}
+
+/// A search text as pieces; `{stick}` and `{pad}` in it are those pictures.
+fn pattern(find: &str) -> Vec<Piece> {
+    template(find, Dialect::ENGLISH, Class::Pad, None)
+}
+
+/// Where `pattern` ends if the text has it at `at`. A space in it is any space or line break;
+/// colour codes and furigana between its pieces are looked past (a name is often coloured in
+/// two parts).
+fn match_at(text: &[Piece], at: usize, pattern: &[Piece]) -> Option<usize> {
+    let mut i = at;
+    for (k, want) in pattern.iter().enumerate() {
+        if k > 0 {
+            while text.get(i).is_some_and(|p| p.is_colour() || p.ruby_base().is_some()) {
+                i += 1;
+            }
+        }
+        let have = text.get(i)?;
+        if have != want && !(want.is(' ') && have.is_space()) {
+            return None;
+        }
+        i += 1;
+    }
+    (!pattern.is_empty()).then_some(i)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -529,9 +268,31 @@ fn nth_picture(text: &[Piece], n: usize) -> Option<usize> {
     text.iter().enumerate().filter(|(_, p)| p.is_remote()).map(|(i, _)| i).nth(n.checked_sub(1)?)
 }
 
-/// The n-th place `word` is spelled.
-fn nth_word(text: &[Piece], word: &str, n: usize) -> Option<usize> {
-    (0..text.len()).filter(|&i| spells(text, i, word)).nth(n.checked_sub(1)?)
+/// The n-th place one of `finds` is (the first of them that fits where, so the longest first),
+/// as where it starts and ends. The furigana over kanji it begins with go with it, and a place
+/// that cuts the kanji a furigana is over in two is none.
+fn nth_match(text: &[Piece], finds: &[&str], n: usize) -> Option<(usize, usize)> {
+    let patterns: Vec<Vec<Piece>> = finds.iter().map(|f| pattern(f)).collect();
+    let (mut found, mut i) = (0, 0);
+    while i < text.len() {
+        match patterns.iter().find_map(|p| match_at(text, i, p)) {
+            Some(end) => {
+                let start = if i > 0 && text[i - 1].ruby_base().is_some() { i - 1 } else { i };
+                let cut = (start..end).any(|j| text[j].ruby_base().is_some_and(|base| j + 1 + base > end));
+                if cut {
+                    i += 1;
+                    continue;
+                }
+                found += 1;
+                if found == n {
+                    return Some((start, end));
+                }
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    None
 }
 
 /// Where the word before `at` starts, past the spaces and codes between; none across a page
@@ -548,22 +309,29 @@ fn word_before(text: &[Piece], at: usize) -> Option<usize> {
     (i < end).then_some(i)
 }
 
-/// The clause around `at`: from after the punctuation (or page break) before it and the spaces
-/// after that, to the end of the punctuation after it; with `more`, that many clauses further.
-fn clause(text: &[Piece], at: usize, more: usize) -> Option<(usize, usize)> {
+/// Where the clause around `at` starts: after the punctuation (or page break) before it and the
+/// spaces after that.
+fn clause_start(text: &[Piece], at: usize) -> usize {
     let mut start = at;
-    while start > 0 && !ends_clause(&text[start - 1]) && !text[start - 1].is_page() {
+    while start > 0 && !ends_clause(text, start - 1) && !text[start - 1].is_page() {
         start -= 1;
     }
     while start < at && text[start].is_space() {
         start += 1;
     }
+    start
+}
+
+/// The clause around `at`: from after the punctuation (or page break) before it and the spaces
+/// after that, to the end of the punctuation after it; with `more`, that many clauses further.
+fn clause(text: &[Piece], at: usize, more: usize) -> Option<(usize, usize)> {
+    let start = clause_start(text, at);
     let mut end = at;
     for _ in 0..=more {
         while end < text.len() && text[end].is_space() {
             end += 1;
         }
-        while end < text.len() && !ends_clause(&text[end]) {
+        while end < text.len() && !ends_clause(text, end) {
             if text[end].is_page() {
                 return None;
             }
@@ -572,7 +340,7 @@ fn clause(text: &[Piece], at: usize, more: usize) -> Option<(usize, usize)> {
         if end == text.len() {
             return None;
         }
-        while end < text.len() && ends_clause(&text[end]) {
+        while end < text.len() && ends_clause(text, end) {
             end += 1;
         }
     }
@@ -584,34 +352,39 @@ fn colour_after(pieces: &[Piece]) -> Option<u16> {
     pieces.iter().rev().find_map(Piece::colour_of)
 }
 
-/// A template's pieces. `before` is the colour in effect where it goes, which a `]` goes back to.
-fn template(put: &str, language: Language, class: Class, before: Option<u16>) -> Vec<Piece> {
+/// A template's pieces, in the words of `dialect`. `before` is the colour in effect where it
+/// goes, which a `]` goes back to.
+fn template(put: &str, dialect: Dialect, class: Class, before: Option<u16>) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut rest = put;
     while let Some(c) = rest.chars().next() {
-        let marker = ["{stick}", "{cursor}", "{pad}", "{pointer}"].into_iter().find(|m| rest.starts_with(m));
-        match marker {
-            Some(m) => {
-                match m {
-                    "{stick}" => out.push(Piece::picture(STICK_PICTURE)),
-                    "{cursor}" => out.push(Piece::picture(CURSOR_PICTURE)),
-                    "{pad}" => out.push(Piece::picture(PAD_PICTURE)),
-                    _ => out.extend(language.pointer(class).encode_utf16().map(Piece::Char)),
-                }
-                rest = &rest[m.len()..];
-            }
-            None => {
-                match c {
-                    '[' => out.push(Piece::colour(EMPHASIS)),
-                    ']' => out.push(Piece::colour(before.unwrap_or(OWN_COLOUR))),
-                    c => {
-                        let mut buf = [0u16; 2];
-                        out.extend(c.encode_utf16(&mut buf).iter().map(|&u| Piece::Char(u)));
-                    }
-                }
-                rest = &rest[c.len_utf8()..];
+        // A marker: `{remote}`, `{stick}`, `{cursor}`, `{pad}`, `{pointer}`, `{pic:N}` for another
+        // of the game's pictures, `{ruby:kanji:reading}`.
+        let marker = rest.strip_prefix('{').and_then(|r| r.split_once('}')).map(|(m, _)| m);
+        let made = marker.and_then(|m| match m.split(':').collect::<Vec<_>>()[..] {
+            ["remote"] => Some(vec![Piece::picture(REMOTE_PICTURE)]),
+            ["stick"] => Some(vec![Piece::picture(STICK_PICTURE)]),
+            ["cursor"] => Some(vec![Piece::picture(CURSOR_PICTURE)]),
+            ["pad"] => Some(vec![Piece::picture(PAD_PICTURE)]),
+            ["pointer"] => Some(dialect.pointer(class).encode_utf16().map(Piece::Char).collect()),
+            ["pic", number] => Some(vec![Piece::picture(number.parse().ok()?)]),
+            ["ruby", base, reading] => Some(Piece::ruby(base, reading)),
+            _ => None,
+        });
+        if let (Some(made), Some(m)) = (made, marker) {
+            out.extend(made);
+            rest = &rest[m.len() + 2..];
+            continue;
+        }
+        match c {
+            '[' => out.push(Piece::colour(EMPHASIS)),
+            ']' => out.push(Piece::colour(before.unwrap_or(OWN_COLOUR))),
+            c => {
+                let mut buf = [0u16; 2];
+                out.extend(c.encode_utf16(&mut buf).iter().map(|&u| Piece::Char(u)));
             }
         }
+        rest = &rest[c.len_utf8()..];
     }
     out
 }
@@ -635,9 +408,9 @@ fn for_second(text: Vec<Piece>) -> Vec<Piece> {
         .collect()
 }
 
-/// The text `original` says for `class` in `language` after `change`; None if the message is
+/// The text `original` says for `class` in `dialect` after `change`; None if the message is
 /// not as the change expects.
-fn rewrite(original: &[Piece], change: Change, language: Language, class: Class) -> Result<Vec<Piece>, &'static str> {
+fn rewrite(original: &[Piece], change: Change, dialect: Dialect, class: Class) -> Result<Vec<Piece>, &'static str> {
     let pictures = original.iter().filter(|p| p.is_remote()).count();
     if pictures != change.pictures {
         return Err("not the number of remote pictures expected");
@@ -672,36 +445,35 @@ fn rewrite(original: &[Piece], change: Change, language: Language, class: Class)
                 let (start, end) = clause(original, at, more).ok_or("a clause does not end")?;
                 (start, end, put)
             }
+            Edit::Tail { picture, put } => {
+                let at = nth_picture(original, picture).ok_or("a picture is missing")?;
+                let start = clause_start(original, at);
+                let end = original[at..].iter().position(Piece::is_page).map_or(original.len(), |p| at + p);
+                (start, end, put)
+            }
+            Edit::Whole(put) => (0, original.len(), put),
             Edit::Name(n, put) | Edit::NameAndWordBefore(n, put) => {
-                let mut at = nth_word(original, REMOTE, n).ok_or("the remote's name is missing")?;
-                let end = at + REMOTE.encode_utf16().count();
+                let (mut start, end) = nth_match(original, dialect.remote_names(), n).ok_or("the remote's name is missing")?;
                 if matches!(edit, Edit::NameAndWordBefore(..)) {
-                    at = word_before(original, at).ok_or("no word before the remote's name")?;
+                    start = word_before(original, start).ok_or("no word before the remote's name")?;
                 }
-                if put.is_empty() {
-                    // With a space beside it: the one after, or else the one before.
-                    if original.get(end).is_some_and(|p| p.is(' ')) {
-                        (at, end + 1, put)
-                    } else if at > 0 && original[at - 1].is(' ') {
-                        (at - 1, end, put)
-                    } else {
-                        (at, end, put)
-                    }
-                } else {
-                    (at, end, put)
-                }
+                taken_out(original, start, end, put)
+            }
+            Edit::Text(n, find, put) => {
+                let (start, end) = nth_match(original, &[find], n).ok_or("the words to change are missing")?;
+                taken_out(original, start, end, put)
             }
             Edit::NunchukStick(n, put) => {
-                let at = nth_word(original, NUNCHUK, n).ok_or("the Nunchuk's name is missing")?;
+                let (at, end) = nth_match(original, &[NUNCHUK], n).ok_or("the Nunchuk's name is missing")?;
                 let mut start = at;
                 for _ in 0..STICK_WORDS_BEFORE {
                     start = word_before(original, start).ok_or("too few words before the Nunchuk's name")?;
                 }
-                (start, at + NUNCHUK.encode_utf16().count(), put)
+                (start, end, put)
             }
         };
         let before = colour_after(&original[..start]);
-        let mut pieces = template(put, language, class, before);
+        let mut pieces = template(put, dialect, class, before);
         // What follows keeps the colour it had.
         if let Some(colour) = colour_after(&original[start..end]) {
             pieces.push(Piece::colour(colour));
@@ -716,7 +488,30 @@ fn rewrite(original: &[Piece], change: Change, language: Language, class: Class)
     for (start, end, pieces) in spans.into_iter().rev() {
         out.splice(start..end, pieces);
     }
-    Ok(wrap(original, out))
+    Ok(wrap(original, out, dialect))
+}
+
+/// The span `start..end` to put `put` in place of; with nothing to put, with a space beside it
+/// as well: the one after, or else the one before (past the colours between).
+fn taken_out(text: &[Piece], start: usize, end: usize, put: &'static str) -> (usize, usize, &'static str) {
+    if !put.is_empty() {
+        return (start, end, put);
+    }
+    let mut after = end;
+    while text.get(after).is_some_and(Piece::is_colour) {
+        after += 1;
+    }
+    let mut before = start;
+    while before > 0 && text[before - 1].is_colour() {
+        before -= 1;
+    }
+    if text.get(after).is_some_and(|p| p.is(' ')) {
+        (start, after + 1, put)
+    } else if before > 0 && text[before - 1].is(' ') {
+        (before - 1, end, put)
+    } else {
+        (start, end, put)
+    }
 }
 
 /// The lines of a text, as ranges of pieces between line breaks and page breaks.
@@ -751,45 +546,92 @@ fn page_lines(text: &[Piece]) -> Vec<usize> {
 /// A message of one line is left as it is (the game's own boxes of one line are sized to fit),
 /// and so is one where a page would get more than [`MOST_LINES`] lines (and more than it had):
 /// wider lines are better than a box that runs over.
-fn wrap(original: &[Piece], changed: Vec<Piece>) -> Vec<Piece> {
-    let wrapped = wrap_lines(original, changed.clone());
+fn wrap(original: &[Piece], changed: Vec<Piece>, dialect: Dialect) -> Vec<Piece> {
+    let wrapped = wrap_lines(original, changed.clone(), dialect);
     let (before, after) = (page_lines(original), page_lines(&wrapped));
     let too_many = before.len() != after.len() || after.iter().zip(&before).any(|(&a, &b)| a > b.max(MOST_LINES));
     if too_many { changed } else { wrapped }
 }
 
-fn wrap_lines(original: &[Piece], mut changed: Vec<Piece>) -> Vec<Piece> {
+/// How good a place to end a line is before the piece at `i`, none where it may not be. With
+/// spaces in the language (`spaced`) it is only at a space, which then goes. Without (Japanese
+/// and Chinese) it is better at a space (Japanese has them between phrases) and after a mark
+/// that ends a clause than between any two letters, and never inside a furigana's kanji, before
+/// a mark that closes or ends, or after one that opens.
+fn break_before(text: &[Piece], i: usize, spaced: bool, ruby: &[(usize, usize)]) -> Option<u8> {
+    if text[i].is(' ') {
+        return Some(if spaced { 1 } else { 3 });
+    }
+    const NOT_BEFORE: &str = "、。，．！？：；…・･ー～」』）〕】!?,.)";
+    const NOT_AFTER: &str = "「『（〔【(";
+    const AFTER: &str = "、。，！？…!?,";
+    let char_of = |p: &Piece| match p {
+        Piece::Char(c) => char::from_u32(*c as u32),
+        _ => None,
+    };
+    // The letters either side, past the colours and furigana that take no room.
+    let next = text[i..].iter().find(|p| !p.is_colour() && p.ruby_base().is_none());
+    let before = text[..i].iter().rev().find(|p| !p.is_colour() && p.ruby_base().is_none());
+    let previous = before.and_then(char_of);
+    (!spaced
+        && i > 0
+        && !text[i].is_space()
+        && !ruby.iter().any(|&(s, e)| s < i && i < e)
+        && !next.and_then(char_of).is_some_and(|c| NOT_BEFORE.contains(c))
+        && !previous.is_some_and(|c| NOT_AFTER.contains(c)))
+    .then(|| if previous.is_some_and(|c| AFTER.contains(c)) { 3 } else { 1 })
+}
+
+/// Where each furigana code and the kanji it goes over are, as the code's place and the end of them.
+fn ruby_spans(text: &[Piece]) -> Vec<(usize, usize)> {
+    text.iter().enumerate().filter_map(|(i, p)| p.ruby_base().map(|n| (i, i + 1 + n))).collect()
+}
+
+fn wrap_lines(original: &[Piece], mut changed: Vec<Piece>, dialect: Dialect) -> Vec<Piece> {
     let original_lines = lines(original);
     if original_lines.len() < 2 {
         return changed;
     }
+    let spaced = dialect.language.spaced();
     let most = original_lines.iter().map(|&(s, e)| width(&original[s..e])).max().unwrap_or(0);
+    // A letter of Japanese or Chinese is a width of two: one more is not worth a line.
+    let slack = if spaced { 0 } else { 2 };
     let mut line = 0;
     loop {
         let all = lines(&changed);
         let Some(&(start, end)) = all.get(line) else { break };
-        if width(&changed[start..end]) <= most {
+        if width(&changed[start..end]) <= most + slack {
             line += 1;
             continue;
         }
-        // The last space before which the line fits.
-        let mut fits = None;
+        // The best place before which the line fits: the last of the best.
+        let ruby = ruby_spans(&changed);
+        let mut fits: Option<(usize, u8)> = None;
         let mut w = 0;
         for i in start..end {
-            if changed[i].is(' ') && w <= most {
-                fits = Some(i);
+            let quality = break_before(&changed, i, spaced, &ruby);
+            if let Some(quality) = quality.filter(|&q| w <= most && fits.is_none_or(|(_, best)| q >= best)) {
+                fits = Some((i, quality));
             }
             w += changed[i].width();
         }
-        let Some(space) = fits.filter(|&s| s > start) else {
+        let Some((at, _)) = fits.filter(|&(s, _)| s > start) else {
             line += 1;
             continue;
         };
         // Onto the next line of the page if there is one, else a line of their own.
-        if changed.get(end).is_some_and(|p| p.is(char::from(NEWLINE as u8))) {
-            changed[end] = Piece::Char(SPACE);
+        let next = changed.get(end).is_some_and(|p| p.is(char::from(NEWLINE as u8)));
+        if changed[at].is(' ') {
+            if next {
+                changed[end] = Piece::Char(SPACE);
+            }
+            changed[at] = Piece::Char(NEWLINE);
+        } else {
+            if next {
+                changed.remove(end);
+            }
+            changed.insert(at, Piece::Char(NEWLINE));
         }
-        changed[space] = Piece::Char(NEWLINE);
         line += 1;
     }
     changed
@@ -818,6 +660,8 @@ pub struct Rewrites {
     by_hash: HashMap<u64, Vec<usize>>,
     longest: usize,
     skipped: Vec<String>,
+    /// The messages the table says are fine as the game has them.
+    fine: Vec<String>,
 }
 
 /// A hash of a text's units (FNV-1a), to know it by quickly.
@@ -830,7 +674,7 @@ impl Rewrites {
     pub fn read(game: &GameDir) -> Rewrites {
         let mut out = Rewrites::default();
         for folder in game.folders_in("LocalizeData") {
-            let Some(language) = Language::of_folder(&folder) else { continue };
+            let Some(dialect) = Dialect::of_folder(&folder) else { continue };
             let mut archives: HashMap<&str, Option<crate::formats::archive::Archive>> = HashMap::new();
             for target in TARGETS {
                 let place = format!("{folder}/{}/{} {}", target.archive, target.file, target.label);
@@ -842,17 +686,20 @@ impl Rewrites {
                     let messages = crate::formats::msbt::decode_units(a.bytes(file))?;
                     messages.into_iter().find(|(label, _)| label == target.label).map(|(_, units)| units)
                 });
-                let Some(original) = found else {
-                    out.skipped.push(format!("{place}: not found"));
-                    continue;
-                };
-                out.add(&folder, place, original, target.change(language), language, target.for_second());
+                match found {
+                    None => out.skipped.push(format!("{place}: not found")),
+                    Some(original) => out.add(&folder, place, original, target.says(dialect), dialect, target.for_second()),
+                }
             }
         }
         out
     }
 
-    fn add(&mut self, language_folder: &str, place: String, original: Vec<u16>, change: Change, language: Language, second: bool) {
+    fn add(&mut self, language_folder: &str, place: String, original: Vec<u16>, says: Says, dialect: Dialect, second: bool) {
+        let change = match says {
+            Says::Edits(change) => change,
+            Says::Same(pictures) => Change { pictures, edits: &[] },
+        };
         let Some(pieces) = pieces(&original) else {
             self.skipped.push(format!("{place}: its codes are cut short"));
             return;
@@ -860,7 +707,7 @@ impl Rewrites {
         let mut variants: [Option<Vec<u16>>; 3] = [None, None, None];
         let mut seconds: [Option<Vec<u16>>; 3] = [None, None, None];
         for class in Class::ALL {
-            match rewrite(&pieces, change, language, class) {
+            match rewrite(&pieces, change, dialect, class) {
                 Ok(changed) => {
                     if second {
                         let theirs = units(&for_second(changed.clone()));
@@ -880,6 +727,7 @@ impl Rewrites {
             }
         }
         if variants.iter().chain(&seconds).all(Option::is_none) {
+            self.fine.push(place);
             return;
         }
         let index = self.texts.len();
@@ -901,6 +749,11 @@ impl Rewrites {
     /// The messages left as they are, and why: not in the player's files, or not as expected.
     pub fn skipped(&self) -> &[String] {
         &self.skipped
+    }
+
+    /// The messages the table says are fine as the game has them, by place.
+    pub fn fine(&self) -> &[String] {
+        &self.fine
     }
 
     /// The most units a message that changes has: a longer text is none of them.
@@ -933,6 +786,8 @@ impl Rewrites {
     /// Every message that changes, as the game has it and for each kind of controller, with its
     /// codes written out (a development aid; it holds the game's text).
     pub fn dump(&self) -> String {
+        // Pictures as `@` (the remote's), `<n>`; the colour the game picks out directions with as
+        // `‹ ›`; furigana as `⟨reading⟩` before the kanji.
         let show = |units: &[u16]| -> String {
             let Some(pieces) = pieces(units) else { return String::from("(cut short)") };
             pieces
@@ -940,6 +795,12 @@ impl Rewrites {
                 .map(|p| match p {
                     Piece::Char(NEWLINE) => "\n        ".to_string(),
                     Piece::Char(c) => String::from_utf16_lossy(&[*c]),
+                    p if p.is_remote() => "@".to_string(),
+                    Piece::Code(u) if p.code().is_some_and(|(g, _)| g == PICTURES) => format!("<{}>", u[2]),
+                    Piece::Code(u) if p.ruby_base().is_some() => format!("⟨{}⟩", String::from_utf16_lossy(&u[6..])),
+                    p if p.is_page() => "\n        ~~\n        ".to_string(),
+                    p if p.colour_of() == Some(OWN_COLOUR) => "›".to_string(),
+                    p if p.colour_of().is_some() => "‹".to_string(),
                     Piece::Code(u) => format!("{{{}}}", u.iter().skip(1).map(|x| format!("{x:x}")).collect::<Vec<_>>().join(".")),
                 })
                 .collect()
@@ -957,6 +818,9 @@ impl Rewrites {
                 out += &format!("  {:<12} {}\n", format!("2P {}:", class.name()), shown);
             }
         }
+        for fine in &self.fine {
+            out += &format!("fine as it is: {fine}\n");
+        }
         for skipped in &self.skipped {
             out += &format!("left as it is: {skipped}\n");
         }
@@ -966,6 +830,7 @@ impl Rewrites {
 
 #[cfg(test)]
 mod tests {
+    use super::table::{change, Edit::*, Language, Version, SECOND_PLAYER};
     use super::*;
 
     /// A text from a string where `@` is the remote's picture, `%` the page break, `<` a colour
@@ -1005,7 +870,7 @@ mod tests {
     }
 
     fn apply(s: &str, change: Change, class: Class) -> Result<String, &'static str> {
-        rewrite(&text(s), change, Language::English, class).map(|p| show(&p))
+        rewrite(&text(s), change, Dialect::ENGLISH, class).map(|p| show(&p))
     }
 
     #[test]
@@ -1020,8 +885,8 @@ mod tests {
         let original = units(&pieces);
         let edits: &'static [Edit] = &[Picture(1, "controller")];
         let mut rewrites = Rewrites::default();
-        rewrites.add("UsEnglish", "for two".into(), original.clone(), change(2, edits), Language::English, true);
-        rewrites.add("UsEnglish", "for one".into(), original.clone(), change(2, edits), Language::English, false);
+        rewrites.add("UsEnglish", "for two".into(), original.clone(), Says::Edits(change(2, edits)), Dialect::ENGLISH, true);
+        rewrites.add("UsEnglish", "for one".into(), original.clone(), Says::Edits(change(2, edits)), Dialect::ENGLISH, false);
         assert_eq!(rewrites.len(), 2);
         let second = rewrites.find(&original).unwrap();
         assert!(rewrites.for_second(second) && !rewrites.for_second(1));
@@ -1043,7 +908,7 @@ mod tests {
         let mut only_buttons = text("Press ");
         only_buttons.push(Piece::picture(A_PICTURE));
         let mut rewrites = Rewrites::default();
-        rewrites.add("UsEnglish", "button".into(), units(&only_buttons), change(0, &[]), Language::English, true);
+        rewrites.add("UsEnglish", "button".into(), units(&only_buttons), Says::Same(0), Dialect::ENGLISH, true);
         assert_eq!(rewrites.len(), 1);
         assert_eq!(rewrites.variant(0, Class::Pad), None);
         assert_eq!(pieces_of(rewrites.second_variant(0, Class::Pad).unwrap()).last(), Some(&picture(Wii::SecondA.number())));
@@ -1144,9 +1009,10 @@ mod tests {
 
     #[test]
     fn templates_have_pictures_colours_and_the_words_for_the_pointer() {
-        let t = template("[Move] {cursor} with {pointer}, {pad}{stick}", Language::French, Class::Keys, Some(1));
+        let french = Dialect { language: Language::French, version: Version::America };
+        let t = template("[Move] {cursor} with {pointer}, {pad}{stick}", french, Class::Keys, Some(1));
         assert_eq!(show(&t), "{3}Move< C with la souris, PS");
-        let t = template("ñ", Language::Spanish, Class::Vr, None);
+        let t = template("ñ", Dialect { language: Language::Spanish, version: Version::America }, Class::Vr, None);
         assert_eq!(t, vec![Piece::Char('ñ' as u16)]);
     }
 
@@ -1157,23 +1023,189 @@ mod tests {
         }
     }
 
+    /// Every language of every version the table has rows for.
+    const DIALECTS: [(Language, Version); 11] = [
+        (Language::English, Version::America),
+        (Language::French, Version::America),
+        (Language::Spanish, Version::America),
+        (Language::English, Version::Europe),
+        (Language::French, Version::Europe),
+        (Language::Spanish, Version::Europe),
+        (Language::German, Version::Europe),
+        (Language::Italian, Version::Europe),
+        (Language::Japanese, Version::Japan),
+        (Language::Chinese, Version::Asia),
+        (Language::English, Version::Europe),
+    ];
+
+    /// What a template or a search is written in has to be made only of what the program knows:
+    /// no marker left over as letters.
+    fn well_formed(words: &str, dialect: Dialect) -> bool {
+        Class::ALL.into_iter().all(|class| !template(words, dialect, class, None).iter().any(|p| p.is('{') || p.is('}')))
+    }
+
     #[test]
-    fn every_target_has_a_change_that_makes_sense_in_each_language() {
+    fn every_target_says_something_in_each_language_and_its_edits_are_well_formed() {
         for target in TARGETS {
-            for language in [Language::English, Language::French, Language::Spanish] {
-                let change = target.change(language);
-                // One with no edits changes only for the second player, and so speaks to that player.
-                assert!(!change.edits.is_empty() || target.for_second(), "{} {:?}", target.label, language);
+            for (language, version) in DIALECTS {
+                let dialect = Dialect { language, version };
+                let Says::Edits(change) = target.says(dialect) else { continue };
+                // One with no edits is said to be fine as it is (`Says::Same`), not left empty.
+                assert!(!change.edits.is_empty(), "{} {:?}", target.label, dialect);
                 for edit in change.edits {
-                    let picture = match *edit {
-                        Picture(n, _) | PictureAndWordBefore(n, _) | WordBeforePicture(n, _) | Clause { picture: n, .. } => Some(n),
-                        Name(..) | NameAndWordBefore(..) | NunchukStick(..) => None,
+                    let (picture, words): (Option<usize>, &[&str]) = match *edit {
+                        Picture(n, put) | PictureAndWordBefore(n, put) | WordBeforePicture(n, put) => (Some(n), &[put][..]),
+                        Clause { picture, put, .. } | Tail { picture, put } => (Some(picture), &[put][..]),
+                        Name(_, put) | NameAndWordBefore(_, put) | NunchukStick(_, put) | Whole(put) => (None, &[put][..]),
+                        Text(_, find, put) => (None, &[find, put][..]),
                     };
                     if let Some(n) = picture {
-                        assert!(n >= 1 && n <= change.pictures, "{} {:?}: picture {n} of {}", target.label, language, change.pictures);
+                        assert!(n >= 1 && n <= change.pictures, "{} {:?}: picture {n} of {}", target.label, dialect, change.pictures);
+                    }
+                    for words in words {
+                        assert!(well_formed(words, dialect), "{} {:?}: {words}", target.label, dialect);
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_folder_is_a_language_of_a_version() {
+        let of = |folder| Dialect::of_folder(folder).map(|d| (d.language, d.version));
+        assert_eq!(of("UsEnglish"), Some((Language::English, Version::America)));
+        assert_eq!(of("EuFrench"), Some((Language::French, Version::Europe)));
+        assert_eq!(of("EuGerman"), Some((Language::German, Version::Europe)));
+        assert_eq!(of("EuItalian"), Some((Language::Italian, Version::Europe)));
+        assert_eq!(of("JpJapanese"), Some((Language::Japanese, Version::Japan)));
+        assert_eq!(of("AsTradChinese"), Some((Language::Chinese, Version::Asia)));
+        // Europe's Dutch files are Europe's English text.
+        assert_eq!(of("EuDutch"), Some((Language::English, Version::Europe)));
+        assert_eq!(of("UsKlingon"), None);
+        assert_eq!(of("X"), None);
+    }
+
+    #[test]
+    fn europe_says_what_it_differs_in_and_what_it_does_not_is_americas() {
+        let target = TARGETS.iter().find(|t| t.label == "GliBirdTutorial_Flow001").unwrap();
+        let says = |language, version| match target.says(Dialect { language, version }) {
+            Says::Edits(change) => Some(change.edits.len()),
+            _ => None,
+        };
+        // Spanish has one edit in both; French has its own in Europe, whose text is another.
+        assert_eq!(says(Language::Spanish, Version::America), says(Language::Spanish, Version::Europe));
+        let put = |version| match target.says(Dialect { language: Language::French, version }) {
+            Says::Edits(change) => match change.edits[0] {
+                Clause { more, .. } => more,
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        assert_eq!((put(Version::America), put(Version::Europe)), (1, 2));
+    }
+
+    fn japanese(s: &str, change: Change, class: Class) -> Result<String, &'static str> {
+        let dialect = Dialect { language: Language::Japanese, version: Version::Japan };
+        rewrite(&text(s), change, dialect, class).map(|p| show(&p))
+    }
+
+    #[test]
+    fn japanese_and_chinese_are_cut_at_their_own_marks_and_have_no_spaces() {
+        // The full-width marks end a clause; so does a row of middle dots, one does not.
+        let edits: &'static [Edit] = &[Clause { picture: 1, more: 0, put: "{stick}をたおして!" }];
+        assert_eq!(japanese("まず、@をふる。つぎ!", change(1, edits), Class::Pad).unwrap(), "まず、Sをたおして!つぎ!");
+        assert_eq!(japanese("むけて・・・つぎ@ふれ!", change(1, edits), Class::Pad).unwrap(), "むけて・・・Sをたおして!");
+        assert_eq!(japanese("ほ・し@ふれ！", change(1, edits), Class::Pad).unwrap(), "Sをたおして!");
+        assert_eq!(japanese("つぎは@をふって…つぎ。", change(1, edits), Class::Pad).unwrap(), "Sをたおして!つぎ。");
+        // A text with no mark after the picture: only `Tail` takes it, to its end.
+        assert!(japanese("じゃ @をふれ", change(1, edits), Class::Pad).is_err());
+        let tail: &'static [Edit] = &[Tail { picture: 1, put: "はなせ" }];
+        assert_eq!(japanese("よし。じゃ @をふれ", change(1, tail), Class::Pad).unwrap(), "よし。はなせ");
+        assert_eq!(japanese("じゃ @をふれ%つぎ", change(1, tail), Class::Pad).unwrap(), "はなせ%つぎ");
+        // The name of the remote, with the colours it is split by, comes out with nothing beside it.
+        let name: &'static [Edit] = &[Name(1, "")];
+        let mut pieces = text("@Wii");
+        pieces.push(Piece::colour(2));
+        pieces.extend(text("リモコンをふる"));
+        let dialect = Dialect { language: Language::Japanese, version: Version::Japan };
+        let changed = rewrite(&pieces, change(1, name), dialect, Class::Pad).unwrap();
+        // What the name was coloured with goes on after the place it was.
+        assert_eq!(show(&changed), "@{2}をふる");
+    }
+
+    #[test]
+    fn furigana_are_made_for_kanji_and_are_never_cut_by_a_line() {
+        let dialect = Dialect { language: Language::Japanese, version: Version::Japan };
+        let made = template("{ruby:左右:さゆう}に", dialect, Class::Pad, None);
+        // The code (its kanji's bytes, its reading's bytes, the reading), then the kanji.
+        assert_eq!(made[0], Piece::Code(vec![CODE, 0, 0, 10, 4, 6, 0x3055, 0x3086, 0x3046]));
+        assert_eq!(made.len(), 4);
+        assert_eq!(pieces(&units(&made)).unwrap(), made);
+        // Pieces of a line are not cut between the kanji and their furigana, nor before a mark.
+        let line = [text("あいうえお"), made.clone(), text("、おわり")].concat();
+        let ruby = ruby_spans(&line);
+        let at = |i| break_before(&line, i, false, &ruby);
+        assert!(at(5).is_some(), "before the furigana, whole");
+        assert!(at(6).is_none() && at(7).is_none(), "inside their kanji");
+        assert!(at(8).is_some(), "after them");
+        assert!(at(9).is_none(), "before a comma");
+        assert!(at(10) > at(8), "after a comma is a better place than the middle of a word");
+        // Spaces are the only places for the languages that have them.
+        assert_eq!(break_before(&text("a b"), 1, true, &[]), Some(1));
+        assert_eq!(break_before(&text("ab"), 1, true, &[]), None);
+    }
+
+    #[test]
+    fn lines_of_japanese_that_run_over_are_broken_at_the_best_place_that_fits() {
+        let dialect = Dialect { language: Language::Japanese, version: Version::Japan };
+        let wrapped = |original: &str, changed: &str| show(&wrap(&text(original), text(changed), dialect));
+        let (one, two) = ("あいうえお\nかきくけこさしすせそ", "あいうえお\nかきくけこさしすせそ");
+        // The widest line is 20 wide (ten full-width letters); one letter more is let be, two
+        // are broken before.
+        assert_eq!(wrapped(one, "あいうえお\nかきくけこさしすせそた"), "あいうえお\nかきくけこさしすせそた");
+        assert_eq!(wrapped(two, "あいうえお\nかきくけこさしすせそたち"), "あいうえお\nかきくけこさしすせそ\nたち");
+        // At a comma or a space rather than between letters.
+        assert_eq!(wrapped(one, "あいうえお\nかきく、けこさしすせそたち"), "あいうえお\nかきく、\nけこさしすせそたち");
+        assert_eq!(wrapped(one, "あいうえお\nかき くけこさしすせそたち"), "あいうえお\nかき\nくけこさしすせそたち");
+        // What is broken off joins the next line of its page.
+        assert_eq!(
+            wrapped("あいうえお\nかきくけこさしすせそ\nつ", "あいうえお\nかきくけこさしすせそたち\nつ"),
+            "あいうえお\nかきくけこさしすせそ\nたちつ"
+        );
+    }
+
+    #[test]
+    fn words_to_find_may_have_pictures_codes_between_and_line_breaks_for_spaces() {
+        let edits: &'static [Edit] = &[Text(1, "the {remote} Wii Remote", "{stick}")];
+        let mut pieces = text("Shake the");
+        pieces.push(Piece::Char(NEWLINE));
+        pieces.push(Piece::picture(REMOTE_PICTURE));
+        pieces.extend(text(" Wii"));
+        pieces.push(Piece::colour(1));
+        pieces.extend(text(" Remote now."));
+        // The colour code that was inside the words goes on after the place they were.
+        assert_eq!(show(&rewrite(&pieces, change(1, edits), Dialect::ENGLISH, Class::Pad).unwrap()), "Shake S< now.");
+        // Not there: the change is not made.
+        assert!(apply("Shake the Wii Remote", change(0, edits), Class::Pad).is_err());
+    }
+
+    /// With the game's files: every message in the table, in every language the version has, is
+    /// found and either changed or said to be fine as it is. Without them, nothing is checked.
+    #[test]
+    fn every_message_in_the_game_files_is_rewritten_or_said_to_be_fine() {
+        for folder in crate::gamefiles::test_games() {
+            let Some(game) = GameDir::locate(&folder) else { continue };
+            let dialects = game.folders_in("LocalizeData").iter().filter_map(|f| Dialect::of_folder(f)).count();
+            let rewrites = Rewrites::read(&game);
+            eprintln!(
+                "{}: {} languages, {} messages changed, {} fine as they are",
+                folder.display(),
+                dialects,
+                rewrites.len(),
+                rewrites.fine().len()
+            );
+            assert_eq!(rewrites.skipped(), &[] as &[String], "{}", folder.display());
+            assert_eq!(rewrites.len() + rewrites.fine().len(), dialects * TARGETS.len(), "{}", folder.display());
         }
     }
 

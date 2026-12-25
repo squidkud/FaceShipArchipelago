@@ -10,16 +10,20 @@
 //! settings.graphics.msaa = 4;
 //! settings.save().unwrap();
 //! ```
+#![forbid(unsafe_code)]
 
 mod bindings;
+pub mod built;
 mod play;
+mod region;
 
 pub use bindings::{
     Action, AxisDirection, Bindings, GamepadBind, Hand, InputBind, Key, MouseButton, PadAxis, PadButton,
     PadKind, ParseBindError, Slot, VrInput, VrPad, Way, swap_face_buttons,
 };
 
-pub use play::{ArchipelagoSettings, Bound, FAST_FORWARD_SPEEDS, FROM_LAUNCHER, InBackground, Language, PlaySettings, RESTART_EXIT_CODE, TextSpeed, restart_event_name};
+pub use region::{DiscLanguage, Region, unknown_version};
+pub use play::{ArchipelagoSettings, Bound, FAST_FORWARD_SPEEDS, FROM_LAUNCHER, InBackground, LAUNCHER_PIPE, Language, PlaySettings, RESTART_EXIT_CODE, TextSpeed, restart_event_name, set_system_tag};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -28,10 +32,13 @@ use std::path::{Path, PathBuf};
 /// Game ID the tools and the launcher accept.
 pub const GAME_ID: &str = "SB4E01";
 
+/// The most a settings file is read to be: they are a few kilobytes, so more is not one.
+const MOST_SETTINGS_BYTES: u64 = 8 << 20;
+
 /// Folder name under the per-user configuration directory.
 pub const APP_DIR_NAME: &str = "sb4-recomp";
 
-/// The app bundle (`Starship.app`) that the program `exe` runs from, when it is one of the
+/// The app bundle (`FaceShip.app`) that the program `exe` runs from, when it is one of the
 /// programs in the bundle's `Contents/MacOS` folder.
 pub fn app_bundle(exe: &Path) -> Option<&Path> {
     let macos = exe.parent()?;
@@ -46,8 +53,9 @@ pub const SETTINGS_FILE_NAME: &str = "settings.toml";
 
 /// Current value of [`Settings::version`]. Version 2 brought alternate bindings, new default
 /// layouts, the automatic pointer and the button prompt setting; version 3 HDR's automatic max
-/// brightness, version 4 its automatic midpoint (see [`Settings::from_toml`]).
-pub const SCHEMA_VERSION: u32 = 4;
+/// brightness, version 4 its automatic midpoint, version 5 the automatic game language, version
+/// 6 a gamepad's View (Select) freed from − for the port's menu (see [`Settings::from_toml`]).
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// Native output of the game: 16:9 anamorphic.
 pub const NATIVE_ASPECT: f32 = 16.0 / 9.0;
@@ -137,20 +145,34 @@ impl From<std::io::Error> for SettingsError {
 /// The folder dumped textures go to (see [`Settings::texture_dump_dir`]).
 pub const TEXTURE_DUMP_DIR_NAME: &str = "texture-dump";
 
+/// The variable RecompLauncher gives the programs it starts: the game's own data folder, where
+/// everything they write goes, so that the launcher can move, back up and remove it with the game.
+pub const LAUNCHER_DATA: &str = "RECOMPLAUNCHER_DATA";
+
+/// The data folder [`LAUNCHER_DATA`] gives, when it gives one.
+fn launcher_data_dir(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 impl Settings {
     /// The folder of the settings, and of what goes beside them (the crash reports, the saves'
-    /// backups, the texture dump): `%APPDATA%\sb4-recomp` on Windows,
-    /// `~/Library/Application Support/sb4-recomp` on macOS, and elsewhere
+    /// backups, the texture dump): the game's data folder RecompLauncher gives
+    /// (`RECOMPLAUNCHER_DATA`) when it started the program, else `%APPDATA%\sb4-recomp` on
+    /// Windows, `~/Library/Application Support/sb4-recomp` on macOS, and elsewhere
     /// `$XDG_CONFIG_HOME/sb4-recomp` or `~/.config/sb4-recomp`.
     pub fn default_dir() -> PathBuf {
+        if let Some(data) = launcher_data_dir(std::env::var_os(LAUNCHER_DATA)) {
+            return data;
+        }
         #[cfg(target_os = "macos")]
         let base = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(|h| PathBuf::from(h).join("Library").join("Application Support"))
             .unwrap_or_else(|| PathBuf::from("."));
+        // (Windows' own variable, which Wine's and others' environments may carry on Linux.)
         #[cfg(not(target_os = "macos"))]
         let base = std::env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
+            .filter(|v| cfg!(windows) && !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var_os("XDG_CONFIG_HOME")
@@ -169,6 +191,11 @@ impl Settings {
     /// The settings file: `settings.toml` in [`Settings::default_dir`].
     pub fn default_path() -> PathBuf {
         Self::default_dir().join(SETTINGS_FILE_NAME)
+    }
+
+    /// The folder of the mods, beside the settings file `settings_file`.
+    pub fn mods_dir(settings_file: &Path) -> PathBuf {
+        settings_file.with_file_name("mods")
     }
 
     /// The console's storage (the game's saves) of a program that runs from an app bundle:
@@ -191,6 +218,12 @@ impl Settings {
         Self::texture_dump_dir_among(beside, usual, std::env::temp_dir().join(APP_DIR_NAME))
     }
 
+    /// The folder a version of the game dumps its textures into: [`Settings::texture_dump_dir`]
+    /// with the version's game ID in it, as Dolphin names a game's dump folder.
+    pub fn texture_dump_dir_for(settings_file: &Path, game_id: &str) -> PathBuf {
+        Self::texture_dump_dir(settings_file).join(game_id)
+    }
+
     /// The first of the folders given that is a whole path outside any git repository, with
     /// `texture-dump` in it; `last` whatever it is.
     fn texture_dump_dir_among(beside: Option<PathBuf>, usual: Option<PathBuf>, last: PathBuf) -> PathBuf {
@@ -210,7 +243,13 @@ impl Settings {
 
     /// Reads `path`, reporting why it could not be used.
     pub fn load_from(path: &Path) -> Result<Self, SettingsError> {
-        let text = std::fs::read_to_string(path)?;
+        use std::io::Read;
+        // A settings file is a few kilobytes: one far larger is not one, and is not read whole.
+        let mut text = String::new();
+        std::fs::File::open(path)?.take(MOST_SETTINGS_BYTES + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MOST_SETTINGS_BYTES {
+            return Err(SettingsError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "the file is too large to be a settings file")));
+        }
         Self::from_toml(&text)
     }
 
@@ -234,6 +273,12 @@ impl Settings {
         }
         if settings.version < 4 {
             settings.display.from_version_3();
+        }
+        if settings.version < 5 {
+            settings.play.from_version_4();
+        }
+        if settings.version < 6 {
+            settings.input.from_version_5();
         }
         settings.sanitize();
         Ok(settings)
@@ -261,9 +306,41 @@ impl Settings {
         std::fs::copy(path, &copy).ok().map(|_| copy)
     }
 
-    /// Writes `path` through a temporary file, so a crash never leaves half a file behind.
+    /// Why a settings file that is there cannot be opened at all, tried for a second: another program
+    /// (a backup, a virus scanner) can hold it for a moment, and a drive can fail. A program that
+    /// starts asks this first: with the defaults in place of what it holds, the next change would be
+    /// written over it. `None` when it can be opened, whatever is in it, or there is none.
+    pub fn held(path: &Path) -> Option<std::io::Error> {
+        for tries in 0.. {
+            match std::fs::File::open(path) {
+                Err(e) if path.is_file() => {
+                    if tries >= 10 {
+                        return Some(e);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                _ => break,
+            }
+        }
+        None
+    }
+
+    /// Writes `path` through a temporary file, so a crash never leaves half a file behind. A link
+    /// (to a file kept with others of its kind, or in a synced folder) stays one: the file it
+    /// leads to is written. (Where that cannot be, in a system's read-only store say, the link's
+    /// place gets a file of its own.)
     pub fn save_to(&self, path: &Path) -> Result<(), SettingsError> {
         let text = self.to_toml()?;
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+            && let Ok(file) = std::fs::canonicalize(path)
+            && Self::write_whole(&file, &text).is_ok()
+        {
+            return Ok(());
+        }
+        Self::write_whole(path, &text)
+    }
+
+    fn write_whole(path: &Path, text: &str) -> Result<(), SettingsError> {
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() {
                 std::fs::create_dir_all(dir)?;
@@ -387,6 +464,16 @@ pub struct GameSettings {
     /// Folder holding an already extracted disc (`sys/main.dol` and `files/`).
     #[serde(skip_serializing_if = "is_none")]
     pub extracted_dir: Option<PathBuf>,
+    /// The game program the launcher starts, where it is not where the launcher looks for it
+    /// (beside itself, or in its checkout's `game/target`): a launcher run in a sandbox that sees
+    /// its own folder elsewhere, for one (issue 31). The game's saves are kept beside it.
+    #[serde(skip_serializing_if = "is_none")]
+    pub game_program: Option<PathBuf>,
+    /// The mods turned on: folders in [`Settings::mods_dir`], each laid out as an SD card for
+    /// Riivolution (`riivolution/*.xml` and its files), the first winning where two replace
+    /// the same file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mods: Vec<String>,
 }
 
 /// Which of the [`GameSettings`] paths the runtime should use.
@@ -480,7 +567,8 @@ impl AspectRatio {
             Self::Wide16x9 => "16:9",
             Self::Ultrawide21x9 => "21:9",
             Self::SuperUltrawide32x9 => "32:9",
-            Self::Custom => "Custom",
+            // ("Custom" is the graphics preset's alone.)
+            Self::Custom => "Other",
         }
     }
 }
@@ -801,15 +889,29 @@ impl DisplaySettings {
 // Graphics
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FramerateCap {
-    #[default]
+    /// The default on Windows and on a Mac (see [`FramerateCap::default`]).
     Uncapped,
-    /// Cap at the monitor's refresh rate.
+    /// Cap at the monitor's refresh rate. The default on Linux and Android: pictures past the
+    /// screen's rate are never seen, and drawing them kept a handheld's graphics card (Radeon
+    /// 890M, FSR from 961x541 to 1080p at 120 Hz) busy all the time, its clock held down by its
+    /// power limit, for 320 pictures a second of which 120 showed; capped, half as busy and as
+    /// smooth. On an AYN Thor at 60 Hz, capped against uncapped: the same 59.5 pictures a
+    /// second, steadier (2.08 against 2.53 ms between them), the GPU's p95 12.6 against 14.5 ms.
     Monitor,
     /// Cap at `framerate_custom`.
     Custom,
+}
+
+impl Default for FramerateCap {
+    /// The monitor's refresh rate on Linux and Android, where it was measured (see
+    /// [`FramerateCap::Monitor`]); uncapped elsewhere, as it has been since the first release:
+    /// there the cap is the player's to set, and nothing measured asks for another default.
+    fn default() -> Self {
+        if cfg!(any(target_os = "linux", target_os = "android")) { Self::Monitor } else { Self::Uncapped }
+    }
 }
 
 impl FramerateCap {
@@ -819,7 +921,7 @@ impl FramerateCap {
         match self {
             Self::Uncapped => "Uncapped",
             Self::Monitor => "Monitor refresh",
-            Self::Custom => "Custom",
+            Self::Custom => "Other",
         }
     }
 }
@@ -998,16 +1100,23 @@ impl Reflex {
 /// An upscaler that works over time: the game is drawn smaller than the window, and each picture
 /// shown is made from it and the pictures before, which the upscaler follows by the motion of
 /// what they show. Each comes from its maker's kit, fetched when the game is built and used only
-/// where it is there; it is the anti-aliasing while it is on.
+/// where it is there. It is the anti-aliasing while it is on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Upscaler {
-    /// AMD FidelityFX Super Resolution 3.1.
+    /// AMD FidelityFX Super Resolution 3.1. (Also what "temporal" reads as: a built-in upscaler
+    /// some versions had, which FSR took the place of.)
+    #[serde(alias = "temporal")]
     Fsr,
+    /// AMD FSR 4: the same kit's network, on a Radeon RX 6000 or newer (3.1 on any other card).
+    Fsr4,
     /// Intel Xe Super Sampling.
     Xess,
     /// NVIDIA Deep Learning Super Sampling, through NVIDIA Streamline (an NVIDIA RTX card).
     Dlss,
+    /// Apple's MetalFX temporal upscaler, part of macOS (a Mac only).
+    #[serde(rename = "metalfx")]
+    MetalFx,
     /// Last, as serde wants it so: also what any word the file has here that is not known reads as.
     #[default]
     #[serde(other)]
@@ -1015,22 +1124,25 @@ pub enum Upscaler {
 }
 
 impl Upscaler {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Fsr, Self::Xess, Self::Dlss];
+    pub const ALL: [Self; 6] = [Self::Off, Self::Fsr, Self::Fsr4, Self::Xess, Self::Dlss, Self::MetalFx];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
             Self::Fsr => "AMD FSR 3.1",
+            Self::Fsr4 => "AMD FSR 4",
             Self::Xess => "Intel XeSS",
             Self::Dlss => "NVIDIA DLSS",
+            Self::MetalFx => "Apple MetalFX",
         }
     }
 
-    /// The id of its kit, as `sb4 build` fetches it (`hd/kits/<id>/`).
+    /// The id of its kit, as `sb4 build` fetches it (`hd/kits/<id>/`): none for MetalFX, which
+    /// is macOS's own.
     pub fn kit(self) -> Option<&'static str> {
         match self {
-            Self::Off => None,
-            Self::Fsr => Some("fsr"),
+            Self::Off | Self::MetalFx => None,
+            Self::Fsr | Self::Fsr4 => Some("fsr"),
             Self::Xess => Some("xess"),
             Self::Dlss => Some("dlss"),
         }
@@ -1046,6 +1158,9 @@ pub enum UpscaleQuality {
     Balanced,
     Performance,
     UltraPerformance,
+    /// `upscale_scale` times the window's size, brought by the upscaler to the window's size:
+    /// from the window's own size down to a third of it ([`MAX_UPSCALE_RATIO`]).
+    Custom,
     /// Last, as serde wants it so: also what any word the file has here that is not known reads as.
     #[default]
     #[serde(other)]
@@ -1053,7 +1168,7 @@ pub enum UpscaleQuality {
 }
 
 impl UpscaleQuality {
-    pub const ALL: [Self; 5] = [Self::Native, Self::Quality, Self::Balanced, Self::Performance, Self::UltraPerformance];
+    pub const ALL: [Self; 6] = [Self::Native, Self::Quality, Self::Balanced, Self::Performance, Self::UltraPerformance, Self::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -1062,19 +1177,22 @@ impl UpscaleQuality {
             Self::Balanced => "Balanced",
             Self::Performance => "Performance",
             Self::UltraPerformance => "Ultra performance",
+            Self::Custom => "Your own",
         }
     }
 
     /// The window's picture's size over the size the game is drawn at, across and down: the
-    /// ratios both kits name their modes by.
-    pub fn ratio(self) -> f32 {
-        match self {
+    /// ratios both kits name their modes by. None for Custom, where `upscale_scale` says (see
+    /// [`GraphicsSettings::upscale_ratio`]).
+    pub fn ratio(self) -> Option<f32> {
+        Some(match self {
             Self::Native => 1.0,
             Self::Quality => 1.5,
             Self::Balanced => 1.7,
             Self::Performance => 2.0,
             Self::UltraPerformance => 3.0,
-        }
+            Self::Custom => return None,
+        })
     }
 }
 
@@ -1085,7 +1203,7 @@ impl UpscaleQuality {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FrameGeneration {
-    /// AMD FSR 3 frame generation, with AMD FSR 3.1 or Intel XeSS upscaling.
+    /// AMD FSR 3 frame generation, with AMD FSR 3.1, FSR 4 or Intel XeSS upscaling.
     Fsr,
     /// NVIDIA DLSS frame generation, through NVIDIA Streamline, with DLSS upscaling (an NVIDIA
     /// RTX 40 or later card).
@@ -1121,7 +1239,7 @@ impl FrameGeneration {
     pub fn works_with(self, upscaler: Upscaler) -> bool {
         match self {
             Self::Off => true,
-            Self::Fsr => matches!(upscaler, Upscaler::Fsr | Upscaler::Xess),
+            Self::Fsr => matches!(upscaler, Upscaler::Fsr | Upscaler::Fsr4 | Upscaler::Xess),
             Self::Dlss => upscaler == Upscaler::Dlss,
         }
     }
@@ -1285,6 +1403,9 @@ pub struct GraphicsSettings {
     /// anti-aliasing: MSAA is left off.
     pub upscaler: Upscaler,
     pub upscale_quality: UpscaleQuality,
+    /// With `upscale_quality = "custom"`: the size the game is drawn at, as a share of the
+    /// window's (1/3 to 1).
+    pub upscale_scale: f32,
     /// Frame generation, where its kit is there and the upscaler is one it works with (see
     /// [`FrameGeneration::works_with`]); the game's own frame interpolation is off while it is.
     pub frame_generation: FrameGeneration,
@@ -1313,6 +1434,12 @@ pub struct GraphicsSettings {
     pub path_tracing: bool,
     pub path_tracing_bounces: u8,
     pub ray_reconstruction: bool,
+    /// With path tracing: as Mario leaves the ground his traced shadow gives way to the game's own,
+    /// laid straight down under him, which shows where he will land (and back as he lands).
+    pub path_tracing_jump_shadow: bool,
+    // The surfaces are always lit as what they are made of, where the HD texture pack says (see
+    // PLAN.md, "Materials"): settings files from when that was a switch still say
+    // `path_tracing_materials = ...`; the key is ignored when read.
     // There is no graphics API choice: the PC build renders with Vulkan only. Settings files
     // written before that still say `api = ...`; the key is ignored when read.
 }
@@ -1320,7 +1447,7 @@ pub struct GraphicsSettings {
 impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
-            framerate_cap: FramerateCap::Uncapped,
+            framerate_cap: FramerateCap::default(),
             framerate_custom: 144,
             vsync: Vsync::Off,
             internal_resolution: InternalResolution::Scale,
@@ -1332,6 +1459,7 @@ impl Default for GraphicsSettings {
             reflex: Reflex::Off,
             upscaler: Upscaler::Off,
             upscale_quality: UpscaleQuality::Quality,
+            upscale_scale: 2.0 / 3.0,
             frame_generation: FrameGeneration::Off,
             anisotropy: 16,
             texture_filter: TextureFilter::Game,
@@ -1344,6 +1472,7 @@ impl Default for GraphicsSettings {
             path_tracing: false,
             path_tracing_bounces: 2,
             ray_reconstruction: true,
+            path_tracing_jump_shadow: true,
         }
     }
 }
@@ -1356,6 +1485,12 @@ impl GraphicsSettings {
             FramerateCap::Monitor => Some(monitor_refresh_hz.max(1.0)),
             FramerateCap::Custom => Some(self.framerate_custom.max(1) as f32),
         }
+    }
+
+    /// The window's picture's size over the size an upscaler has the game drawn at: the
+    /// quality's, or with Custom `upscale_scale`'s, from 1 to [`MAX_UPSCALE_RATIO`].
+    pub fn upscale_ratio(&self) -> f32 {
+        upscale_ratio(self.upscale_quality, self.upscale_scale)
     }
 
     /// The internal resolution as the renderer takes it: a multiple of the picture's size on
@@ -1374,11 +1509,25 @@ impl GraphicsSettings {
             self.internal_scale = 1.0;
         }
         self.internal_scale = self.internal_scale.clamp(0.5, MAX_INTERNAL_SCALE);
+        if !self.upscale_scale.is_finite() {
+            self.upscale_scale = 2.0 / 3.0;
+        }
+        self.upscale_scale = self.upscale_scale.clamp(1.0 / MAX_UPSCALE_RATIO, 1.0);
         self.msaa = nearest_level(self.msaa, &MSAA_LEVELS);
         self.sharpening = self.sharpening.min(100);
         self.anisotropy = nearest_level(self.anisotropy, &ANISOTROPY_LEVELS);
         self.path_tracing_bounces = self.path_tracing_bounces.clamp(1, MAX_BOUNCES);
     }
+}
+
+/// The most an upscaler enlarges the picture by, across and down (the kits' Ultra performance).
+pub const MAX_UPSCALE_RATIO: f32 = 3.0;
+
+/// [`GraphicsSettings::upscale_ratio`], from the quality and, for Custom, the share of the
+/// window's size drawn.
+pub fn upscale_ratio(quality: UpscaleQuality, own_scale: f32) -> f32 {
+    let ratio = quality.ratio().unwrap_or(1.0 / own_scale.max(0.01));
+    if ratio.is_finite() { ratio.clamp(1.0, MAX_UPSCALE_RATIO) } else { 1.0 }
 }
 
 /// The largest allowed level that does not exceed `value`.
@@ -1532,6 +1681,10 @@ pub enum CoStar {
     /// B, a swing of either hand or the right hand's upper button the shake. Player 1 keeps the
     /// keyboard, the mouse and the gamepads, and plays on the computer's screen.
     Headset,
+    /// The second real Wii Remote connected, played as on the console: it points by the sensor
+    /// bar, its A is A, its B is B and its own shake the shake. Only while real remotes are
+    /// read ([`InputSettings::wii_remote`]). Player 1 keeps everything else.
+    WiiRemote,
     /// No second player. Last, as serde wants it so: also what any word the file has here that
     /// is not known reads as.
     #[default]
@@ -1540,14 +1693,64 @@ pub enum CoStar {
 }
 
 impl CoStar {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Mouse, Self::Gamepad, Self::Headset];
+    pub const ALL: [Self; 5] = [Self::Off, Self::Mouse, Self::Gamepad, Self::WiiRemote, Self::Headset];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
             Self::Mouse => "Mouse",
-            Self::Gamepad => "Second gamepad",
+            Self::Gamepad => "Gamepad 2",
             Self::Headset => "Headset",
+            Self::WiiRemote => "Wii Remote 2",
+        }
+    }
+}
+
+/// Where the sensor bar is, which a real Wii Remote points by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorBar {
+    Above,
+    /// Under the screen. Last, as serde wants it so: also what any word the file has here that
+    /// is not known reads as.
+    #[default]
+    #[serde(other)]
+    Below,
+}
+
+impl SensorBar {
+    pub const ALL: [Self; 2] = [Self::Below, Self::Above];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Below => "Below the screen",
+            Self::Above => "Above the screen",
+        }
+    }
+}
+
+/// Whether a phone's touch screen has controls to play on over the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchControls {
+    On,
+    Off,
+    /// While nothing else is played on: a gamepad's first press hides them, and a finger on the
+    /// screen brings them back. Last, as serde wants it so: also what any word the file has here
+    /// that is not known reads as.
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+impl TouchControls {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::On, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::On => "On",
+            Self::Off => "Off",
         }
     }
 }
@@ -1570,6 +1773,8 @@ pub enum PromptStyle {
     PlayStation,
     /// Nintendo Switch pads' letters and their plus and minus.
     Switch,
+    /// A Steam Controller's or Steam Deck's: L1, R1, L2, R2, L3, R3 around Xbox letters.
+    Steam,
     Keyboard,
     /// A VR headset's hand controllers: those in use, or Touch controllers while none are.
     Vr,
@@ -1583,7 +1788,7 @@ pub enum PromptStyle {
 }
 
 impl PromptStyle {
-    pub const ALL: [Self; 7] = [Self::Auto, Self::Xbox, Self::PlayStation, Self::Switch, Self::Keyboard, Self::Vr, Self::Wii];
+    pub const ALL: [Self; 8] = [Self::Auto, Self::Xbox, Self::PlayStation, Self::Switch, Self::Steam, Self::Keyboard, Self::Vr, Self::Wii];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -1591,6 +1796,7 @@ impl PromptStyle {
             Self::Xbox => "Xbox",
             Self::PlayStation => "PlayStation",
             Self::Switch => "Nintendo Switch",
+            Self::Steam => "Steam Controller",
             Self::Keyboard => "Keyboard and mouse",
             Self::Vr => "VR controllers",
             Self::Wii => "Wii",
@@ -1604,6 +1810,7 @@ impl PromptStyle {
             (Self::Xbox, _) => Prompts::Gamepad(PadKind::Xbox),
             (Self::PlayStation, _) => Prompts::Gamepad(PadKind::PlayStation),
             (Self::Switch, _) => Prompts::Gamepad(PadKind::Switch),
+            (Self::Steam, _) => Prompts::Gamepad(PadKind::Steam),
             (Self::Keyboard, _) | (Self::Auto, Device::KeyboardMouse) => Prompts::KeyboardMouse,
             (Self::Auto, Device::Gamepad(kind)) => Prompts::Gamepad(kind),
             (Self::Vr | Self::Auto, Device::Vr(kind)) => Prompts::Vr(kind),
@@ -1670,9 +1877,27 @@ pub struct InputSettings {
     pub rumble: bool,
     /// How hard it shakes, 0.1 to 1.0.
     pub rumble_strength: f32,
+    /// The Wii Remote's speaker plays from a gamepad that can play sound in the hands, as the
+    /// remote's did (a Steam Controller of 2026, from its grips), instead of the PC's speakers,
+    /// while that gamepad is played on.
+    pub pad_speaker: bool,
     /// What plays the second player (the Co-Star Luma), if anything. (Before the bindings: in
     /// the file a plain value comes before the tables.)
     pub co_star: CoStar,
+    /// A real Wii Remote paired with the computer is read and played as on the console: its
+    /// buttons, its pointer by a sensor bar's lights, its own shakes and tilts, its Nunchuk and
+    /// its motor. Off until the player switches it on: looking for remotes is not for everyone.
+    pub wii_remote: bool,
+    /// How far a turn of the real remote moves the pointer, as a multiplier (0.5 to 2.0); at 1
+    /// a turn of about 13 degrees crosses the picture from top to bottom.
+    pub wii_remote_sensitivity: f32,
+    /// Where the sensor bar is.
+    pub sensor_bar: SensorBar,
+    /// The controls on a phone's touch screen: whether there are any, how large, as a multiplier
+    /// (0.6 to 1.6), and how well they are seen (0.2 to 1.0).
+    pub touch_controls: TouchControls,
+    pub touch_size: f32,
+    pub touch_opacity: f32,
     /// Keyboard and mouse bindings for each action.
     pub keyboard: Bindings<InputBind>,
     /// Gamepad bindings for each action.
@@ -1717,7 +1942,14 @@ impl Default for InputSettings {
             motion_tilt: true,
             rumble: true,
             rumble_strength: 1.0,
+            pad_speaker: true,
             co_star: CoStar::Off,
+            wii_remote: false,
+            wii_remote_sensitivity: 1.0,
+            sensor_bar: SensorBar::Below,
+            touch_controls: TouchControls::Auto,
+            touch_size: 1.0,
+            touch_opacity: 0.6,
             keyboard: bindings::default_keyboard(),
             gamepad: bindings::default_gamepad(),
             fast_forward_key: Bound(Some(InputBind::Key(Key::Backquote))),
@@ -1745,6 +1977,9 @@ impl InputSettings {
         self.trigger_threshold = fix(self.trigger_threshold, 0.05, 0.95, Self::TRIGGER_THRESHOLD);
         self.rumble_strength = fix(self.rumble_strength, 0.1, 1.0, 1.0);
         self.motion_speed = fix(self.motion_speed, 0.25, 4.0, 1.0);
+        self.wii_remote_sensitivity = fix(self.wii_remote_sensitivity, 0.5, 2.0, 1.0);
+        self.touch_size = fix(self.touch_size, 0.6, 1.6, 1.0);
+        self.touch_opacity = fix(self.touch_opacity, 0.2, 1.0, 0.6);
         self.keep_fast_forward_apart();
     }
 
@@ -1764,6 +1999,16 @@ impl InputSettings {
         }
         if self.reset_pointer_button.0.is_some_and(|button| self.gamepad.user_of(button).is_some() || self.fast_forward_button.0 == Some(button)) {
             self.reset_pointer_button.0 = None;
+        }
+    }
+
+    /// Brings a version 5 file's gamepad layout up to date: − on View was the default until
+    /// version 6, a second pause button beside + on Menu. View, freed, opens the port's menu.
+    /// A − the player put elsewhere stays, and so does one on View where nothing is + (it is
+    /// then the only pause button they have).
+    fn from_version_5(&mut self) {
+        if self.gamepad.get(Action::Minus) == Some(GamepadBind::Button(PadButton::Select)) && self.gamepad.shown(Action::Plus).is_some() {
+            self.gamepad.set(Action::Minus, None);
         }
     }
 
@@ -1868,6 +2113,117 @@ impl From<VrTheme> for String {
     }
 }
 
+/// How the game is seen in VR: on a screen in a room of its own (the theater); all round you from
+/// the game's own camera, which your head looks round in (immersive); or all round you from
+/// Mario's own eyes (full dive, shown as First person; `full_dive` in the settings file).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum VrView {
+    #[default]
+    Theater,
+    Immersive,
+    FullDive,
+}
+
+impl VrView {
+    pub const ALL: [Self; 3] = [Self::Theater, Self::Immersive, Self::FullDive];
+
+    /// The game's world all round the player (immersive or full dive), not the theater.
+    pub fn all_round(self) -> bool {
+        self != Self::Theater
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Theater => "Theater",
+            Self::Immersive => "Immersive",
+            Self::FullDive => "First person",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Theater => "theater",
+            Self::Immersive => "immersive",
+            Self::FullDive => "full_dive",
+        }
+    }
+}
+
+impl From<String> for VrView {
+    fn from(name: String) -> Self {
+        Self::ALL.into_iter().find(|v| v.name().eq_ignore_ascii_case(name.trim())).unwrap_or_default()
+    }
+}
+
+impl From<VrView> for String {
+    fn from(view: VrView) -> String {
+        view.name().into()
+    }
+}
+
+/// Which VR server's runtime is tried first. Auto tries the system's active runtime first, then
+/// the runtimes of the servers that are running; a server chosen here is tried before both. One
+/// that is not running, or whose runtime finds no headset, gives way to the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum VrServer {
+    #[default]
+    Auto,
+    WiVRn,
+    Monado,
+    SteamVr,
+    VirtualDesktop,
+    MetaLink,
+}
+
+impl VrServer {
+    pub const ALL: [Self; 6] = [Self::Auto, Self::WiVRn, Self::Monado, Self::SteamVr, Self::VirtualDesktop, Self::MetaLink];
+
+    /// The choices on this system: the servers that run on it.
+    pub fn offered() -> &'static [Self] {
+        if cfg!(windows) {
+            &[Self::Auto, Self::VirtualDesktop, Self::MetaLink, Self::SteamVr]
+        } else {
+            &[Self::Auto, Self::WiVRn, Self::Monado, Self::SteamVr]
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::WiVRn => "WiVRn",
+            Self::Monado => "Monado",
+            Self::SteamVr => "SteamVR / ALVR",
+            Self::VirtualDesktop => "Virtual Desktop",
+            Self::MetaLink => "Meta Link",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::WiVRn => "wivrn",
+            Self::Monado => "monado",
+            Self::SteamVr => "steamvr",
+            Self::VirtualDesktop => "virtual_desktop",
+            Self::MetaLink => "meta_link",
+        }
+    }
+}
+
+impl From<String> for VrServer {
+    fn from(name: String) -> Self {
+        Self::ALL.into_iter().find(|v| v.name().eq_ignore_ascii_case(name.trim())).unwrap_or_default()
+    }
+}
+
+impl From<VrServer> for String {
+    fn from(server: VrServer) -> String {
+        server.name().into()
+    }
+}
+
 /// How the screen curves round you, in VR.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
@@ -1911,11 +2267,33 @@ impl ScreenCurve {
             Self::Flat => None,
             Self::Slight => Some(4.0),
             Self::Curved => Some(2.0),
-            Self::Strong => Some(1.4),
+            Self::Strong => Some(1.0 / 0.7),
             Self::AroundYou => Some(1.0),
         }
     }
+
+    /// The preset's place on the Curve slider (see [`VrSettings::curve_bend`]): its distance over
+    /// its radius, 0 flat to 1 round you.
+    pub fn bend(self) -> f32 {
+        self.radius_per_distance().map_or(0.0, |k| 1.0 / k)
+    }
+
+    /// The preset a bend is, if it is one exactly (to [`BEND_SAME`]).
+    pub fn of_bend(bend: f32) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| (c.bend() - bend).abs() < BEND_SAME)
+    }
+
+    /// The preset nearest a bend.
+    pub fn nearest(bend: f32) -> Self {
+        Self::ALL.into_iter().min_by(|a, b| (a.bend() - bend).abs().total_cmp(&(b.bend() - bend).abs())).unwrap_or_default()
+    }
 }
+
+/// Two bends closer than this are the same (the slider moves by hundredths).
+pub const BEND_SAME: f32 = 0.001;
+
+/// The Curve slider's range: flat to round you.
+pub const VR_CURVE_BEND: (f32, f32) = (0.0, 1.0);
 
 impl From<String> for ScreenCurve {
     fn from(name: String) -> Self {
@@ -2003,6 +2381,16 @@ pub fn vr_recenter_files() -> (PathBuf, PathBuf) {
 
 /// Screen widths and distances allowed in VR, in metres.
 pub const VR_SCREEN_WIDTH: (f32, f32) = (1.0, 8.0);
+/// The immersive panel's width and distance, in metres.
+pub const VR_PANEL_WIDTH: (f32, f32) = (0.8, 6.0);
+pub const VR_PANEL_DISTANCE: (f32, f32) = (0.5, 6.0);
+/// Full dive's smooth turn, in degrees a second; and the snap turn's steps, in degrees.
+pub const VR_TURN_SPEED: (f32, f32) = (30.0, 360.0);
+/// Full dive's world size, a share of life size (see [`VrSettings::world_size`]).
+pub const VR_WORLD_SIZE: (f32, f32) = (0.25, 1.0);
+/// The game's units to a metre at life size: Mario (about 160 tall) as tall as a person.
+pub const LIFE_SIZE_UNITS_PER_METRE: f32 = 100.0;
+pub const VR_SNAP_ANGLES: [f32; 5] = [15.0, 30.0, 45.0, 60.0, 90.0];
 pub const VR_SCREEN_DISTANCE: (f32, f32) = (0.6, 6.0);
 /// The most of its circle a curved screen may go round, in radians (300°).
 pub const VR_MAX_ARC: f32 = 300.0 * std::f32::consts::PI / 180.0;
@@ -2013,32 +2401,73 @@ pub const VR_MAX_ARC: f32 = 300.0 * std::f32::consts::PI / 180.0;
 pub struct VrSettings {
     /// Play in a VR headset, through the OpenXR runtime, instead of on the monitor.
     pub enabled: bool,
+    /// On a screen in a room, or all round you.
+    pub view: VrView,
     pub theme: VrTheme,
     /// The screen's width, in metres. Its height keeps the game's 16:9.
     pub screen_width: f32,
     /// How far in front of you the middle of the screen is, in metres.
     pub screen_distance: f32,
     pub curve: ScreenCurve,
+    /// How much the screen curves, 0 flat to 1 round you (the screen's distance over the
+    /// radius of its circle): the Curve slider. `None` in a file from before the slider: the
+    /// preset's own bend ([`ScreenCurve::bend`]). [`VrSettings::curve`] is kept as the
+    /// nearest preset, for a build without the slider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curve_bend: Option<f32>,
     pub eye_resolution: EyeResolution,
+    /// The VR server whose runtime is tried first.
+    pub server: VrServer,
+    /// Immersive and full dive: the panel the game's interface is shown on, its width and how
+    /// far in front of you, in metres.
+    pub panel_width: f32,
+    pub panel_distance: f32,
+    /// Full dive: the right stick turns in steps of [`VrSettings::snap_angle`] instead of
+    /// smoothly.
+    pub snap_turn: bool,
+    /// Full dive: how fast the right stick turns, pushed all the way, in degrees a second.
+    pub turn_speed: f32,
+    /// Full dive: each step of a snap turn, in degrees (one of [`VR_SNAP_ANGLES`]).
+    pub snap_angle: f32,
+    /// Full dive, in play: how far the view darkens in from its edges while the player turns or
+    /// moves, 0 (never) to 1.
+    pub vignette: f32,
+    /// Full dive: a second player plays at the window, which shows the game's own camera (third
+    /// person) rather than what the headset sees.
+    pub two_players: bool,
+    /// Full dive: how big the game's world is round the player, a share of life size (1: Mario
+    /// as tall as a person). Smaller is calmer to move round in.
+    pub world_size: f32,
 }
 
 impl Default for VrSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            view: VrView::Theater,
             theme: VrTheme::Starship,
             screen_width: 4.0,
             screen_distance: 3.0,
             curve: ScreenCurve::Slight,
+            curve_bend: None,
             eye_resolution: EyeResolution::Auto,
+            server: VrServer::Auto,
+            panel_width: 2.2,
+            panel_distance: 2.0,
+            snap_turn: true,
+            turn_speed: 120.0,
+            snap_angle: 30.0,
+            vignette: 0.4,
+            two_players: false,
+            world_size: 0.8,
         }
     }
 }
 
 impl VrSettings {
-    /// The defaults, keeping whether VR is on: what the VR page's reset gives.
+    /// The defaults, keeping whether VR is on and the server: what the VR page's reset gives.
     pub fn reset(&self) -> Self {
-        Self { enabled: self.enabled, ..Self::default() }
+        Self { enabled: self.enabled, view: self.view, server: self.server, ..Self::default() }
     }
 
     /// The screen's height, in metres.
@@ -2046,11 +2475,32 @@ impl VrSettings {
         self.screen_width / NATIVE_ASPECT
     }
 
+    /// How much the screen curves, 0 flat to 1 round you: the Curve slider's value.
+    pub fn bend(&self) -> f32 {
+        self.curve_bend.unwrap_or_else(|| self.curve.bend())
+    }
+
+    /// Sets the Curve slider; the preset kept is the nearest.
+    pub fn set_bend(&mut self, bend: f32) {
+        let bend = bend.clamp(VR_CURVE_BEND.0, VR_CURVE_BEND.1);
+        self.curve_bend = Some(bend);
+        self.curve = ScreenCurve::nearest(bend);
+    }
+
+    /// Sets a preset: the slider goes to its exact bend.
+    pub fn set_curve(&mut self, curve: ScreenCurve) {
+        self.curve = curve;
+        self.curve_bend = Some(curve.bend());
+    }
+
     /// The radius of the circle the curved screen is part of, in metres (never so small that
     /// the screen goes more than [`VR_MAX_ARC`] round it), or `None` for a flat screen.
     pub fn curve_radius(&self) -> Option<f32> {
-        let k = self.curve.radius_per_distance()?;
-        Some((k * self.screen_distance).max(self.screen_width / VR_MAX_ARC))
+        let bend = self.bend();
+        if bend < BEND_SAME {
+            return None;
+        }
+        Some((self.screen_distance / bend).max(self.screen_width / VR_MAX_ARC))
     }
 
     /// How many degrees of your view the screen fills from side to side.
@@ -2069,11 +2519,30 @@ impl VrSettings {
         (2.0 * half).to_degrees()
     }
 
+    /// The game's units to the metre the player's head and hands move, in this view: full dive's
+    /// at its [`VrSettings::world_size`], life size in the others.
+    pub fn units_per_metre(&self) -> f32 {
+        if self.view != VrView::FullDive {
+            return LIFE_SIZE_UNITS_PER_METRE;
+        }
+        let size = if self.world_size.is_finite() { self.world_size.clamp(VR_WORLD_SIZE.0, VR_WORLD_SIZE.1) } else { 1.0 };
+        LIFE_SIZE_UNITS_PER_METRE / size
+    }
+
     fn sanitize(&mut self) {
         let fix = |v: f32, (lo, hi): (f32, f32), default: f32| if v.is_finite() { v.clamp(lo, hi) } else { default };
         let defaults = Self::default();
         self.screen_width = fix(self.screen_width, VR_SCREEN_WIDTH, defaults.screen_width);
         self.screen_distance = fix(self.screen_distance, VR_SCREEN_DISTANCE, defaults.screen_distance);
+        self.curve_bend = self.curve_bend.map(|b| fix(b, VR_CURVE_BEND, self.curve.bend()));
+        self.panel_width = fix(self.panel_width, VR_PANEL_WIDTH, defaults.panel_width);
+        self.panel_distance = fix(self.panel_distance, VR_PANEL_DISTANCE, defaults.panel_distance);
+        self.turn_speed = fix(self.turn_speed, VR_TURN_SPEED, defaults.turn_speed);
+        self.vignette = fix(self.vignette, (0.0, 1.0), defaults.vignette);
+        self.world_size = fix(self.world_size, VR_WORLD_SIZE, defaults.world_size);
+        if !VR_SNAP_ANGLES.contains(&self.snap_angle) {
+            self.snap_angle = defaults.snap_angle;
+        }
         if let EyeResolution::Fixed { width, height } = &mut self.eye_resolution {
             *width = (*width).clamp(EyeResolution::SIDE.0, EyeResolution::SIDE.1);
             *height = (*height).clamp(EyeResolution::SIDE.0, EyeResolution::SIDE.1);
@@ -2097,6 +2566,9 @@ pub struct LauncherSettings {
     pub music_track: String,
     /// Move on through the game's tracks in a random order instead of repeating one.
     pub music_shuffle: bool,
+    /// Android: draw the game with the device's own graphics driver, though the player has put
+    /// another one in the app.
+    pub system_driver: bool,
 }
 
 impl Default for LauncherSettings {
@@ -2105,6 +2577,7 @@ impl Default for LauncherSettings {
             mute_music: false,
             music_track: String::new(),
             music_shuffle: false,
+            system_driver: false,
         }
     }
 }
@@ -2172,13 +2645,13 @@ mod tests {
 
     #[test]
     fn a_program_in_an_app_bundle_is_told_from_one_beside_it() {
-        let bundle = Path::new("/Applications/Starship.app");
+        let bundle = Path::new("/Applications/FaceShip.app");
         assert_eq!(app_bundle(&bundle.join("Contents/MacOS/sb4-game")), Some(bundle));
-        assert_eq!(app_bundle(Path::new("/code/target/release/Starship.app/Contents/MacOS/sb4-launcher")), Some(Path::new("/code/target/release/Starship.app")));
+        assert_eq!(app_bundle(Path::new("/code/target/release/FaceShip.app/Contents/MacOS/sb4-launcher")), Some(Path::new("/code/target/release/FaceShip.app")));
         // Beside the bundle, in a folder that only looks like one, or too near the root.
         assert_eq!(app_bundle(Path::new("/code/target/release/sb4-game")), None);
-        assert_eq!(app_bundle(Path::new("/Applications/Starship.app/Contents/Resources/sb4-game")), None);
-        assert_eq!(app_bundle(Path::new("/Applications/Starship/Contents/MacOS/sb4-game")), None);
+        assert_eq!(app_bundle(Path::new("/Applications/FaceShip.app/Contents/Resources/sb4-game")), None);
+        assert_eq!(app_bundle(Path::new("/Applications/FaceShip/Contents/MacOS/sb4-game")), None);
         assert_eq!(app_bundle(Path::new("/sb4-game")), None);
     }
 
@@ -2282,6 +2755,21 @@ mod tests {
     }
 
     #[test]
+    fn a_version_5_files_minus_on_view_frees_view_for_the_menu() {
+        let minus = |text: &str| Settings::from_toml(text).unwrap().input.gamepad.get(Action::Minus);
+        assert_eq!(minus("version = 5\n[input.gamepad]\nminus = \"Button:Select\"\n"), None);
+        // Put elsewhere by the player, it stays; and from version 6 on, View is a choice.
+        let north = Some(GamepadBind::Button(PadButton::North));
+        assert_eq!(minus("version = 5\n[input.gamepad]\nminus = \"Button:North\"\n"), north);
+        let view = Some(GamepadBind::Button(PadButton::Select));
+        assert_eq!(minus("version = 6\n[input.gamepad]\nminus = \"Button:Select\"\n"), view);
+        // With nothing on +, it is the only pause button there is, and stays.
+        assert_eq!(minus("version = 5\n[input.gamepad]\nplus = \"\"\nminus = \"Button:Select\"\n"), view);
+        // The default leaves it free.
+        assert_eq!(Settings::default().input.gamepad.get(Action::Minus), None);
+    }
+
+    #[test]
     fn presets_are_the_settings_they_set() {
         // A new settings file is the Quality preset.
         let mut g = GraphicsSettings::default();
@@ -2313,8 +2801,11 @@ mod tests {
         assert_eq!(read("").upscaler, Upscaler::Off, "a file from before there were upscalers");
         assert_eq!(read("").upscale_quality, UpscaleQuality::Quality);
         assert_eq!(read("upscaler = \"fsr\"").upscaler, Upscaler::Fsr);
+        assert_eq!(read("upscaler = \"fsr4\"").upscaler, Upscaler::Fsr4);
         assert_eq!(read("upscaler = \"dlss\"").upscaler, Upscaler::Dlss);
-        assert_eq!(read("upscaler = \"metalfx\"").upscaler, Upscaler::Off, "one there is no kit for");
+        assert_eq!(read("upscaler = \"temporal\"").upscaler, Upscaler::Fsr, "the built-in one some versions had");
+        assert_eq!(read("upscaler = \"metalfx\"").upscaler, Upscaler::MetalFx);
+        assert_eq!(read("upscaler = \"pssr\"").upscaler, Upscaler::Off, "one there is no kit for");
         assert_eq!(read("upscale_quality = \"ultra_performance\"").upscale_quality, UpscaleQuality::UltraPerformance);
         assert_eq!(read("upscale_quality = \"best\"").upscale_quality, UpscaleQuality::Quality);
         for (upscaler, quality) in Upscaler::ALL.into_iter().zip(UpscaleQuality::ALL.into_iter().cycle()) {
@@ -2323,7 +2814,22 @@ mod tests {
             let back = Settings::from_toml(&s.to_toml().unwrap()).unwrap().graphics;
             assert_eq!((back.upscaler, back.upscale_quality), (upscaler, quality));
         }
-        assert!(UpscaleQuality::ALL.windows(2).all(|w| w[0].ratio() < w[1].ratio()), "listed from the finest");
+        assert!(UpscaleQuality::ALL[..5].windows(2).all(|w| w[0].ratio() < w[1].ratio()), "listed from the finest");
+        assert_eq!(UpscaleQuality::ALL.last(), Some(&UpscaleQuality::Custom), "then Custom");
+        assert_eq!(read("upscale_quality = \"custom\"").upscale_quality, UpscaleQuality::Custom);
+    }
+
+    #[test]
+    fn a_custom_upscale_is_its_own_share_within_the_upscalers_range() {
+        assert_eq!(upscale_ratio(UpscaleQuality::Quality, 0.5), 1.5, "a preset's own");
+        assert_eq!(upscale_ratio(UpscaleQuality::Custom, 0.5), 2.0);
+        assert_eq!(upscale_ratio(UpscaleQuality::Custom, 1.0), 1.0);
+        assert_eq!(upscale_ratio(UpscaleQuality::Custom, 0.1), MAX_UPSCALE_RATIO, "at most a third");
+        assert_eq!(upscale_ratio(UpscaleQuality::Custom, 2.0), 1.0, "at least the window's size");
+        let read = |text: &str| Settings::from_toml(&format!("[graphics]\nupscale_scale = {text}\n")).unwrap().graphics.upscale_scale;
+        assert_eq!(read("0.1"), 1.0 / MAX_UPSCALE_RATIO);
+        assert_eq!(read("5.0"), 1.0);
+        assert_eq!(Settings::default().graphics.upscale_scale, 2.0 / 3.0);
     }
 
     #[test]
@@ -2341,8 +2847,8 @@ mod tests {
         use FrameGeneration as G;
         use Upscaler as U;
         assert!(U::ALL.iter().all(|&u| G::Off.works_with(u)));
-        assert_eq!(U::ALL.map(|u| G::Fsr.works_with(u)), [false, true, true, false], "FSR's with FSR and XeSS");
-        assert_eq!(U::ALL.map(|u| G::Dlss.works_with(u)), [false, false, false, true], "DLSS's with DLSS");
+        assert_eq!(U::ALL.map(|u| G::Fsr.works_with(u)), [false, true, true, true, false, false], "FSR's with both FSRs and XeSS");
+        assert_eq!(U::ALL.map(|u| G::Dlss.works_with(u)), [false, false, false, false, true, false], "DLSS's with DLSS");
     }
 
     #[test]
@@ -2397,6 +2903,39 @@ mod tests {
             std::env::temp_dir().join(format!("sb4-settings-test-{}-{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("nested").join(SETTINGS_FILE_NAME)
+    }
+
+    #[test]
+    fn a_file_that_opens_or_is_not_there_is_not_held() {
+        let path = temp_file("held");
+        assert!(Settings::held(&path).is_none(), "there is none yet");
+        Settings::default().save_to(&path).unwrap();
+        assert!(Settings::held(&path).is_none());
+        std::fs::write(&path, "not settings at all").unwrap();
+        assert!(Settings::held(&path).is_none(), "what is in it is another matter");
+        // Held by a program that shares it with nobody, as some virus scanners and backups do.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let holder = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            assert!(Settings::held(&path).is_some());
+            drop(holder);
+            assert!(Settings::held(&path).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_settings_stays_a_link() {
+        let path = temp_file("link");
+        let kept = path.with_file_name("kept-elsewhere.toml");
+        Settings::default().save_to(&kept).unwrap();
+        std::os::unix::fs::symlink(&kept, &path).unwrap();
+        let mut changed = Settings::default();
+        changed.audio.master_volume = 0.25;
+        changed.save_to(&path).unwrap();
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert_eq!(Settings::load_from(&kept).unwrap().audio.master_volume, 0.25);
     }
 
     fn customized() -> Settings {
@@ -2490,11 +3029,42 @@ mod tests {
     }
 
     #[test]
+    fn a_real_wii_remote_is_read_only_when_the_file_says_so() {
+        let i = Settings::default().input;
+        assert_eq!((i.wii_remote, i.wii_remote_sensitivity, i.sensor_bar), (false, 1.0, SensorBar::Below));
+        let s = Settings::from_toml("[input]\nwii_remote = true\nwii_remote_sensitivity = 1.5\nsensor_bar = \"above\"\n").unwrap();
+        assert_eq!((s.input.wii_remote, s.input.wii_remote_sensitivity, s.input.sensor_bar), (true, 1.5, SensorBar::Above));
+        // A reach no hand has, and a place no bar is: the nearest there is, and under the screen.
+        for (text, reach) in [("0.1", 0.5), ("9", 2.0), ("nan", 1.0)] {
+            let s = Settings::from_toml(&format!("[input]\nwii_remote_sensitivity = {text}\nsensor_bar = \"behind\"\n")).unwrap();
+            assert_eq!((s.input.wii_remote_sensitivity, s.input.sensor_bar), (reach, SensorBar::Below), "{text}");
+        }
+        // They are written before the binding tables, and read back as they were.
+        let mut s = Settings::default();
+        (s.input.wii_remote, s.input.sensor_bar, s.input.co_star) = (true, SensorBar::Above, CoStar::WiiRemote);
+        let back = Settings::from_toml(&s.to_toml().unwrap()).unwrap();
+        assert_eq!((back.input.wii_remote, back.input.sensor_bar, back.input.co_star), (true, SensorBar::Above, CoStar::WiiRemote));
+    }
+
+    #[test]
     fn the_second_player_is_off_unless_the_file_says_who_plays_it() {
         assert_eq!(Settings::default().input.co_star, CoStar::Off);
+        // The touch screen's controls, kept within what there is room for.
+        let touch = |text: &str| {
+            let i = Settings::from_toml(&format!("[input]\n{text}")).unwrap().input;
+            (i.touch_controls, i.touch_size, i.touch_opacity)
+        };
+        assert_eq!(touch(""), (TouchControls::Auto, 1.0, 0.6));
+        assert_eq!(touch("touch_controls = \"off\"\ntouch_size = 9.0\ntouch_opacity = 0.0\n"), (TouchControls::Off, 1.6, 0.2));
+        assert_eq!(touch("touch_controls = \"sometimes\"\ntouch_size = 1.25\n"), (TouchControls::Auto, 1.25, 0.6));
+        for how in TouchControls::ALL {
+            let mut s = Settings::default();
+            s.input.touch_controls = how;
+            assert_eq!(Settings::from_toml(&s.to_toml().unwrap()).unwrap().input.touch_controls, how);
+        }
         assert_eq!(Settings::from_toml("").unwrap().input.co_star, CoStar::Off);
         for (word, who) in
-            [("mouse", CoStar::Mouse), ("gamepad", CoStar::Gamepad), ("headset", CoStar::Headset), ("off", CoStar::Off), ("wii_remote", CoStar::Off)]
+            [("mouse", CoStar::Mouse), ("gamepad", CoStar::Gamepad), ("headset", CoStar::Headset), ("wii_remote", CoStar::WiiRemote), ("off", CoStar::Off), ("balance_board", CoStar::Off)]
         {
             let s = Settings::from_toml(&format!("[input]\nco_star = \"{word}\"\n")).unwrap();
             assert_eq!(s.input.co_star, who, "{word}");
@@ -2551,7 +3121,8 @@ mod tests {
     #[test]
     fn defaults_match_the_plan() {
         let s = Settings::default();
-        assert_eq!(s.graphics.framerate_cap, FramerateCap::Uncapped);
+        let monitor = cfg!(any(target_os = "linux", target_os = "android"));
+        assert_eq!(s.graphics.framerate_cap, if monitor { FramerateCap::Monitor } else { FramerateCap::Uncapped });
         assert!(s.graphics.frame_interpolation);
         assert!(s.graphics.hd_textures, "the HD texture pack is on by default");
         assert!(!s.graphics.texture_pack && s.graphics.texture_pack_folder.is_none(), "no pack of the player's own until they choose one");
@@ -2617,6 +3188,7 @@ mod tests {
             .unwrap();
         assert_eq!(s.vr.theme, VrTheme::Starship);
         assert_eq!(s.vr.curve, ScreenCurve::Slight);
+        assert_eq!(s.vr.server, VrServer::Auto, "a settings file from before the row: Auto");
         assert_eq!(s.vr.eye_resolution, EyeResolution::Auto);
         assert_eq!(s.graphics.msaa, 2);
         for theme in VrTheme::ALL {
@@ -2624,6 +3196,42 @@ mod tests {
         }
         assert_eq!(VrTheme::WorldS.world(), Some(7));
         assert_eq!(VrTheme::Starship.world(), None);
+    }
+
+    #[test]
+    fn the_curve_slider_holds_any_bend_and_the_presets_are_points_on_it() {
+        // A file from before the slider keeps its preset's curve, and is written as it was.
+        let old = Settings::from_toml("[vr]\ncurve = \"curved\"\nscreen_distance = 2.0\n").unwrap();
+        assert_eq!((old.vr.curve_bend, old.vr.bend()), (None, 0.5));
+        assert_eq!(old.vr.curve_radius(), Some(4.0));
+        assert!(!old.to_toml().unwrap().contains("curve_bend"));
+        // Each preset puts the slider exactly on its own bend, and is found there again.
+        let mut vr = VrSettings::default();
+        for preset in ScreenCurve::ALL {
+            vr.set_curve(preset);
+            assert_eq!(ScreenCurve::of_bend(vr.bend()), Some(preset));
+            assert_eq!(vr.curve_radius().is_none(), preset == ScreenCurve::Flat);
+        }
+        // Between presets: no preset is lit, the nearest is kept for older builds, the radius
+        // follows the slider, and both are written.
+        vr.screen_distance = 3.0;
+        vr.set_bend(0.4);
+        assert_eq!((ScreenCurve::of_bend(vr.bend()), vr.curve), (None, ScreenCurve::Curved));
+        assert!((vr.curve_radius().unwrap() - 7.5).abs() < 1e-4);
+        let mut file = Settings::default();
+        file.vr = vr.clone();
+        let back = Settings::from_toml(&file.to_toml().unwrap()).unwrap();
+        assert_eq!(back.vr.bend(), 0.4);
+        assert_eq!(back.vr.curve, ScreenCurve::Curved);
+        // More bend, more of the view.
+        let less = VrSettings { curve_bend: Some(0.2), ..vr.clone() }.degrees_wide();
+        let more = VrSettings { curve_bend: Some(0.8), ..vr.clone() }.degrees_wide();
+        assert!(more > less);
+        // Out of range, or not a number: held to the range, or the preset's.
+        let wild = Settings::from_toml("[vr]\ncurve = \"strong\"\ncurve_bend = 3.0\n").unwrap();
+        assert_eq!(wild.vr.bend(), 1.0);
+        let nan = Settings::from_toml("[vr]\ncurve = \"slight\"\ncurve_bend = nan\n").unwrap();
+        assert_eq!(nan.vr.bend(), 0.25);
     }
 
     #[test]
@@ -2641,6 +3249,27 @@ mod tests {
         let reset = s.vr.reset();
         assert!(reset.enabled);
         assert_eq!(reset, VrSettings { enabled: true, ..VrSettings::default() });
+    }
+
+    #[test]
+    fn full_dive_turns_in_snaps_and_its_world_is_four_fifths_life_size_by_default() {
+        let vr = VrSettings::default();
+        assert!(vr.snap_turn && vr.snap_angle == 30.0);
+        assert_eq!(vr.units_per_metre(), LIFE_SIZE_UNITS_PER_METRE, "the theater has no world to size");
+        let dive = VrSettings { view: VrView::FullDive, ..vr.clone() };
+        assert_eq!(dive.world_size, 0.8, "80% of life size, at the player's asking (19 Dec)");
+        assert_eq!(dive.units_per_metre(), LIFE_SIZE_UNITS_PER_METRE / 0.8);
+        assert_eq!(VrSettings { world_size: 1.0, ..dive.clone() }.units_per_metre(), LIFE_SIZE_UNITS_PER_METRE);
+        assert_eq!(VrSettings { view: VrView::Immersive, ..dive.clone() }.units_per_metre(), LIFE_SIZE_UNITS_PER_METRE);
+        // Out of range or not a number: kept within the slider's range.
+        let mut s = Settings::default();
+        s.vr.world_size = 0.0;
+        s.sanitize();
+        assert_eq!(s.vr.world_size, VR_WORLD_SIZE.0);
+        assert_eq!(VrSettings { world_size: f32::NAN, ..dive }.units_per_metre(), LIFE_SIZE_UNITS_PER_METRE);
+        // A file from before the setting: the default.
+        let old = Settings::from_toml("[vr]\nsnap_turn = false\n").unwrap();
+        assert_eq!(old.vr.world_size, 0.8);
     }
 
     #[test]
@@ -2705,6 +3334,15 @@ mod tests {
     }
 
     #[test]
+    fn a_file_far_larger_than_any_settings_file_is_refused_unread() {
+        let path = temp_file("huge");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(&path).unwrap().set_len(MOST_SETTINGS_BYTES + 1).unwrap();
+        assert!(matches!(Settings::load_from(&path), Err(SettingsError::Io(_))));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
     fn a_file_that_cannot_be_read_is_kept_as_a_copy() {
         let path = temp_file("unreadable");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2732,6 +3370,8 @@ mod tests {
             msaa = 2
             # Written before the PC build went Vulkan-only: ignored.
             api = "dx12"
+            # Written when the materials were a switch: ignored (they are always on).
+            path_tracing_materials = false
 
             [input.keyboard]
             a = "Space"
@@ -2749,6 +3389,7 @@ mod tests {
         assert_eq!(s.display.aspect_ratio, AspectRatio::SuperUltrawide32x9);
         assert_eq!(s.display.width, DisplaySettings::default().width);
         assert_eq!(s.graphics.msaa, 2);
+        assert!(!s.to_toml().unwrap().contains("path_tracing_materials"));
         assert!(s.graphics.frame_interpolation);
         assert_eq!(
             s.launcher.music_track,
@@ -2858,7 +3499,7 @@ mod tests {
         for needle in [
             "aspect_ratio = \"auto\"",
             "hud = \"centered_16_9\"",
-            "framerate_cap = \"uncapped\"",
+            if cfg!(any(target_os = "linux", target_os = "android")) { "framerate_cap = \"monitor\"" } else { "framerate_cap = \"uncapped\"" },
             "performance_overlay = \"off\"",
             "window_mode = \"borderless\"",
         ] {
@@ -2952,7 +3593,7 @@ mod tests {
         // Written back, it is a file of this version that reads the same.
         let again = Settings::from_toml(&s.to_toml().unwrap()).unwrap();
         assert_eq!(again, s);
-        assert!(s.to_toml().unwrap().contains("version = 4"));
+        assert!(s.to_toml().unwrap().contains(&format!("version = {SCHEMA_VERSION}")));
     }
 
     #[test]
@@ -2969,8 +3610,9 @@ mod tests {
         // What still had the old default takes the new one.
         assert_eq!(s.input.pointer_deadzone, InputSettings::STICK_DEADZONE);
         assert_eq!(s.input.trigger_threshold, InputSettings::TRIGGER_THRESHOLD);
-        // Every binding of theirs is as it was.
+        // Every binding of theirs is as it was, but − on View, the old default (version 6).
         assert!(s.input.keyboard.same_mains(&keyboard));
+        gamepad.set(Action::Minus, None);
         assert!(s.input.gamepad.same_mains(&gamepad));
         assert_eq!(s.input.keyboard.get(Action::Plus), Some(InputBind::Key(Key::Enter)));
         // Alternates come only on inputs their layout left free: Enter, Backspace and the
@@ -3121,6 +3763,7 @@ mod tests {
     #[test]
     fn helpers_compute_limits_and_aspect() {
         let mut s = Settings::default();
+        s.graphics.framerate_cap = FramerateCap::Uncapped;
         assert_eq!(s.graphics.framerate_limit(144.0), None);
         s.graphics.framerate_cap = FramerateCap::Monitor;
         assert_eq!(s.graphics.framerate_limit(144.0), Some(144.0));
@@ -3186,6 +3829,17 @@ mod tests {
     #[test]
     fn default_path_ends_with_the_documented_name() {
         let path = Settings::default_path();
-        assert!(path.ends_with(Path::new(APP_DIR_NAME).join(SETTINGS_FILE_NAME)));
+        if std::env::var_os(LAUNCHER_DATA).is_none() {
+            assert!(path.ends_with(Path::new(APP_DIR_NAME).join(SETTINGS_FILE_NAME)));
+        }
+        assert_eq!(path.file_name(), Some(std::ffi::OsStr::new(SETTINGS_FILE_NAME)));
+    }
+
+    #[test]
+    fn recomplaunchers_data_folder_is_the_settings_folder() {
+        let data = std::env::temp_dir().join("Games").join("FaceShip").join("recompdata");
+        assert_eq!(launcher_data_dir(Some(data.clone().into_os_string())), Some(data));
+        assert_eq!(launcher_data_dir(Some(std::ffi::OsString::new())), None, "set, but empty");
+        assert_eq!(launcher_data_dir(None), None);
     }
 }

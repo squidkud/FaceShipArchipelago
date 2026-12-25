@@ -51,11 +51,13 @@ const ERROR_BLOCK_OUT_OF_BOUNDS: u32 = 0x0005_2100;
 /// End of the unencrypted system area, in 4-byte units.
 const SYSTEM_AREA_END: u32 = 0x14000;
 
-/// A byte range of the partition backed by a host file.
+/// A byte range of the partition backed by a host file, or by bytes made here.
 struct Extent {
     start: u64,
     len: u64,
     path: PathBuf,
+    /// The bytes read instead of the file: the file table with the mods' files.
+    bytes: Option<Arc<Vec<u8>>>,
 }
 
 pub struct DiscDrive {
@@ -76,28 +78,29 @@ impl DiscDrive {
     pub fn new(disc: &Path, title: Arc<Title>) -> std::io::Result<DiscDrive> {
         let sys = disc.join("sys");
         let boot = std::fs::read(sys.join("boot.bin"))?;
-        let fst_bytes = std::fs::read(sys.join("fst.bin"))?;
-        let fst = Fst::parse(&fst_bytes)
+        let layout = crate::mods::layout(disc).map_err(std::io::Error::other)?;
+        let fst = Fst::parse(&layout.fst)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
 
         let mut extents = Vec::with_capacity(fst.files.len() + 5);
         let mut system = |start: u64, name: &str| {
             let path = sys.join(name);
-            extents.push(Extent { start, len: len(&path), path });
+            extents.push(Extent { start, len: len(&path), path, bytes: None });
         };
         system(0, "boot.bin");
         system(0x440, "bi2.bin");
         system(0x2440, "apploader.img");
         system((be32(&boot, 0x420) as u64) << 2, "main.dol");
-        system((be32(&boot, 0x424) as u64) << 2, "fst.bin");
+        let fst_at = (be32(&boot, 0x424) as u64) << 2;
+        extents.push(Extent { start: fst_at, len: layout.fst.len() as u64, path: sys.join("fst.bin"), bytes: Some(layout.fst.clone()) });
+        let host = |path: &str| layout.hosts.get(path).cloned().unwrap_or_else(|| disc.join("files").join(path));
         for file in &fst.files {
-            extents.push(Extent { start: file.offset, len: file.size as u64, path: disc.join("files").join(&file.path) });
+            extents.push(Extent { start: file.offset, len: file.size as u64, path: host(&file.path), bytes: None });
         }
         // A file the disc lists that is not in the folder reads as zeros, and the game is likely
         // to stop where it needs it: said in the log at the start, not only when it is read.
-        let listed: Vec<(String, PathBuf, u64)> =
-            fst.files.iter().map(|file| (file.path.clone(), disc.join("files").join(&file.path), file.size as u64)).collect();
+        let listed: Vec<(String, PathBuf, u64)> = fst.files.iter().map(|file| (file.path.clone(), host(&file.path), file.size as u64)).collect();
         let folder = disc.to_path_buf();
         let _ = std::thread::Builder::new().name("disc-files".into()).spawn(move || {
             let wrong: Vec<&str> = listed
@@ -116,6 +119,10 @@ impl DiscDrive {
                 );
             }
         });
+        // (An empty file has nothing to read: kept, it may sort after a real file that starts
+        // where it does, and the read below, which starts from the last extent at or before where
+        // it reads, would never come to the real one.)
+        extents.retain(|e| e.len > 0);
         extents.sort_by_key(|e| e.start);
 
         Ok(DiscDrive {
@@ -149,6 +156,11 @@ impl DiscDrive {
             let from = offset.max(start);
             let to = end.min(start + extent_len);
             if from >= to {
+                continue;
+            }
+            if let Some(bytes) = &self.extents[index].bytes {
+                let dest = &mut out[(from - offset) as usize..(to - offset) as usize];
+                dest.copy_from_slice(&bytes[(from - start) as usize..(to - start) as usize]);
                 continue;
             }
             if self.open.len() > 32 && !self.open.contains_key(&index) {

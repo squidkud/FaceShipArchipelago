@@ -46,7 +46,7 @@ pub fn audit_all(found: &[Found], pack: &Path) -> Vec<Audit> {
                 })
             })
             .collect();
-        workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+        workers.into_iter().flat_map(|w| w.join().unwrap_or_else(|stopped| std::panic::resume_unwind(stopped))).collect()
     });
     out.sort_by_key(|a| a.index);
     out

@@ -90,11 +90,14 @@ fn read_rarc(d: &[u8]) -> Option<Vec<ArchiveFile>> {
         entry_count: usize,
         entry_off: usize,
         string_off: usize,
+        /// The folders read already: a folder is in one place of a tree, and a file that lists one
+        /// twice (or lists itself) would otherwise be read once for each way down to it.
+        seen: Vec<bool>,
         out: Vec<ArchiveFile>,
     }
 
     fn walk(c: &mut Ctx, node: usize, prefix: &str, depth: usize) -> Option<()> {
-        if depth > MAX_DEPTH || node >= c.node_count {
+        if depth > MAX_DEPTH || node >= c.node_count || std::mem::replace(&mut c.seen[node], true) {
             return None;
         }
         let n = c.node_off + node * 0x10;
@@ -140,6 +143,7 @@ fn read_rarc(d: &[u8]) -> Option<Vec<ArchiveFile>> {
         entry_count,
         entry_off,
         string_off,
+        seen: vec![false; node_count],
         out: Vec::new(),
     };
     walk(&mut ctx, 0, "", 0)?;
@@ -234,6 +238,39 @@ mod tests {
     #[test]
     fn u8_lists_every_file() {
         check(&Archive::open(u8_build(&sample())).unwrap());
+    }
+
+    /// A RARC of `depth` folders in a chain, each holding `width` entries that are all the next folder,
+    /// and no file: `width` to the power `depth` ways down, to nothing.
+    fn rarc_of_many_ways(depth: usize, width: usize) -> Vec<u8> {
+        let (nodes, entry_at) = (0x40usize, 0x40 + depth * 0x10);
+        let strings = entry_at + (depth * width) * 0x14;
+        let mut d = vec![0u8; strings + 4];
+        d[..4].copy_from_slice(b"RARC");
+        for (at, value) in [(0x20, depth), (0x24, nodes - 0x20), (0x28, depth * width), (0x2C, entry_at - 0x20), (0x34, strings - 0x20)] {
+            d[at..at + 4].copy_from_slice(&(value as u32).to_be_bytes());
+        }
+        for node in 0..depth {
+            let n = nodes + node * 0x10;
+            let count = if node + 1 < depth { width } else { 0 };
+            d[n + 0x0A..n + 0x0C].copy_from_slice(&(count as u16).to_be_bytes());
+            d[n + 0x0C..n + 0x10].copy_from_slice(&((node * width) as u32).to_be_bytes());
+            for i in 0..count {
+                let e = entry_at + (node * width + i) * 0x14;
+                d[e + 4..e + 8].copy_from_slice(&0x0200_0000u32.to_be_bytes());
+                d[e + 8..e + 12].copy_from_slice(&((node + 1) as u32).to_be_bytes());
+            }
+        }
+        d[strings] = b'a';
+        d
+    }
+
+    #[test]
+    fn folders_with_many_ways_down_to_nothing_end_at_once() {
+        let started = std::time::Instant::now();
+        // 100 to the 20th ways; each folder is read once, however many entries lead to it.
+        let _ = Archive::open(rarc_of_many_ways(20, 100));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
     }
 
     #[test]

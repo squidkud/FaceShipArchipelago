@@ -3,11 +3,12 @@ resolver = "3"
 members = ["crates/*", "tools/*", "launcher"]
 # The game workspace is separate: it contains generated code that only exists after `sb4 recompile`.
 # The HD pack builder is separate too: its GPU inference stack is large and needs a newer wgpu.
-exclude = ["game", "tools/hd-pack"]
+# tools/fsr-linux is no crate: the script that builds FSR for Linux (see .github/workflows).
+exclude = ["game", "tools/hd-pack", "tools/linux-test", "tools/fsr-linux"]
 
 [workspace.package]
 edition = "2024"
-version = "1.0.0"
+version = "1.3.0"
 license = "GPL-3.0-or-later"
 
 [profile.release]

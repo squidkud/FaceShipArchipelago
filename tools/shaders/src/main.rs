@@ -11,6 +11,7 @@
 //!
 //! A shader's own directive, a comment line too: `//#fuse` lets the driver fuse float
 //! multiplications and additions (see `specialisation_constants`).
+#![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
 
@@ -42,11 +43,20 @@ impl Shader {
 /// The shaders.
 pub fn shaders() -> Vec<Shader> {
     let dir = shader_dir();
-    let mut list: Vec<Shader> = ["uber", "copy", "overlay", "egui", "present", "moved", "denoise"]
+    let mut list: Vec<Shader> = ["uber", "copy", "overlay", "egui", "present", "moved", "denoise", "sky_albedo", "clear", "linear", "steady"]
         .iter()
         .map(|name| Shader { sources: vec![dir.join(format!("{name}.wgsl"))], defines: &[], spv: dir.join(format!("{name}.spv")) })
         .collect();
-    list.push(Shader { sources: vec![dir.join("uber.wgsl"), dir.join("pathtrace.wgsl")], defines: &["PATHTRACE"], spv: dir.join("pathtrace.spv") });
+    // The uber shader for its generic pipelines, and for materials of four texture stages or fewer,
+    // as most are: see `tev_combine`.
+    for (name, defines) in [("uber_generic", &["LOOPS"] as &[&str]), ("uber_few", &["FEW_STAGES"])] {
+        list.push(Shader { sources: vec![dir.join("uber.wgsl")], defines, spv: dir.join(format!("{name}.spv")) });
+    }
+    // The path tracer (its plain direct pass is the same build, specialised: see `trace::compile`).
+    list.push(Shader { sources: vec![dir.join("uber.wgsl"), dir.join("pathtrace.wgsl")], defines: &["PATHTRACE", "LOOPS"], spv: dir.join("pathtrace.spv") });
+    // The FSR upscaler writes its picture in the format of the one it is given (8 bits, or 16-bit floats).
+    list.push(Shader { sources: vec![dir.join("fsr.wgsl")], defines: &[], spv: dir.join("fsr.spv") });
+    list.push(Shader { sources: vec![dir.join("fsr.wgsl")], defines: &["OUT16"], spv: dir.join("fsr16.spv") });
     list
 }
 
@@ -101,9 +111,68 @@ pub fn compile(source: &str) -> Result<Vec<u8>, String> {
     };
     let words = naga::back::spv::write_vec(&module, &info, &options, None).map_err(|e| e.to_string())?;
     let words = array_sample_mask(words);
+    let words = shared_arrays(words);
     let words = indexing_capabilities(words);
     let words = specialisation_constants(words, fused)?;
     Ok(words.iter().flat_map(|w| w.to_le_bytes()).collect())
+}
+
+/// Takes the stride of a buffer's arrays off those in memory a workgroup shares: naga gives every
+/// array type one, and Vulkan allows it there only with an extension the shaders do not ask for
+/// (VUID-StandaloneSpirv-None-10684). A type that a buffer has as well keeps its stride.
+fn shared_arrays(words: Vec<u32>) -> Vec<u32> {
+    const DECORATE: u32 = 71;
+    const ARRAY_STRIDE: u32 = 6;
+    const TYPE_ARRAY: u32 = 28;
+    const TYPE_RUNTIME_ARRAY: u32 = 29;
+    const TYPE_STRUCT: u32 = 30;
+    const TYPE_POINTER: u32 = 32;
+    const WORKGROUP: u32 = 4;
+    // Uniform, PushConstant and StorageBuffer.
+    const BUFFERS: [u32; 3] = [2, 9, 12];
+    let instructions = |words: &[u32]| {
+        let mut all = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let count = ((words[at] >> 16) as usize).max(1);
+            all.push(at..(at + count).min(words.len()));
+            at += count;
+        }
+        all
+    };
+    let all = instructions(&words);
+    // What each type is made of, and the types in either kind of memory.
+    let mut parts: std::collections::HashMap<u32, Vec<u32>> = Default::default();
+    let (mut shared, mut buffers) = (Vec::new(), Vec::new());
+    for range in &all {
+        let i = &words[range.clone()];
+        match (i[0] & 0xFFFF, &i[1..]) {
+            (TYPE_ARRAY | TYPE_RUNTIME_ARRAY, [id, of, ..]) => drop(parts.insert(*id, vec![*of])),
+            (TYPE_STRUCT, [id, members @ ..]) => drop(parts.insert(*id, members.to_vec())),
+            (TYPE_POINTER, [_, WORKGROUP, to]) => shared.push(*to),
+            (TYPE_POINTER, [_, class, to]) if BUFFERS.contains(class) => buffers.push(*to),
+            _ => {}
+        }
+    }
+    let within = |mut left: Vec<u32>| {
+        let mut found = std::collections::HashSet::new();
+        while let Some(id) = left.pop() {
+            if found.insert(id) {
+                left.extend(parts.get(&id).into_iter().flatten());
+            }
+        }
+        found
+    };
+    let (shared, buffers) = (within(shared), within(buffers));
+    let mut out = words[..5].to_vec();
+    for range in all {
+        let i = &words[range];
+        let off = matches!((i[0] & 0xFFFF, &i[1..]), (DECORATE, [id, ARRAY_STRIDE, ..]) if shared.contains(id) && !buffers.contains(id));
+        if !off {
+            out.extend_from_slice(i);
+        }
+    }
+    out
 }
 
 /// Declares what indexing arrays of textures, samplers and storage buffers by a value that
@@ -383,6 +452,35 @@ mod tests {
             let fresh = compile(&shader.source().unwrap()).unwrap();
             let saved = std::fs::read(&shader.spv).unwrap_or_default();
             assert!(fresh == saved, "{} is stale: run `cargo run -p sb4-shaders`", shader.spv.display());
+        }
+    }
+
+    /// Memory a workgroup shares has no array with the stride of one in a buffer: the compiler gives every
+    /// array one, and Vulkan allows it there only with an extension no shader here asks for.
+    #[test]
+    fn no_shared_array_has_a_stride() {
+        // (Instructions, a decoration and a storage class, by the numbers SPIR-V gives them.)
+        const DECORATE: u32 = 71;
+        const TYPE_POINTER: u32 = 32;
+        const VARIABLE: u32 = 59;
+        const ARRAY_STRIDE: u32 = 6;
+        const WORKGROUP: u32 = 4;
+        for shader in shaders() {
+            let bytes = std::fs::read(&shader.spv).unwrap();
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let (mut strided, mut pointers, mut shared, mut at) = (Vec::new(), Vec::new(), Vec::new(), 5);
+            while at < words.len() {
+                let (op, count) = (words[at] & 0xFFFF, (words[at] >> 16).max(1) as usize);
+                match (op, &words[at + 1..(at + count).min(words.len())]) {
+                    (DECORATE, [id, ARRAY_STRIDE, ..]) => strided.push(*id),
+                    (TYPE_POINTER, [id, WORKGROUP, to]) => pointers.push((*id, *to)),
+                    (VARIABLE, [of, _, WORKGROUP, ..]) => shared.push(*of),
+                    _ => {}
+                }
+                at += count;
+            }
+            let wrong = pointers.iter().any(|(id, to)| shared.contains(id) && strided.contains(to));
+            assert!(!wrong, "{}: an array in workgroup memory", shader.spv.display());
         }
     }
 

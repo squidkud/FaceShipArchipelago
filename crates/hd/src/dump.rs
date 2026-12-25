@@ -82,11 +82,30 @@ impl Dumper {
         Dumper::start_within(folder, Limits::default())
     }
 
+    /// Dumps into the folder named for the version with game ID `game_id` in `base`, as Dolphin
+    /// names the folder of a game's dump. A texture already dumped anywhere in `base` (by another
+    /// version, or by an earlier game that dumped into `base` itself) is not written again: one
+    /// texture is the same file whichever version shows it.
+    pub fn start_for(base: &Path, game_id: &str) -> std::io::Result<Arc<Dumper>> {
+        Dumper::start_within_known(&base.join(game_id), base, Limits::default())
+    }
+
+    /// The same for a version's folder as `Settings::texture_dump_dir_for` names it (the dump
+    /// folder's, with the game ID): what is known is looked for in the folder it is in.
+    pub fn start_in_version_folder(folder: &Path) -> std::io::Result<Arc<Dumper>> {
+        Dumper::start_within_known(folder, folder.parent().unwrap_or(folder), Limits::default())
+    }
+
     /// The same, with other limits than the usual.
     pub fn start_within(folder: &Path, limits: Limits) -> std::io::Result<Arc<Dumper>> {
+        Dumper::start_within_known(folder, folder, limits)
+    }
+
+    /// Dumps into `folder`; the files in `known_in` (and the folders inside it) are there already.
+    fn start_within_known(folder: &Path, known_in: &Path, limits: Limits) -> std::io::Result<Arc<Dumper>> {
         std::fs::create_dir_all(folder)?;
         let mut known = HashSet::new();
-        list(folder, 0, &mut known);
+        list(known_in, 0, &mut known);
         let (jobs, queue) = channel::<Job>();
         let queue = Arc::new(Mutex::new(queue));
         let shared = Arc::new(Shared::default());
@@ -295,6 +314,33 @@ mod tests {
         assert_eq!(pack.len(), 3);
         assert!(pack.find(&other).is_some() && pack.find(&painted).is_some());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_version_dumps_into_a_folder_named_for_it_and_never_what_another_dumped() {
+        let base = temp("versions");
+        std::fs::create_dir_all(&base).unwrap();
+        // A dump an earlier game made into the base folder itself stays where it is, and counts.
+        std::fs::write(base.join("tex1_2x2_m_0000000000000001_6.png"), "from before").unwrap();
+        let rgba: Vec<u8> = (0..16).collect();
+        for (id, textures) in [("SB4P01", [1u64, 2]), ("SB4J01", [2, 3])] {
+            let dumper = Dumper::start_for(&base, id).unwrap();
+            assert_eq!(dumper.folder(), base.join(id));
+            for texture in textures {
+                dumper.texture(&name(texture), 2, 2, 1, false, &rgba);
+            }
+            settle(&dumper);
+        }
+        let files = |folder: PathBuf| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(folder).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+            names.sort();
+            names
+        };
+        // Europe's folder has the texture the earlier dump lacks (2), Japan's only the one nobody had (3).
+        assert_eq!(files(base.join("SB4P01")), ["tex1_2x2_m_0000000000000002_6.png"]);
+        assert_eq!(files(base.join("SB4J01")), ["tex1_2x2_m_0000000000000003_6.png"]);
+        assert_eq!(std::fs::read_to_string(base.join("tex1_2x2_m_0000000000000001_6.png")).unwrap(), "from before");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

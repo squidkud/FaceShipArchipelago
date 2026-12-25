@@ -217,7 +217,8 @@ impl<'a> PartitionReader<'a> {
         };
         let mut boot = [0u8; 0x20];
         reader.read(0, &mut boot)?;
-        if be32(&boot, 0x18) != WII_MAGIC || boot[0..4] != header.game_id.as_bytes()[0..4] {
+        // (An ID cut short by a NUL is not this partition's: no panic over it.)
+        if be32(&boot, 0x18) != WII_MAGIC || header.game_id.as_bytes().get(..4) != Some(&boot[0..4]) {
             return Err(Error::Key(
                 "partition did not decrypt to a valid game header; the key file is not the right key"
                     .into(),

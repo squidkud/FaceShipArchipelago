@@ -1,12 +1,15 @@
 //! `sb4-hd-pack`: builds the HD texture pack from the game's own textures.
+#![deny(unsafe_code)]
 
 mod audit;
 mod clean;
 mod export;
 mod fidelity;
+mod maps;
 mod models;
 mod nets;
 mod pack;
+mod pbr;
 mod reviewed;
 mod scan;
 mod sheet;
@@ -15,9 +18,18 @@ mod trial;
 mod upscale;
 mod weights;
 
+// The BC7 compressor's prebuilt objects (intel_tex_2's ISPC kernels) refer to the C++ runtime's
+// exception personality, which nothing else links on Linux: linkers that drop unreferenced
+// libraries (rust-lld, the default for Rust on Linux now) then fail on it.
+#[cfg(target_os = "linux")]
+#[link(name = "stdc++")]
+#[allow(unsafe_code)] // An empty block: it only names the library to link.
+unsafe extern "C" {}
+
 use burn::tensor::{Device, DeviceKind, Tensor, TensorData};
+use std::io::{BufRead, Write};
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 const USAGE: &str = "\
@@ -26,7 +38,7 @@ sb4-hd-pack — HD texture pack builder
 USAGE:
   sb4-hd-pack build <game-folder> [--pack <dir>] [--models <dir>] [--model <name>] [--drawn-model <name>]
                     [--alpha-model <name>] [--agreeing-model <name>] [--limit <n>] [--only <text,...>]
-                    [--full-precision]
+                    [--full-precision] [--again]
                          Build the HD texture pack (default folders: hd/pack and hd/models).
                          --drawn-model is the faithful model that draws strong lines; finer
                          detail is kept where it, --model (made for material surfaces) and
@@ -37,8 +49,15 @@ USAGE:
                          The models run in half precision on a graphics card that can, as long
                          as they draw what they do in full precision on a test picture;
                          --full-precision runs them in full precision all the same (slower).
+                         --again makes the whole pack anew beside a finished one, which stays
+                         in use until the new one is whole (one begun that way is gone on with)
                          --limit and --only (file or texture names containing any of the texts)
                          build part of the pack, for trying things out
+                         The pack is one for every version of the game: a build from another
+                         version's files adds that version's own textures to what is there, and
+                         the manifest says which versions it was made for
+                         --watch-stdin ends the build when its standard input is closed (the
+                         launcher that started it has ended)
   sb4-hd-pack audit <game-folder> [--pack <dir>] [--worst <n>] [--min-detail <0-255>] [--sheets <out-folder>] [--by-excess] [--spread] [--only <text,...>]
                          Compare each HD copy, at the original's size, with the original, and list
                          the textures whose fine detail (grain, dither) it kept least, or with
@@ -56,6 +75,21 @@ USAGE:
                          (`_arb`, `_mip<n>`); index.tsv lists each file with where it is stored.
                          A folder that already holds an export is filled in: files there are
                          left as they are, and index.tsv keeps their lines and gains the new
+  sb4-hd-pack maps <game-folder> [--pack <dir>] [--limit <n>] [--only <text,...>] [--sheets <out-folder>]
+                         Make what the path tracer tells each surface's material by, beside its
+                         colour: a normal map (<key>.n.dds) and a material map (<key>.m.dds:
+                         roughness, metallic, hollows, light of its own) for the textures that
+                         are a surface's colour, and materials.txt, which lists every texture.
+                         Made from the pack's finished copies and from what the game calls each
+                         texture, on the processor: no model, no download. Makes what is missing
+                         or whose colour copy changed; does nothing when up to date. --sheets
+                         writes each texture's colour and maps side by side as PNG instead,
+                         to look at
+  sb4-hd-pack missing <game-folder> [--pack <dir>]
+                         Say how many of the textures in the game's files the pack has no copy for
+                         and would make (and how many texels they hold): `missing <n> of <m>
+                         textures, <t> M texels, <game id>`. The launcher asks it of a pack made
+                         from another version's files, to tell what making this version's own adds
   sb4-hd-pack models     List the models the pack can be built with
   sb4-hd-pack kits [--dir <dir>] [--all | <kit>...] [--list]
                          Fetch the upscaler kits the game has bindings for (default folder:
@@ -91,7 +125,158 @@ USAGE:
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    // A build is made by a process of its own, started again where the graphics driver reset
+    // under it (see `supervise`).
+    if args.first().is_some_and(|a| a == "build") && std::env::var_os(WORKER).is_none() {
+        return supervise(&args);
+    }
+    outcome(run(&args))
+}
+
+/// Set in the process that makes the pack, which the first one starts and watches.
+const WORKER: &str = "SB4_HD_WORKER";
+/// The largest side of a tile the networks are run on, before its border (`SB4_HD_TILE`).
+const TILE: &str = "SB4_HD_TILE";
+/// The largest piece of GPU work, in multiply-adds (see `nets::dispatch`).
+const DISPATCH: &str = "SB4_HD_DISPATCH_MACS";
+
+/// The ways a build is made, each after the one before lost the graphics device: tiles of this
+/// side, pieces of GPU work this many times shorter, and whether in full precision. A driver
+/// resets a card whose work runs past its limit (AMD's on Windows: "the driver timed out", two
+/// seconds), and the device is gone for the process; another may have half-precision kernels
+/// that fail. What was made stays: each build goes on where the one before stopped.
+const WAYS: [(u32, usize, bool); 3] = [(256, 1, false), (128, 4, false), (64, 16, true)];
+/// How many more times the last way is tried while each try gets on (see [`next_try`]).
+const MORE_TRIES: usize = 20;
+/// How long a try works (from when its models are ready) to count as getting on, whatever its
+/// last report said: textures are said done only every five seconds.
+const WORKED: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long the driver is given to finish its reset before the next try.
+const AFTER_RESET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether a line the build wrote says its graphics device was lost.
+fn device_lost(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    ["device is lost", "device lost", "devicelost", "device_lost", "device is poisoned"].iter().any(|said| line.contains(said))
+}
+
+/// Whether a line the build wrote says its graphics card had no memory left for a piece of work.
+fn out_of_memory(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    ["out of device memory", "out_of_device_memory", "out-of-memory", "out of memory"].iter().any(|said| line.contains(said))
+}
+
+/// The textures done, as a line of the build's says it (`[hd-pack] 120/3300 textures, ...`).
+fn textures_done(line: &str) -> Option<usize> {
+    let rest = line.strip_prefix("[hd-pack] ")?;
+    let (done, rest) = rest.split_once('/')?;
+    rest.split_once(' ').filter(|(of, words)| of.parse::<usize>().is_ok() && words.starts_with("textures"))?;
+    done.parse().ok()
+}
+
+/// Makes the pack in a process of this program's own and watches it: where its graphics device
+/// is lost (the driver reset) or its memory runs out, it is started again the next way of
+/// [`WAYS`], and the last way again while each try makes more textures. Anything else it ends with ends this too, its exit
+/// code passed on. Its input is this one's (`--watch-stdin`), and what it says is said as it is.
+fn supervise(args: &[String]) -> ExitCode {
+    let Ok(me) = std::env::current_exe() else { return outcome(run(args)) };
+    let dispatch = std::env::var(DISPATCH).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(nets::DISPATCH_MACS);
+    let (mut way, mut more, mut best) = (0, 0, None::<usize>);
+    loop {
+        let (tile, shorter, full) = WAYS[way];
+        let mut command = Command::new(&me);
+        command.args(args).env(WORKER, "1").env(TILE, tile.to_string()).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::piped());
+        if shorter > 1 && dispatch > 0 {
+            command.env(DISPATCH, (dispatch / shorter).max(1).to_string());
+        }
+        if full && !args.iter().any(|a| a == "--full-precision") {
+            command.arg("--full-precision");
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                eprintln!("error: the build could not be started: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let (mut lost, mut short, mut done, mut ready) = (false, false, None::<usize>, None::<Instant>);
+        if let Some(pipe) = child.stderr.take() {
+            let mut reader = std::io::BufReader::new(pipe);
+            let mut bytes = Vec::new();
+            while reader.read_until(b'\n', &mut bytes).is_ok_and(|n| n > 0) {
+                let line = String::from_utf8_lossy(&bytes);
+                lost |= device_lost(&line);
+                short |= out_of_memory(&line);
+                if line.starts_with("[hd-pack] models ready") {
+                    ready = Some(Instant::now());
+                }
+                if let Some(n) = textures_done(line.trim_end()) {
+                    done = Some(done.map_or(n, |d| d.max(n)));
+                }
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(&bytes);
+                let _ = err.flush();
+                bytes.clear();
+            }
+        }
+        let status = match child.wait() {
+            Ok(status) => status,
+            Err(e) => {
+                eprintln!("error: the build could not be waited for: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if status.success() {
+            return ExitCode::SUCCESS;
+        }
+        if !lost && !short {
+            return ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).filter(|&c| c != 0).unwrap_or(1));
+        }
+        let worked = ready.is_some_and(|at| at.elapsed() >= WORKED);
+        let next = next_try(way, more, best, done, worked);
+        best = best.max(done);
+        if let Some((next_way, next_more)) = next {
+            (way, more) = (next_way, next_more);
+        } else if !lost {
+            eprintln!(
+                "error: the graphics card's memory ran out again, with the smallest pieces of work; \
+                 the textures made are kept: close other programs that use the graphics card, then build again"
+            );
+            return ExitCode::FAILURE;
+        } else {
+            eprintln!(
+                "error: the graphics driver reset again (the device was lost), with the smallest pieces of work; \
+                 the textures made are kept: update the graphics driver, then build again"
+            );
+            return ExitCode::FAILURE;
+        }
+        let (tile, _, full) = WAYS[way];
+        eprintln!(
+            "[hd-pack] {} as textures were made: going on where the build stopped, \
+             with tiles of {tile} texels and shorter pieces of work{}",
+            if lost { "the graphics driver reset (the device was lost)" } else { "the graphics card's memory ran out" },
+            if full { ", in full precision" } else { "" }
+        );
+        std::thread::sleep(AFTER_RESET);
+    }
+}
+
+/// After a try made the way `way` (the `more`th time again at the last) lost the device, having
+/// got to `done` textures where the best before got to `best`, or having `worked` [`WORKED`] or
+/// longer: the way of the next try and how many times the last way has been tried again, or none.
+fn next_try(way: usize, more: usize, best: Option<usize>, done: Option<usize>, worked: bool) -> Option<(usize, usize)> {
+    let made_more = worked || done.is_some_and(|d| best.is_none_or(|b| d > b));
+    if way + 1 < WAYS.len() {
+        Some((way + 1, more))
+    } else if made_more && more < MORE_TRIES {
+        Some((way, more + 1))
+    } else {
+        None
+    }
+}
+
+fn outcome(result: Result<(), String>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -100,7 +285,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// The GPU the networks run on: the default Vulkan device, or Metal's on macOS.
+/// The GPU the networks run on: the default Vulkan device, or on macOS wgpu's (Metal), whose
+/// kernels are WGSL: Burn's Metal device, with its own MSL, failed on the first kernel on an M4
+/// (issue 21; not yet run on a Mac).
 #[cfg(not(target_os = "macos"))]
 fn gpu() -> Device {
     Device::vulkan(DeviceKind::DefaultDevice)
@@ -108,7 +295,7 @@ fn gpu() -> Device {
 
 #[cfg(target_os = "macos")]
 fn gpu() -> Device {
-    Device::metal(DeviceKind::DefaultDevice)
+    Device::wgpu(DeviceKind::DefaultDevice)
 }
 
 fn load_net(path: &str, device: &Device) -> Result<nets::Net, String> {
@@ -157,6 +344,7 @@ fn run(args: &[String]) -> Result<(), String> {
             eprintln!("{} distinct textures, {:.1} M texels", found.len(), texels as f64 / 1e6);
             Ok(())
         }
+        Some("missing") => missing(args),
         Some("stock") => {
             let root = scan::game_root(Path::new(arg(1)?)).ok_or("no game files (sys/main.dol and files/) there")?;
             let pack = args.get(2).map(String::as_str).unwrap_or("hd/pack");
@@ -169,6 +357,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("audit") => audit_command(args),
         Some("export") => export::command(args),
         Some("build") => build(args),
+        Some("maps") => maps_command(args),
         Some("kits") => sb4_kits::command(&args[1..]),
         Some("models") => {
             for m in models::MODELS {
@@ -524,11 +713,15 @@ fn build(args: &[String]) -> Result<(), String> {
     let mut limit = usize::MAX;
     let mut only: Vec<String> = Vec::new();
     let mut full_precision = false;
+    let mut again = false;
+    let mut watch_stdin = false;
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or_else(|| format!("{a} needs a value"));
         match a.as_str() {
             "--full-precision" => full_precision = true,
+            "--again" => again = true,
+            "--watch-stdin" => watch_stdin = true,
             "--pack" => pack_dir = value()?,
             "--models" => models_dir = value()?,
             "--model" => model_id = value()?,
@@ -543,6 +736,10 @@ fn build(args: &[String]) -> Result<(), String> {
     }
     let game = game.ok_or_else(|| USAGE.to_string())?;
     let root = scan::game_root(Path::new(&game)).ok_or_else(|| format!("no game files (sys/main.dol and files/) in {game}"))?;
+    if watch_stdin {
+        sb4_hd::manage::exit_when_stdin_closes("the program that started the build has ended");
+    }
+    let game_id = scan::game_id(&root);
     let find = |id: &str| models::find(id).ok_or_else(|| format!("unknown model {id}; `sb4-hd-pack models` lists them"));
     let set = models::Set { surface: find(&model_id)?, drawn: find(&drawn_id)?, alpha: find(&alpha_id)?, agreeing: find(&agreeing_id)? };
     let pack_dir = Path::new(&pack_dir);
@@ -554,20 +751,34 @@ fn build(args: &[String]) -> Result<(), String> {
     if let Some(waiting) = pack::settle(pack_dir)? {
         return Err(waiting);
     }
-    let mut found = scan::scan(&root);
+    let (mut found, unread) = scan::scan_and_count(&root);
+    let all = found.len();
+    // (A build of some of the textures, a development aid, leaves the maps alone.)
+    let whole = only.is_empty() && limit >= all;
     keep_only(&mut found, &only);
     found.truncate(limit);
+    // (Nor is a pack told whole for a version some of whose files could not be read.)
+    let version = pack::For { game_id: game_id.as_deref(), whole: found.len() == all && unread == 0 };
     // Up to date: finished for these models with every texture there, each made the way the
     // review's list says.
-    if let Some(m) = sb4_hd::read_manifest(pack_dir) {
+    if let Some(m) = sb4_hd::read_manifest(pack_dir).filter(|_| !again) {
         let stamp = std::fs::read_to_string(pack_dir.join("build.txt")).unwrap_or_default();
         if m.model == set.label()
             && stamp == pack::stamp(&set)
+            // no build that added to it was cut off
+            && !pack::being_added_to(pack_dir)
             && found.iter().all(|f| pack::done(pack_dir, f.key) || !needs_file(f))
             // and nothing made another way than the review's list asks now
             && pack::changed(&found, pack_dir, &pack::asked(&found, &reviewed::action)).is_empty()
         {
+            // (A pack that has every texture of these files is made for their version, whoever made it.)
+            pack::record_version(pack_dir, version)?;
             eprintln!("[hd-pack] the HD texture pack is up to date ({} textures, {})", m.textures, m.model);
+            // (Its maps may not be: made by an earlier builder that had none, or another way.)
+            if whole {
+                maps_or_say(&found, pack_dir);
+            }
+            let _ = std::fs::remove_file(sb4_hd::manage::progress_file(pack_dir));
             return Ok(());
         }
     }
@@ -588,15 +799,19 @@ fn build(args: &[String]) -> Result<(), String> {
     }
     // (The same model given twice is one network.)
     let agreeing = if set.agreeing.id == set.drawn.id || set.agreeing.id == set.surface.id { Vec::new() } else { vec![&agreeing_net] };
-    let up = upscale::Upscaler { net: &net, drawn_net: &drawn_net, alpha_net: &alpha_net, device: &device, pad: 16, tile: 256, treatment: upscale::TREATMENT, agreeing };
+    // (Smaller where an earlier try lost the graphics device: see `supervise`.)
+    let tile = std::env::var(TILE).ok().and_then(|v| v.parse().ok()).filter(|t| (32..=1024).contains(t)).unwrap_or(256);
+    let up = upscale::Upscaler { net: &net, drawn_net: &drawn_net, alpha_net: &alpha_net, device: &device, pad: 16, tile, treatment: upscale::TREATMENT, agreeing };
     let started = Instant::now();
     // A pack built another way than the finished one is made beside it (`<pack>.next`), which
     // stays in use until the new one is done.
-    let work = pack::place(pack_dir, &pack::stamp(&set));
+    // (With `--again` a finished pack is not added to but made anew beside itself, the new one
+    // gone on with where an earlier `--again` stopped.)
+    let work = if again && sb4_hd::is_complete(pack_dir) { sb4_hd::sibling(pack_dir, "next") } else { pack::place(pack_dir, &pack::stamp(&set)) };
     if work != pack_dir {
         eprintln!("[hd-pack] building the new pack in {}; {} stays in use until it is finished", work.display(), pack_dir.display());
     }
-    let summary = pack::build(&found, &up, &work, &set)?;
+    let summary = pack::build(&found, &up, &work, &set, version)?;
     eprintln!(
         "[hd-pack] done in {:.0} s: {} textures made again because the review's list changed for them; \
          {} copies made ({} of them gentle, {} smooth; {} made again to be like the rest of their group), \
@@ -619,11 +834,167 @@ fn build(args: &[String]) -> Result<(), String> {
             None => eprintln!("[hd-pack] the new pack is in place in {}", pack_dir.display()),
         }
     }
+    // What each texture's surface is made of, for the path tracer, from the copies now in place
+    // (before the note of how far the build is goes: the launcher takes the pack for finished
+    // when that is gone).
+    if whole {
+        maps_or_say(&found, pack_dir);
+    }
+    let _ = std::fs::remove_file(sb4_hd::manage::progress_file(pack_dir));
     Ok(())
+}
+
+/// [`make_maps`] after a build: the pack is finished and in place by then, so maps that cannot
+/// be made (no room left on the drive, say) are said and are no failed pack. The next build,
+/// or `sb4-hd-pack maps`, makes what is missing.
+fn maps_or_say(found: &[scan::Found], pack_dir: &Path) {
+    if let Err(e) = make_maps(found, pack_dir) {
+        eprintln!("[hd-pack] the pack is in place, but the maps of its surfaces for the path tracer were not all made: {e}. `sb4-hd-pack maps` makes them");
+    }
+}
+
+/// Makes the maps of the surfaces' materials in `pack_dir` (see [`maps`]) for the textures
+/// `found`, those that are not there yet or whose colour copy has changed, and says what it made.
+fn make_maps(found: &[scan::Found], pack_dir: &Path) -> Result<(), String> {
+    let started = Instant::now();
+    let summary = maps::build(found, pack_dir)?;
+    eprintln!(
+        "[hd-pack] maps done in {:.0} s: of {} textures, {} have a normal map and {} a material map ({} kept from before), \
+         {} are plain surfaces by their numbers alone, {} are a reflection's or a highlight's picture, {} give light of their own",
+        started.elapsed().as_secs_f64(),
+        summary.textures,
+        summary.normals,
+        summary.materials,
+        summary.kept,
+        summary.plain,
+        summary.reflections,
+        summary.glowing
+    );
+    Ok(())
+}
+
+/// `maps`: what each texture's surface is made of, for the path tracer (see [`maps`]), made from
+/// the pack's finished copies. No network, no download.
+fn maps_command(args: &[String]) -> Result<(), String> {
+    let mut game = None;
+    let mut pack_dir = "hd/pack".to_string();
+    let mut limit = usize::MAX;
+    let mut only: Vec<String> = Vec::new();
+    let mut sheets = None;
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        let mut value = || it.next().cloned().ok_or_else(|| format!("{a} needs a value"));
+        match a.as_str() {
+            "--pack" => pack_dir = value()?,
+            "--limit" => limit = value()?.parse().map_err(|_| "bad --limit")?,
+            "--only" => only = only_texts(&value()?),
+            "--sheets" => sheets = Some(value()?),
+            other if !other.starts_with("--") && game.is_none() => game = Some(other.to_string()),
+            other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
+        }
+    }
+    let game = game.ok_or_else(|| USAGE.to_string())?;
+    let root = scan::game_root(Path::new(&game)).ok_or_else(|| format!("no game files (sys/main.dol and files/) in {game}"))?;
+    let pack_dir = Path::new(&pack_dir);
+    // (Not beside a build of the colour copies, which the maps are made from; and a new pack
+    // such a build finished is put in place first, as `build` does.)
+    let _lock = pack::lock(pack_dir)?;
+    if let Some(waiting) = pack::settle(pack_dir)? {
+        return Err(waiting);
+    }
+    let mut found = scan::scan(&root);
+    keep_only(&mut found, &only);
+    found.truncate(limit);
+    if let Some(out) = sheets {
+        let written = maps::sheets(&found, pack_dir, Path::new(&out))?;
+        eprintln!("[hd-pack] {written} sheets in {out}: colour, normals, roughness/metallic/hollows, light");
+        return Ok(());
+    }
+    make_maps(&found, pack_dir)
 }
 
 /// Whether a texture gets a file in the pack or a marker that it is left as it is (the rest
 /// are of one colour).
 fn needs_file(f: &scan::Found) -> bool {
     pack::worth_upscaling(&f.texture, &upscale::decode_level(&f.texture, 0))
+}
+
+/// `missing`: how many textures of the game's files the pack in `--pack` (default `hd/pack`) has
+/// no copy for and no note that it is left as it is, not counting those of one colour, which are
+/// left as they are. These are what a build from these files makes.
+fn missing(args: &[String]) -> Result<(), String> {
+    let mut game = None;
+    let mut pack_dir = "hd/pack".to_string();
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--pack" => pack_dir = it.next().cloned().ok_or("--pack needs a value")?,
+            other if !other.starts_with("--") && game.is_none() => game = Some(other.to_string()),
+            other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
+        }
+    }
+    let game = game.ok_or_else(|| USAGE.to_string())?;
+    let root = scan::game_root(Path::new(&game)).ok_or_else(|| format!("no game files (sys/main.dol and files/) in {game}"))?;
+    // (The launcher keeps the answer, so one that is not of all the files is not given.)
+    let (found, unread) = scan::scan_and_count(&root);
+    if unread > 0 {
+        return Err(format!("{unread} of the game's files and folders could not be read"));
+    }
+    let (count, texels) = pack::lacking(&found, Path::new(&pack_dir), &|f| needs_file(f));
+    println!("missing {count} of {} textures, {:.2} M texels, {}", found.len(), texels as f64 / 1e6, scan::game_id(&root).unwrap_or_else(|| "unknown".to_string()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod supervise_tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_device_is_known_by_what_the_build_said() {
+        let said = r#"f32 output: StorageAccess(Read("The device is poisoned\nCaused by:\nUnknown: Device is lost\nBacktrace:\nNo backtrace available"))"#;
+        assert!(device_lost(said));
+        assert!(device_lost("error: ... ERROR_DEVICE_LOST ..."));
+        assert!(!device_lost("[hd-pack] 12/3300 textures, 1.0/900.0 M texels, 1 min so far, about 2 h left"));
+        assert!(!device_lost("error: no game files (sys/main.dol and files/) in x"));
+    }
+
+    #[test]
+    fn a_card_without_memory_left_is_known_by_what_the_build_said() {
+        assert!(out_of_memory("called `Result::unwrap()` on an `Err` value: out of device memory allocating 268435456 bytes"));
+        assert!(out_of_memory("wgpu error: Out of Memory"));
+        assert!(!out_of_memory("[hd-pack] 12/3300 textures, 1.0/900.0 M texels, 1 min so far, about 2 h left"));
+        assert!(!out_of_memory("error: No space left on device"));
+    }
+
+    #[test]
+    fn the_textures_done_are_read_from_the_builds_lines() {
+        assert_eq!(textures_done("[hd-pack] 120/3300 textures, 1.0/900.0 M texels, 1 min so far, about 2 h left"), Some(120));
+        assert_eq!(textures_done("[hd-pack] models ready in 3 s"), None);
+        assert_eq!(textures_done("[hd-pack] 1/2 things"), None);
+        assert_eq!(textures_done("120/3300 textures"), None);
+    }
+
+    #[test]
+    fn a_lost_device_is_tried_again_smaller_and_then_while_more_is_made() {
+        // Each smaller way in turn, whatever was made.
+        assert_eq!(next_try(0, 0, None, None, false), Some((1, 0)));
+        assert_eq!(next_try(1, 0, Some(10), Some(10), false), Some((2, 0)));
+        let last = WAYS.len() - 1;
+        // The last way again while each try gets further, up to MORE_TRIES times.
+        assert_eq!(next_try(last, 0, Some(10), Some(40), false), Some((last, 1)));
+        assert_eq!(next_try(last, 1, Some(40), Some(40), false), None);
+        assert_eq!(next_try(last, 1, Some(40), None, false), None);
+        // A try that worked a while got on, whether a report said so before the reset or not.
+        assert_eq!(next_try(last, 1, Some(40), Some(40), true), Some((last, 2)));
+        assert_eq!(next_try(last, MORE_TRIES, Some(40), Some(50), true), None);
+    }
+
+    #[test]
+    fn each_way_is_smaller_than_the_one_before() {
+        for pair in WAYS.windows(2) {
+            assert!(pair[1].0 < pair[0].0 && pair[1].1 > pair[0].1, "{pair:?}");
+        }
+        // The smallest tile still has room inside the networks' smallest input with its border.
+        assert!(WAYS.iter().all(|w| w.0 >= 32));
+    }
 }

@@ -130,6 +130,17 @@ named_enum! {
         DPadDown => "D-Pad Down",
         DPadLeft => "D-Pad Left",
         DPadRight => "D-Pad Right",
+        // The buttons on the back of a Steam Controller (L4 and R4 the upper pair, L5 and R5 the
+        // lower), an Xbox Elite's paddles or a DualSense Edge's back buttons, as SDL names them
+        // (`SDL_GAMEPAD_BUTTON_LEFT_PADDLE1` and so on). Only pads SDL reads have them.
+        LeftPaddle1 => "L4",
+        RightPaddle1 => "R4",
+        LeftPaddle2 => "L5",
+        RightPaddle2 => "R5",
+        // A trackpad pressed in: a Steam Controller's left and right ones, or a PlayStation
+        // pad's touchpad (its only one, the left here).
+        LeftPad => "L Pad Click",
+        RightPad => "R Pad Click",
     }
 }
 
@@ -157,6 +168,9 @@ pub enum PadKind {
     /// Nintendo Switch pads: the Pro Controller and Joy-Con. Their letters sit the other way
     /// round: A is on the right and B at the bottom, X at the top and Y on the left.
     Switch,
+    /// Valve's: the Steam Controller and the Steam Deck. Lettered as an Xbox pad on its face,
+    /// but L1, R1, L2, R2, L3 and R3 around it, and L4, R4, L5 and R5 on the back.
+    Steam,
 }
 
 impl PadKind {
@@ -197,6 +211,7 @@ impl PadKind {
             PadKind::Xbox => "Xbox",
             PadKind::PlayStation => "PlayStation",
             PadKind::Switch => "Nintendo Switch",
+            PadKind::Steam => "Steam Controller",
         }
     }
 }
@@ -381,7 +396,22 @@ impl PadButton {
             (PadKind::Switch, B::Mode) => "Home",
             (PadKind::Switch, B::LeftThumb) => "L Stick Click",
             (PadKind::Switch, B::RightThumb) => "R Stick Click",
+            (PadKind::Steam, B::South) => "A",
+            (PadKind::Steam, B::East) => "B",
+            (PadKind::Steam, B::North) => "Y",
+            (PadKind::Steam, B::West) => "X",
+            (PadKind::Steam, B::LeftTrigger) => "L1",
+            (PadKind::Steam, B::LeftTrigger2) => "L2",
+            (PadKind::Steam, B::RightTrigger) => "R1",
+            (PadKind::Steam, B::RightTrigger2) => "R2",
+            (PadKind::Steam, B::Select) => "View",
+            (PadKind::Steam, B::Start) => "Menu",
+            (PadKind::Steam, B::Mode) => "Steam",
+            (PadKind::Steam, B::LeftThumb) => "L3",
+            (PadKind::Steam, B::RightThumb) => "R3",
+            (PadKind::PlayStation, B::LeftPad) => "Touchpad",
             (_, B::DPadUp | B::DPadDown | B::DPadLeft | B::DPadRight) => self.label(),
+            (_, B::LeftPaddle1 | B::RightPaddle1 | B::LeftPaddle2 | B::RightPaddle2 | B::LeftPad | B::RightPad) => self.label(),
         }
     }
 }
@@ -866,7 +896,8 @@ pub fn default_keyboard() -> Bindings<InputBind> {
 /// The right bumper is A as well: with the right thumb on the stick that points, it is the
 /// only way to hold A on what the pointer is over (Pull Stars). The left bumper puts the
 /// camera behind Mario and the D-pad turns it. The 1 and 2 buttons, which the game does not
-/// use with one player, are left for the player to bind.
+/// use with one player, are left for the player to bind. So is −, which pauses the game as +
+/// does: View (Select), bound to nothing, opens the port's own menu instead.
 pub fn default_gamepad() -> Bindings<GamepadBind> {
     use Action as Act;
     use AxisDirection::{Negative, Positive};
@@ -882,7 +913,6 @@ pub fn default_gamepad() -> Bindings<GamepadBind> {
             (Act::Z, Button(PadButton::LeftTrigger2)),
             (Act::C, Button(PadButton::LeftTrigger)),
             (Act::Plus, Button(PadButton::Start)),
-            (Act::Minus, Button(PadButton::Select)),
             (Act::DpadUp, Button(PadButton::DPadUp)),
             (Act::DpadDown, Button(PadButton::DPadDown)),
             (Act::DpadLeft, Button(PadButton::DPadLeft)),
@@ -1149,8 +1179,9 @@ mod tests {
         let pad = default_gamepad();
         for action in Action::ALL {
             assert!(kb.get(action).is_some(), "{action:?} has no key");
-            // The 1 and 2 buttons do nothing with one player; the pad leaves them to the player.
-            let unused = matches!(action, Action::One | Action::Two);
+            // The 1 and 2 buttons do nothing with one player; the pad leaves them to the player,
+            // and − too, which pauses as + does (View opens the port's menu).
+            let unused = matches!(action, Action::One | Action::Two | Action::Minus);
             assert_eq!(pad.get(action).is_some(), !unused, "{action:?}");
         }
         // Pause is where a PC player looks for it, and never on a key the port's own menu takes.

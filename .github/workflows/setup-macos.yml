@@ -1,18 +1,27 @@
 # Builds the macOS setup program of a release (sb4 with the release's source in it; see
-# tools/sb4/src/setup.rs) and adds it, with its checksum, to that release's files. macOS programs
-# cannot be built on Windows, where the Windows and Linux setup programs are made, so this one is
-# built here: started by hand (Actions, "macOS setup program", Run workflow) with the release's tag,
-# which has to be pushed already (the release itself may still be a draft). The build runs with
-# read-only access; only the second job, which runs none of the project's code, can add files to
-# the release.
+# tools/sb4/src/setup.rs), makes it an app in a zip that a double-click starts
+# (tools/sb4/setup-app.sh), tries that app, and adds the zip, with its checksum, to that release's
+# files. macOS programs cannot be built on Windows, where the Windows and Linux setup programs
+# are made, so this one is built here: started by hand (Actions, "macOS setup program", Run
+# workflow) with the release's tag, which has to be pushed already (the release itself may still
+# be a draft). The build runs with read-only access; only the second job, which runs none of the
+# project's code, can add files to the release.
+#
+# A trial: give "trial" a branch or a commit as well. That is built instead of the tag (which
+# then only names the files and need not exist), tried the same way, and nothing is added to any
+# release: the zip and a picture of the screen with the app open are kept as the run's artifacts.
 name: macOS setup program
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "The release's tag, such as v1.0.0"
+        description: "The release's tag, such as v1.0.1"
         required: true
+      trial:
+        description: "A trial only: a branch or commit to build instead of the tag. Nothing is published."
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -30,7 +39,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ inputs.trial != '' && inputs.trial || format('refs/tags/{0}', inputs.tag) }}
           persist-credentials: false
 
       - name: Build the setup program, with the release's source in it
@@ -42,21 +51,88 @@ jobs:
           git archive --format=zip -o "$RUNNER_TEMP/source.zip" HEAD
           rustup toolchain install stable --profile minimal
           rustup default stable
+          # The oldest Rust FaceShip asks for (see OLDEST_RUST in tools/sb4/src/build.rs): older
+          # ones have compiler bugs that were fixed in point releases.
+          have=$(rustc --version | cut -d' ' -f2 | cut -d- -f1)
+          [ "$(printf '%s\n%s\n' 1.99.1 "$have" | sort -V | head -n 1)" = 1.99.1 ] || { echo "Rust $have is older than 1.99.1"; exit 1; }
           export SB4_SETUP_SOURCE="$RUNNER_TEMP/source.zip"
-          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=cargo --remap-path-prefix=$PWD=Starship"
+          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=cargo --remap-path-prefix=$PWD=FaceShip"
           cargo build --release --locked -p sb4 --features gui
           strip target/release/sb4
+          # The app, and the zip of it that is the release's file.
+          sh tools/sb4/setup-app.sh target/release/sb4 "$TAG" "$RUNNER_TEMP/app"
           mkdir -p out
-          cp target/release/sb4 "out/Starship-Setup-$TAG-macos-arm64"
+          cp "$RUNNER_TEMP/app/FaceShip-Setup-$TAG-macos-arm64.zip" out/
+          # The zip RecompLauncher installs: the same program, as FaceShip, with
+          # recomplauncher.json beside it (see tools/sb4/src/recomplauncher.rs).
+          if [ -f recomplauncher.json ]; then
+            mkdir -p "$RUNNER_TEMP/rl"
+            cp target/release/sb4 "$RUNNER_TEMP/rl/FaceShip"
+            cp recomplauncher.json "$RUNNER_TEMP/rl/"
+            (cd "$RUNNER_TEMP/rl" && zip -X "$GITHUB_WORKSPACE/out/FaceShip-$TAG-macos-arm64.zip" FaceShip recomplauncher.json)
+          fi
+
+      - name: Try it as a player gets it
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TRY="$RUNNER_TEMP/try"
+          mkdir -p "$TRY" shots
+          # Unpacked as Finder unpacks a download: the app comes out whole, still allowed to run,
+          # with its signature unbroken.
+          ditto -x -k "out/FaceShip-Setup-$TAG-macos-arm64.zip" "$TRY"
+          APP="$TRY/FaceShip Setup.app"
+          test -x "$APP/Contents/MacOS/faceship-setup"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          # As a command it still answers.
+          "$APP/Contents/MacOS/faceship-setup" help > /dev/null
+          # Started as a double-click starts it: it comes up and stays. (What is not tried here:
+          # macOS's question at the first start of a download, which a player answers in System
+          # Settings; this copy was never downloaded.)
+          open -n "$APP"
+          sleep 25
+          screencapture -x shots/setup-window.png || echo "no picture of the screen could be taken"
+          pgrep -x faceship-setup > /dev/null || { echo "the setup program is not running 25 s after the app was opened"; exit 1; }
+          # Where its window cannot open, the program opens itself again in Terminal to ask
+          # there: still running, but not what a player is to get. Started by a double-click it
+          # has no terminal ("??"); started again in Terminal it has one.
+          TTY="$(ps -o tty= -p "$(pgrep -x faceship-setup | head -n 1)" | tr -d ' ')"
+          echo "the program's terminal: ${TTY:-none}"
+          case "$TTY" in ""|"??"|"-") ;; *) echo "the window did not open: the program went to Terminal"; exit 1 ;; esac
+          pkill -x faceship-setup || true
 
       - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: setup-window
+          path: shots/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # Kept also where the trying failed, to be looked at (nothing is published then: the next
+      # job needs this one to have passed).
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: setup
           path: out/
-          retention-days: 1
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # The setup tool's own tests on a Mac: the only place where the tests of its macOS parts
+      # (the app, tools/sb4/src/bundle.rs) are compiled and run at all. Told, not required: a
+      # failure here is to be read in the run, and does not hold back the file made above.
+      - name: The setup tool's tests on a Mac
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p sb4 --features gui
 
   publish:
     needs: build
+    # Not for a trial.
+    if: ${{ inputs.trial == '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -65,16 +141,19 @@ jobs:
         with:
           name: setup
 
-      - name: Add it, and its line in SHA256SUMS.txt, to the release
+      - name: Add them, and their lines in SHA256SUMS.txt, to the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          FILE="Starship-Setup-$TAG-macos-arm64"
-          chmod +x "$FILE"
-          # The release's checksums, with this file's line replaced. A release without the file
+          FILES=("FaceShip-Setup-$TAG-macos-arm64.zip")
+          test -f "${FILES[0]}"
+          if [ -f "FaceShip-$TAG-macos-arm64.zip" ]; then
+            FILES+=("FaceShip-$TAG-macos-arm64.zip")
+          fi
+          # The release's checksums, with these files' lines replaced. A release without the file
           # starts one; any other failure to fetch it stops here, so that nothing is lost.
           ASSETS="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
           if grep -qxF SHA256SUMS.txt <<< "$ASSETS"; then
@@ -82,7 +161,11 @@ jobs:
           else
             : > sums.txt
           fi
-          grep -vF "  $FILE" sums.txt > SHA256SUMS.txt || true
-          sha256sum "$FILE" >> SHA256SUMS.txt
+          cp sums.txt SHA256SUMS.txt
+          for FILE in "${FILES[@]}"; do
+            awk -v file="$FILE" '$2 != file' SHA256SUMS.txt > kept.txt
+            sha256sum "$FILE" >> kept.txt
+            mv kept.txt SHA256SUMS.txt
+          done
           cat SHA256SUMS.txt
-          gh release upload "$TAG" "$FILE" SHA256SUMS.txt --clobber
+          gh release upload "$TAG" "${FILES[@]}" SHA256SUMS.txt --clobber

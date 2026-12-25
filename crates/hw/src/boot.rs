@@ -49,7 +49,8 @@ pub fn read_boot_files(disc_dir: &Path) -> std::io::Result<(Vec<u8>, Vec<u8>, Ve
     let sys = disc_dir.join("sys");
     let boot = read_file(&sys.join("boot.bin"), 0x20)?;
     let bi2 = read_file(&sys.join("bi2.bin"), 0)?;
-    let fst = read_file(&sys.join("fst.bin"), 0)?;
+    // The disc's file table, with the places of the files the mods turned on replace.
+    let fst = crate::mods::layout(disc_dir).map_err(std::io::Error::other)?.fst.to_vec();
     let ios = std::fs::read(disc_dir.join("tmd.bin")).ok().and_then(|tmd| ios_version_from_tmd(&tmd));
     Ok((boot, bi2, fst, ios))
 }
@@ -74,7 +75,7 @@ pub fn setup(mem: Mem, image: &BootImage) -> u32 {
     w(0x8000_0038, fst_addr);
     w(0x8000_003C, image.fst_bin.len() as u32);
     w(0x8000_0060, 0x38A0_0040);
-    w(0x8000_00CC, 0); // video standard: NTSC
+    w(0x8000_00CC, (image.boot_bin[3] == b'P') as u32); // video standard: 0 NTSC, 1 PAL (Europe)
     w(0x8000_00EC, MEM1_END);
     w(0x8000_00F0, 0x0180_0000); // simulated memory size
     w(0x8000_00F4, bi2_addr);

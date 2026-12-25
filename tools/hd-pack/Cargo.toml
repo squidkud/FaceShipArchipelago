@@ -1,7 +1,7 @@
 [package]
 name = "sb4-hd-pack"
 edition = "2024"
-version = "1.0.0"
+version = "1.3.0"
 license = "GPL-3.0-or-later"
 description = "Builds the HD texture pack: upscales the game's own textures on the GPU (Vulkan, or Metal on macOS) and stores them for the game and launcher"
 
@@ -24,12 +24,14 @@ sb4-assets = { path = "../../crates/assets" }
 sb4-gx = { path = "../../crates/gx" }
 sb4-hd = { path = "../../crates/hd" }
 
-# Inference on the GPU: through Vulkan (SPIR-V) on Windows, through Metal on macOS.
+# Inference on the GPU: through Vulkan (SPIR-V) on Windows and Linux; on macOS through wgpu onto
+# Metal with WGSL kernels (naga translates them), not Burn's `metal` feature: its own MSL kernels
+# are refused by an M4's Metal (issue 21).
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 burn = { version = "=0.22.1", default-features = false, features = ["std", "vulkan", "fusion", "autotune"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-burn = { version = "=0.22.1", default-features = false, features = ["std", "metal", "fusion", "autotune"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "wgpu", "fusion", "autotune"] }
 
 [profile.release]
 debug = 1

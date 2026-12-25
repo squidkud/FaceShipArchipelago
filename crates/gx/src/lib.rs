@@ -2,6 +2,7 @@
 //! sets, and conversion of draws, textures and display copies into [`Frame`]s for a renderer.
 //!
 //! Nothing here talks to a host graphics API; `sb4-render` draws the frames with Vulkan.
+#![deny(unsafe_op_in_unsafe_fn)]
 
 #[macro_use(eprintln)]
 extern crate sb4_runtime;

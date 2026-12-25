@@ -50,8 +50,14 @@ impl Commands {
     }
 
     pub fn xf_f32(&mut self, address: u16, values: &[f32]) {
-        let words: Vec<u32> = values.iter().map(|v| v.to_bits()).collect();
-        self.xf(address, &words);
+        if values.is_empty() {
+            return;
+        }
+        self.bytes.push(0x10);
+        self.bytes.extend(((values.len() as u32 - 1) << 16 | address as u32).to_be_bytes());
+        for v in values {
+            self.bytes.extend(v.to_be_bytes());
+        }
     }
 
     /// Runs the display list of `len` bytes at guest address `address`.
@@ -248,12 +254,15 @@ impl Picture {
         self.instances += 1;
         let distance = (room_to_eye[0][3].powi(2) + room_to_eye[1][3].powi(2) + room_to_eye[2][3].powi(2)).sqrt();
         let first_kept = self.translucent.len();
+        // Posed normals are in model space already: only the model's turn is left.
+        let posed_turn = instance.normals.is_some().then(|| math::normal_matrix(&room_to_eye));
+        let mut c = Commands::default();
         for &(s, m) in &model.draws {
             if instance.hidden.contains(&s) {
                 continue;
             }
             let (shape, material) = (&model.shapes[s as usize], &model.materials[m as usize]);
-            let mut c = Commands::default();
+            c.bytes.clear();
             // The game loads a model's lights before its materials, so a material that sets its
             // own ambient colour keeps it.
             if let Some(lights) = &lights {
@@ -284,17 +293,14 @@ impl Picture {
                     if slot == 0 && instance.normals.is_none() {
                         self.texture_matrices(&mut c, instance, m as usize, &mv, &math::mul(&instance.world, &draw), true);
                     }
-                    let words: Vec<f32> = mv.iter().flatten().copied().collect();
-                    c.xf_f32(slot as u16 * 12, &words);
-                    // Posed normals are in model space already: only the model's turn is left.
-                    let n = math::normal_matrix(if instance.normals.is_some() { &room_to_eye } else { &mv });
-                    let words: Vec<f32> = n.iter().flatten().copied().collect();
-                    c.xf_f32(0x400 + slot as u16 * 9, &words);
+                    c.xf_f32(slot as u16 * 12, mv.as_flattened());
+                    let n = posed_turn.unwrap_or_else(|| math::normal_matrix(&mv));
+                    c.xf_f32(0x400 + slot as u16 * 9, n.as_flattened());
                 }
                 c.call(instance.base + packet.list.start as u32, packet.list.len() as u32);
             }
             if material.translucent {
-                self.translucent.push(Kept { distance, instance: number, material: m, commands: c });
+                self.translucent.push(Kept { distance, instance: number, material: m, commands: std::mem::take(&mut c) });
             } else {
                 self.commands.extend(&c);
             }
@@ -401,8 +407,7 @@ impl Picture {
             }
             let animated = instance.tex.iter().find(|(mm, slot, _)| *mm as usize == m && *slot as usize == k).map(|t| t.2);
             let mtx = texture_matrix(&tm, animated, model_to_eye, model_to_room, &self.eye.projection);
-            let words: Vec<f32> = mtx.iter().flatten().copied().collect();
-            c.xf_f32(g.matrix as u16 * 4, &words);
+            c.xf_f32(g.matrix as u16 * 4, mtx.as_flattened());
         }
     }
 

@@ -699,15 +699,15 @@ impl Model {
             _ => return None,
         };
         let mut out = self.bytes.get(array.offset..array.offset + users.len() * size * 3)?.to_vec();
+        let turns: Vec<[[f32; 3]; 3]> = draw_matrices.iter().map(math::normal_matrix).collect();
         for (entry, matrix) in out.chunks_exact_mut(size * 3).zip(users) {
-            let Some(m) = matrix.and_then(|m| draw_matrices.get(m as usize)) else { continue };
+            let Some(turn) = matrix.and_then(|m| turns.get(m as usize)) else { continue };
             let read = |k: usize| match size {
                 1 => entry[k] as i8 as f32 / one,
                 2 => i16::from_be_bytes([entry[k * 2], entry[k * 2 + 1]]) as f32 / one,
                 _ => f32::from_be_bytes([entry[k * 4], entry[k * 4 + 1], entry[k * 4 + 2], entry[k * 4 + 3]]),
             };
             let n = [read(0), read(1), read(2)];
-            let turn = math::normal_matrix(m);
             let turned = turn.map(|row| row[0] * n[0] + row[1] * n[1] + row[2] * n[2]);
             let length = (turned[0] * turned[0] + turned[1] * turned[1] + turned[2] * turned[2]).sqrt();
             if !(length > 1e-12) {

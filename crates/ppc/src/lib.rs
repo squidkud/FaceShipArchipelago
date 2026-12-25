@@ -3,6 +3,7 @@
 //! Covers the 32-bit integer, branch, floating-point, system, and paired-single instruction sets
 //! of the Gekko/Broadway family. [`Ins`] pairs a raw word with its [`Op`] and exposes operand
 //! fields; its `Display` impl prints assembly.
+#![forbid(unsafe_code)]
 
 mod disasm;
 mod ins;

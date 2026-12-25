@@ -3,32 +3,45 @@
 //! The guest thread hands finished frames to a [`FrameSink`]; the window's message loop, on the
 //! process's main thread, draws them. Vulkan is the only graphics API: there is no fallback. The
 //! window is Win32 on Windows and SDL 3 on Linux (X11 and Wayland).
+#![deny(unsafe_op_in_unsafe_fn)]
 
 #[macro_use(eprintln)]
 extern crate sb4_runtime;
 
+mod anti_lag;
+mod entry_split;
 mod exact;
+mod fit;
 mod framegen;
+mod fsr3;
 mod gpu;
 mod hd;
 mod hold;
 pub mod hdr;
 mod interpolate;
+mod linear;
+mod materials;
+#[cfg(target_os = "macos")]
+mod metalfx;
 mod moved;
 mod overlay;
 mod painter;
 mod pairer;
 #[cfg(windows)]
 mod placement;
+mod presenter;
 pub mod prompts;
 mod renderer;
 mod room;
 mod settings_menu;
+mod sky_albedo;
 mod specialize;
 mod trace;
 mod stats;
+mod steady;
 #[cfg(windows)]
 mod titlebar;
+mod touch_controls;
 pub mod kits;
 pub mod upscale;
 #[cfg(not(target_os = "macos"))]
@@ -37,13 +50,13 @@ mod watch;
 pub use watch::drawing_now;
 mod window;
 
-pub use renderer::{Dump, PathTracing, Settings};
+pub use renderer::{Dump, PathTracing, Settings, shoot};
 use sb4_gx::FrameSink;
 
 /// The renderer's settings as the game starts with them when nothing else is said, for the
 /// examples that open a window or a layer of their own (`gpu_probe`, `window_smoke`).
 #[doc(hidden)]
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 pub fn example_settings() -> Settings {
     use sb4_settings::{FrameGeneration, FramerateCap, Reflex, TextureFilter, UpscaleQuality, Upscaler, Vsync};
     Settings {
@@ -59,6 +72,7 @@ pub fn example_settings() -> Settings {
         reflex: Reflex::Off,
         upscaler: Upscaler::Off,
         upscale_quality: UpscaleQuality::Quality,
+        upscale_scale: 2.0 / 3.0,
         frame_generation: FrameGeneration::Off,
         kits: None,
         hdr: false,
@@ -73,6 +87,7 @@ pub fn example_settings() -> Settings {
         frame_cap_custom: 144,
         dump: None,
         hd_pack: None,
+        materials: None,
         texture_pack: None,
         frame_log: None,
         covers_monitor: false,
@@ -160,6 +175,30 @@ pub fn boot_fast(on: bool) {
     sb4_runtime::clock::set_speed(if on { BOOT_SPEED } else { 1 } * sb4_runtime::clock::NORMAL_SPEED);
 }
 
+static TRACES_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the light of the game's scenes is traced where the settings ask for it: not on a card
+/// that cannot, nor in a headset. (True until the renderer has drawn: the settings alone say it.)
+pub fn traces_light() -> bool {
+    TRACES_LIGHT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static WORLD_MAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The game says whether the scene it draws is one of the world maps (every few frames, from its
+/// main loop): their sea is up to a million off and keeps the shadows traced on it, where what is
+/// that far in a level (a layer of clouds, a nebula) is lit as in the open (`TRACED_FADE` in
+/// `uber.wgsl`).
+pub fn set_world_map(on: bool) {
+    if WORLD_MAP.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        eprintln!("[render] the scene {} a world map", if on { "is" } else { "is not" });
+    }
+}
+
+pub(crate) fn on_world_map() -> bool {
+    WORLD_MAP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn booting() -> bool {
     BOOTING.load(std::sync::atomic::Ordering::Relaxed)
@@ -183,6 +222,10 @@ pub trait MenuHost: Send + Sync {
     fn audio_status(&self) -> (bool, String);
     /// The game is about to be ended: waits for what must not be cut off (a save being written).
     fn before_exit(&self);
+    /// The app goes off the screen, where the system may end it without a word (Android): waits
+    /// for a save being written, as [`MenuHost::before_exit`] does, and draws the game's frames
+    /// with `draw` meanwhile (the game waits for whoever takes them, who is waiting here).
+    fn before_background(&self, _draw: &mut dyn FnMut()) {}
     /// Fades the game's own sound out, or back in: it is held still, or muted in the
     /// background. The menu's sounds ([`MenuHost::play_sound`]) are heard all the while.
     fn hush(&self, _hushed: bool) {}

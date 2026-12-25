@@ -116,22 +116,57 @@ fn build_sysconf(widescreen: bool) -> Vec<u8> {
     out
 }
 
-/// Builds the region settings file: `KEY=value` lines, lightly scrambled the way the console
-/// stores them.
-fn build_setting_txt() -> Vec<u8> {
-    let text = "AREA=USA\r\nMODEL=RVL-001(USA)\r\nDVD=0\r\nMPCH=0x7FFE\r\nCODE=LU\r\nSERNO=100000000\r\nVIDEO=NTSC\r\nGAME=US\r\n";
-    let mut out = text.as_bytes().to_vec();
-    out.resize(0x100, 0);
+/// What the region settings file says of a console: where it was sold, its letters, the kind of
+/// picture it gives and the games it takes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Sold {
+    area: &'static str,
+    code: &'static str,
+    video: &'static str,
+    game: &'static str,
+}
+
+/// The console a title was made for, by the last of the four letters that name it (in hex, at the
+/// end of its folder's name). The discs sold in Taiwan and Hong Kong are for Japan's consoles.
+fn sold_for(title_dir: &str) -> Sold {
+    let letter = title_dir.trim_end_matches('/').get(title_dir.trim_end_matches('/').len().saturating_sub(2)..).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+    match letter {
+        Some(b'P') => Sold { area: "EUR", code: "LE", video: "PAL", game: "EU" },
+        Some(b'J' | b'W') => Sold { area: "JPN", code: "LJ", video: "NTSC", game: "JP" },
+        Some(b'K') => Sold { area: "KOR", code: "LKH", video: "NTSC", game: "KR" },
+        _ => Sold { area: "USA", code: "LU", video: "NTSC", game: "US" },
+    }
+}
+
+/// Scrambles the region settings file's bytes the way the console stores them, or undoes it.
+fn scramble(bytes: &mut [u8]) {
     let mut key: u32 = 0x73B5_DBFA;
-    for byte in &mut out {
+    for byte in bytes {
         *byte ^= key as u8;
         key = key.rotate_left(1);
     }
+}
+
+/// Builds the region settings file: `KEY=value` lines, lightly scrambled.
+fn build_setting_txt(sold: Sold) -> Vec<u8> {
+    let Sold { area, code, video, game } = sold;
+    let text = format!("AREA={area}\r\nMODEL=RVL-001({area})\r\nDVD=0\r\nMPCH=0x7FFE\r\nCODE={code}\r\nSERNO=100000000\r\nVIDEO={video}\r\nGAME={game}\r\n");
+    let mut out = text.into_bytes();
+    out.resize(0x100, 0);
+    scramble(&mut out);
     out
 }
 
-/// The console's language setting in the system configuration: a number (1 English, 3 French,
-/// 4 Spanish, ...), which the game asks for once, at its start, to pick its language.
+/// Whether a region settings file is whole and of a console that takes the same games.
+fn is_setting_txt(bytes: &[u8], sold: Sold) -> bool {
+    let mut text = bytes.to_vec();
+    scramble(&mut text);
+    let says = |line: String| text.windows(line.len()).any(|there| there == line.as_bytes());
+    bytes.len() == 0x100 && says(format!("AREA={}\r\n", sold.area)) && says(format!("GAME={}\r\n", sold.game))
+}
+
+/// The console's language setting in the system configuration: a number (0 Japanese, 1 English,
+/// 2 German, 3 French, 4 Spanish, ...), which the game asks for once, at its start, to pick its language.
 const LANGUAGE: &str = "IPL.LNG";
 
 /// Where the one-byte item `name` has its value in a system configuration file, if the file
@@ -199,7 +234,7 @@ pub fn prepare(root: &Path, title_dir: &str) -> io::Result<()> {
     fs::create_dir_all(root.join(title_dir).join("content"))?;
     // Each whole or not at all: one left cut off (the disk was full, the game was ended just
     // then) would be read as it is ever after, so it is made anew.
-    let make = |path: &str, whole: fn(&[u8]) -> bool, bytes: fn() -> Vec<u8>| -> io::Result<()> {
+    let make = |path: &str, whole: &dyn Fn(&[u8]) -> bool, bytes: &dyn Fn() -> Vec<u8>| -> io::Result<()> {
         let path = root.join(path);
         if fs::read(&path).is_ok_and(|there| whole(&there)) {
             return Ok(());
@@ -207,8 +242,10 @@ pub fn prepare(root: &Path, title_dir: &str) -> io::Result<()> {
         let part = path.with_extension("part");
         fs::write(&part, bytes()).and_then(|()| fs::rename(&part, &path))
     };
-    make("shared2/sys/SYSCONF", |b| b.len() == SYSCONF_SIZE && b.starts_with(b"SCv0") && b.ends_with(b"SCed"), || build_sysconf(true))?;
-    make("title/00000001/00000002/data/setting.txt", |b| b.len() == 0x100 && b.iter().any(|&b| b != 0), build_setting_txt)?;
+    make("shared2/sys/SYSCONF", &|b| b.len() == SYSCONF_SIZE && b.starts_with(b"SCv0") && b.ends_with(b"SCed"), &|| build_sysconf(true))?;
+    // (Made again when the game played next is another region's.)
+    let sold = sold_for(title_dir);
+    make("title/00000001/00000002/data/setting.txt", &|b| is_setting_txt(b, sold), &|| build_setting_txt(sold))?;
     stand_in_banner(&root.join(title_dir).join("data"))
 }
 
@@ -219,7 +256,7 @@ const BANNER_SIZE: usize = 0x72A0;
 /// it, and the game calls such a save corrupt and offers to delete it. A plain picture file of
 /// the size the game checks stands in for the real one, which the game writes at its next save.
 /// A folder with no save in it, or a picture file already there, is left alone.
-fn stand_in_banner(data: &Path) -> io::Result<()> {
+pub(crate) fn stand_in_banner(data: &Path) -> io::Result<()> {
     let (save, banner) = (data.join("GameData.bin"), data.join("banner.bin"));
     if !save.is_file() || banner.exists() {
         return Ok(());
@@ -285,7 +322,15 @@ pub fn take(root: &Path) -> io::Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
             // A storage that cannot be written to says so when the game saves.
+            #[cfg(not(target_os = "android"))]
             Err(_) => break,
+            // (Said here too: a file copied in over adb belongs to another user, and the game
+            // then runs without holding the storage.)
+            #[cfg(target_os = "android")]
+            Err(e) => {
+                eprintln!("[save] {} could not be opened ({e}): the storage is not held for this game alone", root.join(".in-use").display());
+                break;
+            }
         }
     }
     Ok(())
@@ -455,14 +500,18 @@ mod tests {
     }
 
     #[test]
-    fn setting_txt_unscrambles() {
-        let mut data = build_setting_txt();
-        assert_eq!(data.len(), 0x100);
-        let mut key: u32 = 0x73B5_DBFA;
-        for byte in &mut data {
-            *byte ^= key as u8;
-            key = key.rotate_left(1);
+    fn setting_txt_is_of_the_console_the_game_was_made_for() {
+        for (folder, area, video) in [("title/00010000/53423445", "USA", "NTSC"), ("title/00010000/53423450", "EUR", "PAL"), ("title/00010000/5342344a", "JPN", "NTSC"), ("title/00010000/53423457", "JPN", "NTSC")] {
+            let sold = sold_for(folder);
+            let mut data = build_setting_txt(sold);
+            assert_eq!(data.len(), 0x100);
+            assert!(is_setting_txt(&data, sold));
+            scramble(&mut data);
+            assert!(data.starts_with(format!("AREA={area}\r\n").as_bytes()));
+            assert!(String::from_utf8_lossy(&data).contains(&format!("VIDEO={video}\r\n")));
         }
-        assert!(data.starts_with(b"AREA=USA\r\n"));
+        let (usa, europe) = (sold_for("title/00010000/53423445"), sold_for("title/00010000/53423450"));
+        assert!(!is_setting_txt(&build_setting_txt(usa), europe), "made again for a game of another region");
+        assert!(!is_setting_txt(&[0; 0x100], usa) && !is_setting_txt(&build_setting_txt(usa)[..0x80], usa));
     }
 }

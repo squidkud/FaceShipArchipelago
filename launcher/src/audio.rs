@@ -218,7 +218,19 @@ struct Devices {
 
 /// A stream playing on a device, and a device to open one on.
 #[cfg(any(windows, target_os = "macos"))]
-type Output = cpal::Stream;
+struct Output {
+    _stream: cpal::Stream,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Output {
+    fn drop(&mut self) {
+        // cpal's stream on a device chosen by name holds on to itself (its watch for the device
+        // going away has a copy of it): the music would play on there as well as on the next one.
+        let _ = self._stream.pause();
+    }
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 type Device = cpal::Device;
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -310,7 +322,10 @@ impl Audio {
     /// The device called `name`, if it is there.
     #[cfg(any(windows, target_os = "macos"))]
     fn device_named(name: &str) -> Option<Device> {
-        cpal::default_host().output_devices().ok()?.find(|d| d.name().is_ok_and(|n| n == name))
+        // (By name first: cpal's list of the output devices alone tries every format on each device
+        // on the way, a third of a second to a second in all, while the window waits. A headset's
+        // microphone can have the same name, and has no format to play in.)
+        cpal::default_host().devices().ok()?.find(|d| d.name().is_ok_and(|n| n == name) && d.supported_output_configs().is_ok_and(|mut formats| formats.next().is_some()))
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -346,6 +361,8 @@ impl Audio {
         self.requested = device_name.to_string();
         self.refused = false;
         self.turned_down = None;
+        // (One under way was begun for the device before.)
+        self.look = None;
         if !self.silent {
             self.open();
         }
@@ -382,9 +399,13 @@ impl Audio {
             if (now - self.looked).abs() >= RETRY_SECONDS {
                 self.looked = now;
                 let (tx, rx) = channel();
+                // Which others there are matters only to a player who asked for one, and asking
+                // tries every format on each: every few seconds, beside the game, for nothing.
+                let named = !self.requested.is_empty();
                 std::thread::spawn(move || {
                     let default = Audio::default_device().and_then(|(_, name)| name);
-                    let _ = tx.send(Devices { default, all: Audio::output_devices() });
+                    let all = if named { Audio::output_devices() } else { Vec::new() };
+                    let _ = tx.send(Devices { default, all });
                 });
                 self.look = Some(rx);
             }
@@ -535,7 +556,7 @@ impl Audio {
             Err(e) => return Err(format!("{name}: {e}")),
         };
         stream.play().map_err(|e| format!("{name}: {e}"))?;
-        self.stream = Some(stream);
+        self.stream = Some(Output { _stream: stream });
         self.voices = Some(tx);
         self.device_rate = rate;
         self.playing = name.clone();

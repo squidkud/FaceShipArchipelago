@@ -26,6 +26,9 @@ pub enum Format {
     Bc3,
     /// BC7: 16 bytes per 4x4 block.
     Bc7,
+    /// BC5: two channels, 16 bytes per 4x4 block. Only the built pack's normal maps (see
+    /// `sb4-hd-pack maps`): no player's picture is read as it.
+    Bc5,
 }
 
 impl Format {
@@ -35,7 +38,7 @@ impl Format {
         match self {
             Format::Rgba8 => width as usize * height as usize * 4,
             Format::Bc1 => blocks * 8,
-            Format::Bc2 | Format::Bc3 | Format::Bc7 => blocks * 16,
+            Format::Bc2 | Format::Bc3 | Format::Bc7 | Format::Bc5 => blocks * 16,
         }
     }
 }
@@ -55,6 +58,7 @@ impl From<crate::dds::Texture> for Picture {
         let format = match texture.format {
             crate::dds::Format::Bc7 => Format::Bc7,
             crate::dds::Format::Rgba8 => Format::Rgba8,
+            crate::dds::Format::Bc5 => Format::Bc5,
         };
         Picture { format, width: texture.width, height: texture.height, levels: texture.levels }
     }
@@ -133,6 +137,11 @@ impl Picture {
             Format::Bc2 => (16, bcdec_rs::bc2),
             Format::Bc3 => (16, bcdec_rs::bc3),
             Format::Bc7 => (16, bcdec_rs::bc7),
+            Format::Bc5 => (16, |packed, block, _| {
+                if let Ok(block) = <&mut [u8; 64]>::try_from(block) {
+                    crate::dds::bc5_block(packed, block);
+                }
+            }),
         };
         let (w, h) = (w as usize, h as usize);
         let mut out = vec![0u8; w * h * 4];
@@ -239,9 +248,19 @@ impl Pack {
     /// Where two files have the same name, the first in the order of their paths is the one
     /// used. A folder that cannot be read holds no files.
     pub fn scan(folder: &Path) -> Pack {
+        Pack::scan_for(folder, None)
+    }
+
+    /// The same, for the player of the version with game ID `game_id`: a pack in Dolphin's layout
+    /// has a folder for each game ID, and `SB4` for any version. The textures are known by what
+    /// is in them, so a folder made for another version of the game has pictures for this one's
+    /// too, and every folder is read; where two have a picture for one texture, the folder of the
+    /// player's own version comes first, then `SB4`, then the files and folders that are none of
+    /// these, then the other versions' (see [`folder_rank`]).
+    pub fn scan_for(folder: &Path, game_id: Option<&str>) -> Pack {
         let mut paths = Vec::new();
         walk(folder, 0, &mut paths);
-        paths.sort();
+        paths.sort_by_cached_key(|path| (folder_rank(folder, path, game_id), path.clone()));
         let mut pack = Pack { folder: folder.to_path_buf(), ..Pack::default() };
         for path in paths {
             let Some((name, arbitrary_mips)) = path.file_stem().and_then(|s| s.to_str()).and_then(dolphin::pack_file) else { continue };
@@ -296,6 +315,24 @@ impl Pack {
         Ok(picture)
     }
 }
+
+/// Where a file of a pack comes in the order its files are used: by the folder of the pack it is
+/// in (the first below the pack's own), see [`Pack::scan_for`].
+fn folder_rank(pack: &Path, path: &Path, game_id: Option<&str>) -> u8 {
+    let Some(first) = path.strip_prefix(pack).ok().and_then(|rest| rest.components().next()).and_then(|c| c.as_os_str().to_str()) else { return 2 };
+    if path.parent() == Some(pack) {
+        return 2;
+    }
+    match first {
+        name if game_id.is_some_and(|id| name.eq_ignore_ascii_case(id)) => 0,
+        name if name.eq_ignore_ascii_case(GENERIC_FOLDER) => 1,
+        name if crate::GAME_IDS.iter().any(|id| name.eq_ignore_ascii_case(id)) => 3,
+        _ => 2,
+    }
+}
+
+/// The name of the folder in a Dolphin pack that holds textures for every version of a game.
+const GENERIC_FOLDER: &str = "SB4";
 
 fn is_picture(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("dds"))
@@ -763,6 +800,38 @@ mod tests {
         assert_eq!(pack.file(unmarked).unwrap().path, dir.join("tex1_8x8_0000000000000001_14.png"));
         assert_eq!(pack.find(&name(1, None)).map(|file| pack.file(file).unwrap().path.clone()), Some(dir.join("tex1_8x8_m_0000000000000001_14.png")));
         assert!(Pack::scan(&dir.join("missing")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_folder_of_the_players_own_version_comes_first() {
+        let dir = temp("versions");
+        let png = |folder: &str, texture: u8| {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            write_png(&dir.join(folder).join(format!("tex1_8x8_m_00000000000000{texture:02x}_14.png")), 1, 1, &[1, 2, 3, 4]).unwrap();
+        };
+        // One texture in every folder, and one in each alone.
+        for folder in ["SB4E01", "sb4p01", "SB4J01", "SB4", "Extras"] {
+            png(folder, 1);
+        }
+        png("SB4W01", 2);
+        png("SB4", 3);
+        let file_of = |pack: &Pack, texture: u64| pack.file(pack.find(&name(texture, None)).unwrap()).unwrap().path.clone();
+        let wanted = |folder: &str| dir.join(folder).join("tex1_8x8_m_0000000000000001_14.png");
+        // Each version's player is given the folder of their version; with none, the first by path.
+        assert_eq!(file_of(&Pack::scan_for(&dir, Some("SB4P01")), 1), wanted("sb4p01"));
+        assert_eq!(file_of(&Pack::scan_for(&dir, Some("SB4J01")), 1), wanted("SB4J01"));
+        assert_eq!(file_of(&Pack::scan_for(&dir, Some("SB4E01")), 1), wanted("SB4E01"));
+        // A version with no folder of its own is given the one for any version, then what is none of them, then the others.
+        assert_eq!(file_of(&Pack::scan_for(&dir, Some("SB4W01")), 1), wanted("SB4"));
+        std::fs::remove_file(dir.join("SB4").join("tex1_8x8_m_0000000000000001_14.png")).unwrap();
+        assert_eq!(file_of(&Pack::scan_for(&dir, Some("SB4W01")), 1), wanted("Extras"));
+        // Every folder is read, whichever version it was made for: the textures are found by what is in them.
+        let pack = Pack::scan_for(&dir, Some("SB4P01"));
+        assert_eq!(pack.len(), 3);
+        assert!(pack.find(&name(2, None)).is_some() && pack.find(&name(3, None)).is_some());
+        // A folder chosen as such, with the pictures in it, is read as it was.
+        assert_eq!(Pack::scan_for(&dir.join("SB4E01"), Some("SB4P01")).len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

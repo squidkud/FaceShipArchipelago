@@ -152,6 +152,7 @@ impl Stream {
     /// folded into the front, where it does not take the four.
     fn open_on(shared: &Arc<Shared>, id: u32, rear: bool) -> Result<Stream, String> {
         let (rate, channels) = Playback::format(id)?;
+        let rate = rate.max(crate::output::GAME_RATE);
         let name = sb4_sdl::device_name(id);
         let behind = rear && channels >= 4;
         if rear {
@@ -251,7 +252,7 @@ pub fn run(shared: Arc<Shared>, settings: Settings, ready: Sender<Result<String,
                         Ok(new) => {
                             eprintln!("[audio] {} is there: moving to it", settings.device);
                             drop(stream);
-                            shared.drop_waiting();
+                            shared.drop_stale();
                             next = Some(new);
                         }
                         Err(e) => {
@@ -264,13 +265,14 @@ pub fn run(shared: Arc<Shared>, settings: Settings, ready: Sender<Result<String,
                     },
                     Ended::Reopen => {
                         drop(stream);
-                        shared.drop_waiting();
+                        shared.drop_stale();
                     }
                     Ended::Lost(e) => {
                         eprintln!("[audio] lost {}: {e}; opening another", stream.name);
                         drop(stream);
-                        // Start the new stream from current sound, not what piled up.
-                        shared.drop_waiting();
+                        // The sound the game makes meanwhile waits for the new stream, which
+                        // catches up with it; the small sounds that would come late are let go.
+                        shared.drop_stale();
                         std::thread::sleep(Duration::from_millis(300));
                     }
                 }

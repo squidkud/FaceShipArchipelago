@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 /// How loud the remote's samples are in the mix. The game mixes them for a small speaker, up to
 /// 0.8 of a 16-bit sample's full scale in the loudest of those measured (and the speaker volume
-/// takes 0.69 of that at its default), while the rest of its sound is far lower: in the Starship
+/// takes 0.69 of that at its default), while the rest of its sound is far lower: in Starship Mario
 /// hub about -29 dBFS on average and -14 dBFS at the loudest, in the menus -6 dBFS at the
 /// loudest. Half of it puts the loudest remote sounds at about -11 dBFS, clearly heard over the
 /// music and in line with the game's own effects.

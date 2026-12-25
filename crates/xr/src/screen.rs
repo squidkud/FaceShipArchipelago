@@ -3,7 +3,7 @@
 //!
 //! The seat's space has its origin where the player's head was when the view was last put
 //! straight (recentred), looking down -Z with +Y up, in metres. The screen's middle is straight
-//! ahead at eye height, `distance` away. A curved screen is part of an upright circle whose
+//! ahead, `lift` over eye height, `distance` away. A curved screen is part of an upright circle whose
 //! middle is `radius` behind the screen's middle, so it bends round towards the player.
 
 /// The screen's size and shape, in metres.
@@ -14,6 +14,8 @@ pub struct Screen {
     pub distance: f32,
     /// The radius of the circle a curved screen is part of; `None` for a flat one.
     pub radius: Option<f32>,
+    /// How far over eye height its middle is.
+    pub lift: f32,
 }
 
 impl Screen {
@@ -30,7 +32,7 @@ impl Screen {
     /// Where a ray from `origin` going along `direction` meets the screen, in picture
     /// coordinates (x right, y down, -1 to 1 across the picture), or `None` if it misses.
     pub fn hit(&self, origin: [f32; 3], direction: [f32; 3]) -> Option<[f32; 2]> {
-        let [ox, oy, oz] = origin;
+        let [ox, oy, oz] = [origin[0], origin[1] - self.lift, origin[2]];
         let [dx, dy, dz] = direction;
         let half_height = self.height / 2.0;
         let picture = match self.radius {
@@ -84,8 +86,8 @@ impl Screen {
     /// circle.
     pub fn layer_position(&self) -> [f32; 3] {
         match self.radius {
-            None => [0.0, 0.0, -self.distance],
-            Some(r) => [0.0, 0.0, self.axis_z(r)],
+            None => [0.0, self.lift, -self.distance],
+            Some(r) => [0.0, self.lift, self.axis_z(r)],
         }
     }
 }
@@ -100,7 +102,7 @@ mod tests {
 
     #[test]
     fn a_flat_screen_is_met_where_the_ray_points() {
-        let s = Screen { width: 4.0, height: 2.25, distance: 3.0, radius: None };
+        let s = Screen { width: 4.0, height: 2.25, distance: 3.0, radius: None, lift: 0.0 };
         assert!(close(s.hit([0.0; 3], [0.0, 0.0, -1.0]).unwrap(), [0.0, 0.0]));
         // Up and right of the middle: up the screen is negative y.
         let p = s.hit([0.0; 3], [1.0, 0.5, -3.0]).unwrap();
@@ -110,9 +112,17 @@ mod tests {
     }
 
     #[test]
+    fn a_lifted_screen_is_met_over_eye_height() {
+        let s = Screen { width: 4.0, height: 2.25, distance: 3.0, radius: None, lift: 1.5 };
+        assert!(close(s.hit([0.0; 3], [0.0, 0.5, -1.0]).unwrap(), [0.0, 0.0]));
+        assert_eq!(s.hit([0.0; 3], [0.0, 0.0, -1.0]), None, "under it");
+        assert_eq!(s.layer_position(), [0.0, 1.5, -3.0]);
+    }
+
+    #[test]
     fn a_curved_screen_is_met_on_its_arc() {
         // Around you: every point is as far away; straight ahead is the middle.
-        let s = Screen { width: 3.0, height: 3.0 * 9.0 / 16.0, distance: 2.0, radius: Some(2.0) };
+        let s = Screen { width: 3.0, height: 3.0 * 9.0 / 16.0, distance: 2.0, radius: Some(2.0), lift: 0.0 };
         assert!(close(s.hit([0.0; 3], [0.0, 0.0, -1.0]).unwrap(), [0.0, 0.0]));
         // A quarter of the arc round to the right is half way to the right edge.
         let quarter = s.arc().unwrap() / 4.0;
@@ -121,7 +131,7 @@ mod tests {
         // Behind is past the arc's end.
         assert_eq!(s.hit([0.0; 3], [0.0, 0.0, 1.0]), None);
         // From a step back it still meets the front.
-        let gentle = Screen { width: 4.0, height: 2.25, distance: 3.0, radius: Some(12.0) };
+        let gentle = Screen { width: 4.0, height: 2.25, distance: 3.0, radius: Some(12.0), lift: 0.0 };
         assert!(close(gentle.hit([0.0, 0.0, 0.5], [0.0, 0.0, -1.0]).unwrap(), [0.0, 0.0]));
         assert_eq!(gentle.layer_position(), [0.0, 0.0, 9.0]);
     }

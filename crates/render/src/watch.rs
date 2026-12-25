@@ -147,6 +147,11 @@ pub fn at(stage: Stage, compiling: impl FnOnce() -> usize) {
     };
     let took = now.duration_since(since);
     if took < long() {
+        // (A stop the heartbeat saw meanwhile was not a long one: it is not blamed on a later
+        // stage that is.)
+        if LATEST.load(Ordering::Relaxed) != 0 {
+            LATEST.store(0, Ordering::Relaxed);
+        }
         return;
     }
     // The heartbeat may only be waking up from the same stop: give it a moment to say so.

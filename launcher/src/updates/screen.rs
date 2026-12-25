@@ -3,6 +3,7 @@
 //! the questions asked over any screen (closing during an update, the restart that is about to
 //! happen); and the words for them. Drawn with the launcher's own kit like the other screens.
 
+use super::change::Status as ChangeStatus;
 use super::git::{Found, UpdateError};
 use super::logic::duration_words;
 use super::update::Back;
@@ -11,8 +12,8 @@ use crate::pages::Layout;
 use crate::state::{Focus, Screen, State};
 use crate::ui::widgets::{self, Kind, MenuItem, Rows, SMALL, TEXT};
 use crate::ui::{Cx, NavInput, Sfx, color};
-use eframe::egui::{Color32, Id, Rect, Ui, pos2, vec2};
-use sb4_hd::choices::{DLSS_DOWNLOAD, DLSS_NOTICE, HD_TIME, Part};
+use egui::{Color32, Id, Rect, Ui, pos2, vec2};
+use sb4_hd::choices::{DLSS_DOWNLOAD, DLSS_GIVES, DLSS_NOTICE, HD_TIME, Part};
 use sb4_look::page;
 use sb4_look::settings::{message_box, message_rect};
 use sb4_settings::UpdateFollow;
@@ -25,11 +26,15 @@ enum Act {
     Install,
     Restart,
     Undo,
+    /// The game's program for the version of the files chosen.
+    Version,
     CheckAtStart,
     InstallByItself,
     Follow,
     /// What an update builds and fetches: the HD texture pack, and NVIDIA's DLSS kit.
     HdPack,
+    /// The pack itself: what is there, and to make it, make it again, go on, stop or remove it.
+    Pack,
     Dlss,
     Back,
 }
@@ -57,29 +62,43 @@ impl State {
     fn updates_menu(&self) -> (Vec<Act>, Vec<MenuItem<'static>>) {
         let u = &self.updates;
         let can = u.can_update();
-        let mut entries: Vec<(Act, MenuItem<'static>)> = vec![(Act::Check, MenuItem::new("Check Now").enabled(can && !u.busy() && !matches!(u.status, Status::Interrupted(_) | Status::Done(_))))];
+        let broken_off = u.broken_off().is_some();
+        let mut entries: Vec<(Act, MenuItem<'static>)> = vec![(Act::Check, MenuItem::new("Check Now").enabled(can && !u.busy() && !broken_off && !matches!(u.status, Status::Done(_))))];
         entries.push(match &u.status {
             Status::Done(_) => (Act::Restart, MenuItem::new("Restart the Launcher")),
-            Status::Interrupted(_) => (Act::Install, MenuItem::new("Continue Update").enabled(can && !u.busy())),
+            _ if broken_off => (Act::Install, MenuItem::new("Continue Update").enabled(can && !u.busy())),
             _ => (Act::Install, MenuItem::new("Update Now").enabled(can && !u.busy() && u.available())),
         });
-        if matches!(u.status, Status::Interrupted(_)) {
+        if broken_off {
             entries.push((Act::Undo, MenuItem::new("Go Back").enabled(can && !u.busy())));
+        }
+        // The game's program is of another version than the files: the same button as the update's.
+        // (Not while an update is broken off or waits for its restart: it builds the game too, and the
+        // menu has a line more then already.)
+        let changing = self.version_mismatch().is_some() && !broken_off && !matches!(u.status, Status::Done(_));
+        if changing {
+            entries.push((Act::Version, MenuItem::new("Change Version").enabled(!u.busy())));
         }
         let settings = &self.settings.updates;
         entries.push((Act::CheckAtStart, MenuItem::new("Check at Start").value(on_off(settings.check_at_start))));
         entries.push((Act::InstallByItself, MenuItem::new("Install by Itself").value(on_off(settings.install_by_itself))));
         entries.push((Act::Follow, MenuItem::new("Follow").value(settings.follow.label())));
         // What an update builds and fetches. Not while one runs: it has begun with what was chosen.
-        let wanted = u.wanted();
+        let wanted = u.wanted_shown();
         let choosable = can && !u.updating();
         entries.push((Act::HdPack, MenuItem::new("HD Texture Pack").value(on_off(wanted.hd)).enabled(choosable)));
+        // The pack itself, from a checkout and from a copy the setup program made. (Not while an
+        // update is broken off, or the game's version is to be changed: the menu has a line more then.)
+        if let Some(value) = self.hd_menu_value().filter(|_| !broken_off && !changing) {
+            entries.push((Act::Pack, MenuItem::new("HD Pack").value(value)));
+        }
         entries.push((Act::Dlss, MenuItem::new("NVIDIA DLSS").value(on_off(wanted.dlss)).enabled(choosable)));
         entries.push((Act::Back, MenuItem::new("Back").back()));
         entries.into_iter().unzip()
     }
 
     pub(crate) fn draw_updates(&mut self, ui: &mut Ui, cx: &Cx, l: &Layout, nav: NavInput) {
+        self.hd_seen();
         let (acts, items) = self.updates_menu();
         let back = acts.len() - 1;
         if nav.back {
@@ -87,26 +106,43 @@ impl State {
             self.go(Screen::Home, cx.time);
             return;
         }
-        // The cursor stays on the same line when the menu gains or loses one.
+        // The cursor stays on the same line when the menu gains or loses one: on what it was on
+        // when last drawn, unless it was moved since (on coming back to the page, say).
+        if let Some((on, at)) = self.updates_on
+            && *self.cursor() == at
+            && let Some(now) = acts.iter().position(|act| *act as u8 == on)
+        {
+            *self.cursor() = now;
+        }
         *self.cursor() = (*self.cursor()).min(back);
-        if let Some(picked) = self.screen_menu(ui, cx, l, "updates_menu", &items, nav) {
+        let picked = self.screen_menu(ui, cx, l, "updates_menu", &items, nav);
+        let at = (*self.cursor()).min(back);
+        self.updates_on = Some((acts[at] as u8, at));
+        if let Some(picked) = picked {
             match acts[picked] {
                 Act::Check => self.updates.want_check = true,
                 Act::Install => self.updates.want_install = true,
                 Act::Restart => self.updates.want_restart = true,
                 Act::Undo => self.updates.want_undo = true,
+                Act::Version => {
+                    if let Some((files, _)) = self.version_mismatch() {
+                        self.ask_version_change(files, cx.time);
+                    }
+                }
                 Act::CheckAtStart => self.settings.updates.check_at_start = !self.settings.updates.check_at_start,
                 Act::InstallByItself => self.settings.updates.install_by_itself = !self.settings.updates.install_by_itself,
                 Act::Follow => {
                     let all = UpdateFollow::ALL;
                     let at = all.iter().position(|f| *f == self.settings.updates.follow).unwrap_or(0);
                     self.settings.updates.follow = all[(at + 1) % all.len()];
-                    // What was found was for the other kind of version.
-                    if matches!(self.updates.status, Status::Checked(_) | Status::CheckFailed(_)) {
+                    // What was found was for the other kind of version. (Not in a copy the setup
+                    // program made, which is offered releases whichever is followed.)
+                    if !self.updates.by_setup && matches!(self.updates.status, Status::Checked(_) | Status::CheckFailed(_)) {
                         self.updates.status = Status::Idle;
                     }
                 }
                 Act::HdPack => self.updates.toggle(Part::Hd),
+                Act::Pack => self.hd_menu_pressed(),
                 Act::Dlss => self.updates.toggle(Part::Dlss),
                 Act::Back => self.go(Screen::Home, cx.time),
             }
@@ -127,7 +163,16 @@ impl State {
     fn updates_headline(&self) -> String {
         let u = &self.updates;
         if let Err(error) = &u.checkout {
-            return if error.is_permanent() { "Can't update this copy".into() } else { "Not available".into() };
+            return match error {
+                UpdateError::ByRecompLauncher => "Updated by RecompLauncher".into(),
+                _ if error.is_permanent() => "Can't update this copy".into(),
+                _ => "Not available".into(),
+            };
+        }
+        match &u.change.status {
+            ChangeStatus::Running { progress, quick: false, .. } => return format!("Building the game: step {} of {}", progress.step.max(1), progress.steps),
+            ChangeStatus::Running { to, .. } => return format!("Changing to {}", super::change::version_phrase(*to)),
+            _ => {}
         }
         match &u.status {
             Status::Idle => "Not checked yet".into(),
@@ -164,13 +209,19 @@ impl State {
             None => (format!("v{}", env!("CARGO_PKG_VERSION")), "Not known: not in a checkout".to_string()),
         };
         pair(ui, cx, rows, "Version", &version, color::TEXT);
-        pair(ui, cx, rows, "Commit", &commit, color::TEXT);
+        if u.by_setup {
+            // A copy the setup program made is of a release, and has no commit to name.
+            pair(ui, cx, rows, "Installed by", "FaceShip's setup program", color::TEXT);
+        } else {
+            pair(ui, cx, rows, "Commit", &commit, color::TEXT);
+        }
         rows.space(8.0);
+        self.version_rows(ui, cx, rows);
 
         rows.heading(ui, cx, "State");
         if let Err(error) = &u.checkout {
             wrapped(ui, cx, rows, &error.plain(), color::TEXT);
-            if error.is_permanent() {
+            if error.is_permanent() && *error != UpdateError::ByRecompLauncher {
                 wrapped(ui, cx, rows, "Build the project from its checkout, or get a new copy of the launcher, to use updates.", color::DIM);
             }
         } else {
@@ -185,14 +236,21 @@ impl State {
         pair(ui, cx, rows, "Follow", settings.follow.label(), color::TEXT);
         let follow = match settings.follow {
             UpdateFollow::Releases => "Only numbered releases are offered.",
+            // (A setup program is made for a release only.)
+            UpdateFollow::Nightly if u.by_setup => "This copy was made by the setup program, which updates it: only numbered releases are offered here. The newest work before a release needs a git checkout.",
             UpdateFollow::Nightly => "The newest work is offered as soon as it lands, before it is in a release.",
         };
         wrapped(ui, cx, rows, follow, color::DIM);
-        wrapped(ui, cx, rows, "Nothing about you is sent: the launcher only asks GitHub, through git, which versions exist.", color::FAINT);
+        let sent = if u.by_setup {
+            "Nothing about you is sent: the launcher only asks GitHub which release is the newest, and downloads that release's setup program from it."
+        } else {
+            "Nothing about you is sent: the launcher only asks GitHub, through git, which versions exist."
+        };
+        wrapped(ui, cx, rows, sent, color::FAINT);
         if u.can_update() {
             rows.space(8.0);
             rows.heading(ui, cx, "What an update builds");
-            let wanted = u.wanted();
+            let wanted = u.wanted_shown();
             pair(ui, cx, rows, "HD texture pack", on_off(wanted.hd), color::TEXT);
             let hd = if wanted.hd {
                 format!("An update makes the HD texture pack too, or finishes it: {HD_TIME}.")
@@ -200,11 +258,14 @@ impl State {
                 "An update leaves the HD texture pack alone: one already made stays in use. Turn it on to make it at the next update; a pack left half made is gone on with.".to_string()
             };
             wrapped(ui, cx, rows, &hd, color::DIM);
+            if let Some(row) = self.hd_row() {
+                sb4_look::settings::pack_status_rows(ui, cx, rows, &row);
+            }
             pair(ui, cx, rows, "NVIDIA DLSS", on_off(wanted.dlss), color::TEXT);
             let dlss = if wanted.dlss {
-                format!("An update fetches NVIDIA's DLSS kit once ({DLSS_DOWNLOAD}): DLSS upscaling with Ray Reconstruction, frame generation and Reflex, for GeForce RTX cards.")
+                format!("An update fetches NVIDIA's DLSS kit once ({DLSS_DOWNLOAD}): {DLSS_GIVES}, for GeForce RTX cards.")
             } else {
-                format!("An update does not fetch NVIDIA's DLSS kit ({DLSS_DOWNLOAD}: DLSS upscaling with Ray Reconstruction, frame generation and Reflex, for GeForce RTX cards). A kit already fetched stays in use.")
+                format!("An update does not fetch NVIDIA's DLSS kit ({DLSS_DOWNLOAD}: {DLSS_GIVES}, for GeForce RTX cards). A kit already fetched stays in use.")
             };
             wrapped(ui, cx, rows, &dlss, color::DIM);
             wrapped(ui, cx, rows, DLSS_NOTICE, color::FAINT);
@@ -212,12 +273,106 @@ impl State {
                 wrapped(ui, cx, rows, error, color::BAD);
             }
         }
+        // A copy the setup program made has no git history to update from, and has the pack all the same.
+        if !u.can_update()
+            && let Some(row) = self.hd_row()
+        {
+            rows.space(8.0);
+            rows.heading(ui, cx, "HD texture pack");
+            sb4_look::settings::pack_status_rows(ui, cx, rows, &row);
+        }
         // NVIDIA's licence asks that DLSS be credited where it is used: only where its files are.
         if self.kits.as_deref().is_some_and(|k| sb4_hd::kit_fetched(k, "dlss")) {
             rows.space(8.0);
             rows.heading(ui, cx, "Credits");
             wrapped(ui, cx, rows, CREDIT_DLSS, color::TEXT);
         }
+    }
+
+    /// At the top of the Game Files screen's window: that the program is built for another version
+    /// than the files are, and the change under way or that failed; nothing where all is well.
+    pub(crate) fn game_program_version_rows(&self, ui: &Ui, cx: &Cx, rows: &mut Rows) {
+        match &self.updates.change.status {
+            ChangeStatus::Running { to, progress, quick: false, .. } => {
+                wrapped(ui, cx, rows, &format!("Building the game for {}: step {} of {}: {}", super::change::version_phrase(*to), progress.step.max(1), progress.steps, progress.what), color::ACCENT);
+                wrapped(ui, cx, rows, "The game cannot be played until it is done. The Updates screen shows how far it is.", color::DIM);
+            }
+            ChangeStatus::Running { to, .. } => wrapped(ui, cx, rows, &format!("Putting the game's program for {} in place...", super::change::version_phrase(*to)), color::ACCENT),
+            ChangeStatus::Failed(failed) => {
+                wrapped(ui, cx, rows, &failed.why, color::BAD);
+                if let Some(still) = failed.still {
+                    wrapped(ui, cx, rows, &format!("The game's program is still there, and built for {}.", super::change::version_phrase(still)), color::GOOD);
+                }
+            }
+            _ => {}
+        }
+        if let Some((files, program)) = self.version_mismatch()
+            && !matches!(self.updates.change.status, ChangeStatus::Running { .. })
+        {
+            let line = format!("It is built for {}, and your game files are of {}. Play changes it, or choose Change Version.", super::change::version_phrase(program), super::change::version_phrase(files));
+            wrapped(ui, cx, rows, &line, color::ORANGE_DEEP);
+        }
+    }
+
+    /// What version of the game the files are and the program is built for, and a change of it.
+    fn version_rows(&self, ui: &Ui, cx: &Cx, rows: &mut Rows) {
+        let (files, program) = (self.files_version, self.program_version());
+        let change = &self.updates.change;
+        if files.is_none() && program.is_none() && matches!(change.status, ChangeStatus::Idle) {
+            return;
+        }
+        rows.heading(ui, cx, "Game version");
+        let name = |region: Option<sb4_settings::Region>, none: &str| region.map_or(none.to_string(), |r| r.name().to_string());
+        pair(ui, cx, rows, "Game files", &name(files, "Not known"), color::TEXT);
+        let built_ink = if self.version_mismatch().is_some() { color::ORANGE_DEEP } else { color::TEXT };
+        pair(ui, cx, rows, "Built for", &name(program, if self.game_built { "Reading..." } else { "Not built" }), built_ink);
+        let log = format!("Log: {}", self.updates.files.log.display());
+        match &change.status {
+            ChangeStatus::Running { to, progress, started, quick } => {
+                if *quick {
+                    wrapped(ui, cx, rows, &format!("Putting the game's program for {} in place...", super::change::version_phrase(*to)), color::ACCENT);
+                } else {
+                    pair(ui, cx, rows, "Step", &format!("{} of {}: {}", progress.step.max(1), progress.steps, progress.what), color::TEXT);
+                    let bar = rows.strip(16.0);
+                    let (track, done) = (bar, Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * progress.fraction(), bar.bottom())));
+                    cx.theme.fill(ui.painter(), track, color::FIELD);
+                    cx.theme.fill(ui.painter(), done, color::CHOSEN);
+                    cx.theme.outline(ui.painter(), track, (1.5 * cx.s).max(1.0), color::FIELD_EDGE);
+                    pair(ui, cx, rows, "Time taken", &duration_words(started.elapsed().as_secs()), color::TEXT);
+                    if !progress.news.is_empty() {
+                        let strip = rows.strip(22.0);
+                        let fitted = cx.theme.fit_unknown(sb4_look::ui::theme::Face::Body, &progress.news, SMALL * cx.s, strip.width());
+                        widgets::left_text(ui, cx, strip, &fitted, SMALL * cx.s, color::FAINT);
+                    }
+                    rows.space(4.0);
+                    wrapped(ui, cx, rows, "The game cannot be played until this is done, which takes some minutes the first time for each version. Closing the launcher stops it; the game's program stays as it was.", color::DIM);
+                    wrapped(ui, cx, rows, &log, color::FAINT);
+                }
+            }
+            ChangeStatus::Failed(failed) => {
+                wrapped(ui, cx, rows, &failed.why, color::BAD);
+                match failed.still {
+                    Some(still) => wrapped(ui, cx, rows, &format!("The game's program is still there, and built for {}.", super::change::version_phrase(still)), color::GOOD),
+                    None => wrapped(ui, cx, rows, "The game's program could not be read: build the game again.", color::BAD),
+                }
+                if failed.log {
+                    wrapped(ui, cx, rows, &log, color::FAINT);
+                }
+            }
+            ChangeStatus::Done { to, seconds, quick } => {
+                pair(ui, cx, rows, "Changed to", to.name(), color::GOOD);
+                if !quick {
+                    pair(ui, cx, rows, "Time taken", &duration_words(*seconds), color::TEXT);
+                }
+            }
+            ChangeStatus::Idle => {
+                if let Some((files, program)) = self.version_mismatch() {
+                    let line = format!("Your game files are of {}, and the game was built for {}. Play asks to change it, or choose Change Version.", super::change::version_phrase(files), super::change::version_phrase(program));
+                    wrapped(ui, cx, rows, &line, color::TEXT);
+                }
+            }
+        }
+        rows.space(8.0);
     }
 
     fn status_rows(&self, ui: &Ui, cx: &Cx, rows: &mut Rows) {
@@ -280,7 +435,7 @@ impl State {
             }
             Status::CheckFailed(error) => {
                 wrapped(ui, cx, rows, &error.plain(), color::BAD);
-                if !matches!(error, UpdateError::NotCheckout | UpdateError::NoOrigin) {
+                if !error.is_permanent() {
                     wrapped(ui, cx, rows, "Nothing was changed.", color::DIM);
                 }
             }
@@ -330,7 +485,13 @@ impl State {
             }
             Status::Interrupted(saved) => {
                 pair(ui, cx, rows, "Broken off", &format!("an update to {}", saved.label()), color::ORANGE_DEEP);
-                wrapped(ui, cx, rows, "The launcher was closed while it was being installed. Continue Update carries on from there; Go Back puts the version from before back.", color::TEXT);
+                let back = if u.by_setup {
+                    // (The setup program had written the new source already; there is no older one to put back.)
+                    "Go Back puts the programs from before back; the new source stays, and the next update builds it."
+                } else {
+                    "Go Back puts the version from before back."
+                };
+                wrapped(ui, cx, rows, &format!("The launcher was closed while it was being installed. Continue Update carries on from there; {back}"), color::TEXT);
             }
         }
     }
@@ -338,7 +499,18 @@ impl State {
     fn install_hint(&self, ui: &Ui, cx: &Cx, rows: &mut Rows) {
         rows.space(4.0);
         let computer = super::git::this_computer();
-        let text = if self.settings.game.extracted_dir.is_none() {
+        let text = if self.updates.by_setup {
+            // A copy the setup program made: what Update does there, said before it is done.
+            let how = format!("The launcher downloads this release's setup program from GitHub, checks it against the release's checksums, and runs it on this folder: it is built on this {computer} from your own game files, which takes a while, and you can keep playing meanwhile.");
+            if self.updates.installed_before {
+                // (Not by itself a second time: see `copy::installed_before`.)
+                format!("This launcher installed that release before and is still the version it was, so it is not installed by itself again. Choose Update Now to install it once more. {how}")
+            } else if self.settings.updates.install_by_itself {
+                format!("It is installed by itself. {how}")
+            } else {
+                format!("Choose Update Now to install it. {how}")
+            }
+        } else if self.settings.game.extracted_dir.is_none() {
             "To install it, first choose your extracted game folder on the Game Files screen: the update is built from your own game files.".to_string()
         } else if self.settings.updates.install_by_itself {
             format!("It is installed by itself. It is built on this {computer} from your own game files, which takes a while, and you can keep playing meanwhile.")
@@ -350,26 +522,30 @@ impl State {
 
     /// The questions asked over every screen: closing while an update runs, and the restart that
     /// is about to happen.
-    pub(crate) fn draw_update_overlays(&mut self, ctx: &eframe::egui::Context, cx: &Cx) {
-        let below = {
-            let screen = ctx.screen_rect();
-            Rect::from_min_max(pos2(screen.left(), screen.top() + sb4_look::settings::TITLE_STRIP * cx.s), screen.max)
-        };
+    pub(crate) fn draw_update_overlays(&mut self, ctx: &egui::Context, cx: &Cx) {
+        let below = crate::app::below_title(ctx, cx);
         let s = cx.s;
         // What it asked about has ended while it was up: nothing to ask about now, and the
         // launcher stays open, as it was when the question was not answered.
-        if self.updates.ask_quit && !self.updates.updating() && self.extraction.is_none() {
+        if self.updates.ask_quit && !self.updates.building() && self.extraction.is_none() && !self.app.importing() && !self.mods.is_installing() {
             self.updates.ask_quit = false;
             self.updates.quit_leave = false;
             self.want_quit = false;
         }
         if self.updates.ask_quit {
-            // The same question for an extraction, when no update is running.
+            // The same question for an extraction or a mod's install, when no update is running.
             let updating = self.updates.updating();
+            let changing = self.updates.change.running();
             let (title, staying) = if updating {
                 ("Close during an update?", "Keep Updating")
-            } else {
+            } else if changing {
+                ("Close while the game is built?", "Keep Building")
+            } else if self.extraction.is_some() {
                 ("Close during an extraction?", "Keep Extracting")
+            } else if self.app.importing() {
+                ("Close during an import?", "Keep Importing")
+            } else {
+                ("Close during an install?", "Keep Installing")
             };
             let lines = if updating {
                 [
@@ -379,11 +555,35 @@ impl State {
                     String::new(),
                     String::new(),
                 ]
-            } else {
+            } else if changing {
+                [
+                    "The game is being built for another version.".to_string(),
+                    "If you close the launcher now it stops, and the game's program".to_string(),
+                    "stays as it was. Changing again goes on from what was built.".to_string(),
+                    String::new(),
+                    String::new(),
+                ]
+            } else if self.extraction.is_some() {
                 [
                     "The game is being extracted from your disc image.".to_string(),
                     "If you close the launcher now it stops, and what it".to_string(),
                     "extracted so far is cleared away.".to_string(),
+                    String::new(),
+                    String::new(),
+                ]
+            } else if self.app.importing() {
+                [
+                    "A game bundle is being imported.".to_string(),
+                    "If you close the app now it stops, and what it".to_string(),
+                    "unpacked so far is cleared away.".to_string(),
+                    String::new(),
+                    String::new(),
+                ]
+            } else {
+                [
+                    "A mod is being installed.".to_string(),
+                    "If you close the launcher now it stops, and what was".to_string(),
+                    "downloaded so far is cleared away.".to_string(),
                     String::new(),
                     String::new(),
                 ]
@@ -418,8 +618,11 @@ impl State {
                 if let Some(job) = self.extraction.take() {
                     let _ = job.stop_and_wait(std::time::Duration::from_secs(10));
                 }
+                self.stop_import_and_wait(std::time::Duration::from_secs(10));
+                self.stop_install_and_wait(std::time::Duration::from_secs(5));
             }
         }
+        self.draw_change_question(ctx, cx);
         if let (Some(at), Status::Done(done)) = (self.updates.restart_at, &self.updates.status) {
             let left = (at - cx.time).ceil().clamp(0.0, RESTART_SECONDS) as u32;
             let lines = [format!("{} is installed.", done.label), format!("Restarting in {left} s"), String::new(), String::new()];
@@ -439,7 +642,7 @@ impl State {
 
     /// A question over the screen has the keys.
     pub(crate) fn update_question_up(&self) -> bool {
-        self.updates.ask_quit || (self.updates.restart_at.is_some() && matches!(self.updates.status, Status::Done(_)))
+        self.updates.ask_quit || self.change_question_up() || (self.updates.restart_at.is_some() && matches!(self.updates.status, Status::Done(_)))
     }
 }
 
@@ -469,5 +672,24 @@ mod tests {
         assert_eq!(ago_words(190), "3 min ago");
         assert_eq!(ago_words(7300), "2 h ago");
         assert_eq!(ago_words(200_000), "2 days ago");
+    }
+
+    #[test]
+    fn a_copy_the_setup_program_made_is_offered_updates_and_one_from_nowhere_is_not() {
+        let dir = std::env::temp_dir().join(format!("sb4-updates-screen-{}", std::process::id()));
+        let mut state = State::new(dir.join("settings.toml"));
+        let line = |state: &State, act: Act| {
+            let (acts, items) = state.updates_menu();
+            items[acts.iter().position(|a| *a == act).unwrap()].enabled
+        };
+        assert!(crate::updates::pretend(&mut state.updates, "copy"));
+        assert_eq!(state.updates_headline(), "v9.0.0 is available");
+        assert!(line(&state, Act::Check) && line(&state, Act::Install));
+        // What an update builds can be chosen there too: the setup program is told the choices.
+        assert!(line(&state, Act::HdPack) && line(&state, Act::Dlss));
+        assert!(crate::updates::pretend(&mut state.updates, "notcheckout"));
+        assert_eq!(state.updates_headline(), "Can't update this copy");
+        assert!(!line(&state, Act::Check) && !line(&state, Act::Install));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

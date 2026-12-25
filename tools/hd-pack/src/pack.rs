@@ -18,7 +18,7 @@ use std::time::Instant;
 const STAMP: &str = sb4_hd::BUILD_NOTE;
 
 /// Lists how each copy in a pack folder came to be made (see [`Made`]).
-pub const MADE: &str = "made.txt";
+pub const MADE: &str = sb4_hd::manage::MADE_NOTE;
 
 /// How copies are made, beyond the models and the fidelity thresholds the stamp names: raised
 /// when that changes, so a pack built the old way starts over. (The layout the game reads is
@@ -380,19 +380,23 @@ pub fn hd_levels(f: &Found, level0: &Rgba, up: &Upscaler, how: upscale::Make) ->
     } else {
         Vec::new()
     };
+    // (An intensity texture's levels each the plain mean of the one above: see `down2_plain`. Its
+    // copies made by recipe 8 before this was so keep a little more of their brightness further
+    // down, and are not made again for it.)
+    let half: fn(&Rgba) -> Rgba = if kind.intensity { down2_plain } else { down2 };
     let mut levels = vec![top];
-    levels.push(down2(&levels[0]));
+    levels.push(half(&levels[0]));
     let mut box_filtered = level0.clone();
     for j in 0..t.levels {
         let next = if j == 0 {
             level0.clone()
         } else {
-            box_filtered = down2(&box_filtered);
+            box_filtered = half(&box_filtered);
             let own = upscale::decode_level(t, j);
             if fidelity::mean_difference(&box_filtered, &own) > ARBITRARY_MIP {
                 own
             } else {
-                down2(levels.last().unwrap())
+                half(levels.last().unwrap())
             }
         };
         levels.push(next);
@@ -449,6 +453,19 @@ pub fn left_out_marker(pack: &Path, key: u64) -> PathBuf {
     pack.join(format!("{key:016x}.original"))
 }
 
+/// The textures of `found` that a build into `pack` makes a copy for (or a note that it is left
+/// as it is): those with neither, of which `needs_file` is true (a texture of one colour is
+/// left without either, and is not counted). How many, and how many texels they have.
+pub fn lacking(found: &[Found], pack: &Path, needs_file: &dyn Fn(&Found) -> bool) -> (usize, u64) {
+    let mut count = 0;
+    let mut texels = 0u64;
+    for f in found.iter().filter(|f| !done(pack, f.key) && needs_file(f)) {
+        count += 1;
+        texels += f.texture.width as u64 * f.texture.height as u64;
+    }
+    (count, texels)
+}
+
 /// Whether an earlier build for this model and layout already dealt with the texture.
 pub fn done(pack: &Path, key: u64) -> bool {
     file_for(pack, key).is_file() || left_out_marker(pack, key).is_file()
@@ -483,79 +500,22 @@ pub fn place(pack: &Path, stamp: &str) -> PathBuf {
     if sb4_hd::is_complete(pack) && built != stamp && !carries_over(&built, stamp) { sb4_hd::sibling(pack, "next") } else { pack.to_path_buf() }
 }
 
-/// Where the finished pack is moved to while the new one takes its place.
-fn old_dir(pack: &Path) -> PathBuf {
-    sb4_hd::sibling(pack, "old")
-}
-
 /// Puts a finished `<pack>.next` in the place of `pack`, and finishes or repairs what a build
-/// that was killed in the middle of that left. Returns what is in the way when the new pack must
-/// wait: a running game or launcher with a file of the old one open refuses the rename, and the
-/// next build tries again before anything else, without making anything again.
-/// The steps are: `pack` becomes `<pack>.old`, `<pack>.next` becomes `pack`, `<pack>.old` is
-/// deleted. Cut off after the first, `pack` is missing and the old pack and the finished new one
-/// are both there: this puts the new one in place. Cut off after the second, `pack` is the new
-/// one and the old one is deleted. The old pack is not deleted before the new one is in place.
-pub fn settle(pack: &Path) -> Result<Option<String>, String> {
-    settle_with(pack, &|from, to| std::fs::rename(from, to))
-}
-
-fn settle_with(pack: &Path, rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<Option<String>, String> {
-    let (next, old) = (sb4_hd::sibling(pack, "next"), old_dir(pack));
-    let next_done = sb4_hd::is_complete(&next);
-    if !pack.exists() && old.exists() && !next_done {
-        rename(&old, pack).map_err(|e| format!("{}: {e}", old.display()))?;
-    }
-    if next_done {
-        return swap_with(pack, rename);
-    }
-    if pack.exists() && old.exists() {
-        // What is left of the old pack after a swap.
-        if let Err(e) = std::fs::remove_dir_all(&old) {
-            eprintln!("[hd-pack] could not delete {}: {e}; the next build will", old.display());
-        }
-    }
-    Ok(None)
-}
-
-fn swap_with(pack: &Path, rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<Option<String>, String> {
-    let (next, old) = (sb4_hd::sibling(pack, "next"), old_dir(pack));
-    let waiting = |why: &dyn std::fmt::Display| {
-        Ok(Some(format!(
-            "the new HD texture pack is finished in {} but cannot take the place of {} yet ({why}); close the game and the launcher and build again, \
-             which puts it in place without making anything again",
-            next.display(),
-            pack.display()
-        )))
-    };
-    if pack.exists() {
-        // Whatever is at `.old` while `pack` is there is left over from before.
-        if old.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&old) {
-                return waiting(&e);
-            }
-        }
-        if let Err(e) = rename(pack, &old) {
-            return waiting(&e);
-        }
-    }
-    if let Err(e) = rename(&next, pack) {
-        // The old one back; if that fails too, the next build finds it at `.old` and puts the new one in place.
-        let _ = rename(&old, pack);
-        return waiting(&e);
-    }
-    if old.exists() {
-        if let Err(e) = std::fs::remove_dir_all(&old) {
-            eprintln!("[hd-pack] could not delete {}: {e}; the next build will", old.display());
-        }
-    }
-    Ok(None)
-}
+/// that was killed in the middle of that left (see `sb4_hd::manage::settle`, which the launcher
+/// uses too).
+pub use sb4_hd::manage::settle;
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("dds.tmp");
     // On a full disk, say: what was written of it would only take up more of it.
-    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
+    // And on the drive before it has its name: a build gone on with after a power cut takes a copy that
+    // is there for made, and would keep an empty one for good.
+    let write = || {
+        let mut file = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()
+    };
+    write().and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }
@@ -575,7 +535,8 @@ fn prepare(pack: &Path, stamp: &str) -> Result<(), String> {
         let mut removed = 0;
         for entry in std::fs::read_dir(pack).map_err(|e| e.to_string())?.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.ends_with(".dds") || name.ends_with(".dds.tmp") || name.ends_with(".original") || name == sb4_hd::MANIFEST || name == MADE {
+            // (What the player keeps in the folder stays. The note of the build under way is its own.)
+            if entry.file_type().is_ok_and(|kind| kind.is_file()) && sb4_hd::manage::is_builders(&name) && name != sb4_hd::manage::ADDING_NOTE && name != STAMP {
                 std::fs::remove_file(entry.path()).map_err(|e| format!("{name}: {e}"))?;
                 removed += 1;
             }
@@ -639,6 +600,8 @@ struct Progress {
     summary: Summary,
     made_log: std::fs::File,
     texels_done: u64,
+    /// Textures finished in this run.
+    textures_done: usize,
     last_report: Instant,
 }
 
@@ -764,11 +727,150 @@ pub fn built_version(pack: &Path) -> Option<u32> {
     text.lines().find_map(|l| l.strip_prefix("version = ")?.trim().parse().ok())
 }
 
-/// Builds the pack in `pack` for every texture in `found`.
-pub fn build(found: &[Found], up: &Upscaler, pack: &Path, models: &Set) -> Result<Summary, String> {
+/// The version a build is for: the game ID of the files the textures were read from, and whether
+/// `found` is all of their textures (a build cut short with `--limit` or `--only` makes the
+/// pack no more complete for the version than it was).
+#[derive(Clone, Copy)]
+pub struct For<'a> {
+    pub game_id: Option<&'a str>,
+    pub whole: bool,
+}
+
+/// Whether a build that added to the pack was cut off before all it does was done.
+pub fn being_added_to(pack: &Path) -> bool {
+    pack.join(sb4_hd::manage::ADDING_NOTE).exists()
+}
+
+/// How many textures the pack holds a copy of, of this version's files or another's, counted from the
+/// folder: a copy is a texture's own when it is one of `found` or `made.txt` names it (the others are
+/// the copies for painted mip levels). A pack without that list has all its copies counted but the
+/// painted ones that `found` knows of.
+fn textures_in(pack: &Path, found: &[Found]) -> usize {
+    let own: std::collections::HashSet<u64> = found.iter().map(|f| f.key).collect();
+    let made = read_made(pack);
+    let painted: std::collections::HashSet<u64> = if made.is_empty() { found.iter().flat_map(Found::painted_keys).collect() } else { Default::default() };
+    let Ok(entries) = std::fs::read_dir(pack) else { return 0 };
+    let key_of = |name: &str| name.strip_suffix(".dds").filter(|stem| stem.len() == 16).and_then(|stem| u64::from_str_radix(stem, 16).ok());
+    entries
+        .flatten()
+        .filter_map(|entry| key_of(&entry.file_name().to_string_lossy()))
+        .filter(|key| own.contains(key) || made.contains_key(key) || (made.is_empty() && !painted.contains(key)))
+        .count()
+}
+
+/// The manifest for the pack as it is now, after a build from the textures in `found`: the
+/// versions it was made for before stay.
+fn manifest_after(pack: &Path, models: &Set, found: &[Found], version: For) -> sb4_hd::Manifest {
+    let earlier = sb4_hd::Manifest::parse(&std::fs::read_to_string(pack.join(sb4_hd::MANIFEST)).unwrap_or_default());
+    let textures = textures_in(pack, found);
+    let mut manifest = sb4_hd::Manifest { version: sb4_hd::PACK_VERSION, model: models.label(), textures, versions: Vec::new() };
+    match (earlier, version.game_id, version.whole) {
+        // A pack that did not say which versions it was made for was made for the first.
+        (Some(earlier), Some(id), true) => manifest.versions = earlier.with_version(id).versions,
+        (Some(earlier), _, _) => manifest.versions = earlier.versions,
+        (None, Some(id), true) => manifest.versions = vec![id.to_string()],
+        (None, _, _) => {}
+    }
+    manifest
+}
+
+/// The finished pack a pack built beside it (`<pack>.next`) is to take the place of, when it was
+/// built the way this build builds. What it holds of textures the new one has not been made
+/// for (those of another version's files, which this build did not read) is copied into the
+/// new one, so that making the pack again from one version's files never takes the others'
+/// copies out of it. Returns how many textures were carried and the versions the old pack was
+/// made for. A pack built another way is not carried over: its copies are not this recipe's.
+fn carry_over_other_versions(next: &Path, stamp: &str) -> Result<(usize, Vec<String>), String> {
+    let name = next.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let Some(base) = name.strip_suffix(".next") else { return Ok((0, Vec::new())) };
+    let old = next.with_file_name(base);
+    let Some(manifest) = sb4_hd::read_manifest(&old) else { return Ok((0, Vec::new())) };
+    let built = std::fs::read_to_string(old.join(STAMP)).unwrap_or_default();
+    if built != stamp && !carries_over(&built, stamp) {
+        return Ok((0, Vec::new()));
+    }
+    let made_old = read_made(&old);
+    let (mut textures, mut copied) = (0, 0usize);
+    let mut keys = Vec::new();
+    for entry in std::fs::read_dir(&old).map_err(|e| format!("{}: {e}", old.display()))?.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = file.strip_suffix(".dds").or_else(|| file.strip_suffix(".original")) else { continue };
+        let Ok(key) = u64::from_str_radix(stem, 16) else { continue };
+        if stem.len() != 16 || next.join(&file).exists() {
+            continue;
+        }
+        // (Nor one this build has decided the other way: a copy it left out, by a mark that says
+        // the original stays, gets no old copy beside the mark, and a copy it made no old mark.)
+        let other = if file.ends_with(".dds") { format!("{stem}.original") } else { format!("{stem}.dds") };
+        if next.join(&other).exists() {
+            continue;
+        }
+        std::fs::copy(entry.path(), next.join(format!("{file}.tmp"))).and_then(|_| std::fs::rename(next.join(format!("{file}.tmp")), next.join(&file))).map_err(|e| format!("{file}: {e} ({} -> {})", entry.path().display(), next.display()))?;
+        copied += 1;
+        if file.ends_with(".dds") && (made_old.contains_key(&key) || made_old.is_empty()) {
+            textures += 1;
+        }
+        // (And the maps of its surface, for the path tracer: this build makes those of its own
+        // version's textures alone.)
+        for map in [sb4_hd::materials::normal_file(&old, key), sb4_hd::materials::material_file(&old, key)] {
+            if let Some(name) = map.file_name().filter(|_| file.ends_with(".dds") && map.is_file()) {
+                let (tmp, to) = (next.join(format!("{}.tmp", name.to_string_lossy())), next.join(name));
+                std::fs::copy(&map, &tmp).and_then(|_| std::fs::rename(&tmp, &to)).map_err(|e| format!("{}: {e}", to.display()))?;
+            }
+        }
+        keys.push(key);
+    }
+    // What the list of the maps says of the textures carried, for the maps made after this
+    // build to be added to (those of another recipe are made again whole, see `maps::build`).
+    if let Some((recipe, entries)) = sb4_hd::materials::read(&old).filter(|_| copied > 0 && sb4_hd::materials::read(next).is_none()) {
+        let carried: Vec<_> = entries.into_iter().filter(|e| keys.contains(&e.key)).collect();
+        if !carried.is_empty() {
+            sb4_hd::materials::write(next, recipe, &carried).map_err(|e| format!("{}: {e}", next.join(sb4_hd::materials::INDEX).display()))?;
+        }
+    }
+    if copied > 0 {
+        use std::io::Write;
+        // How each was made, for the groups (see [`group_of`]): the old pack's lines for the keys carried.
+        let lines: String = std::fs::read_to_string(old.join(MADE))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.split_whitespace().next().and_then(|k| u64::from_str_radix(k, 16).ok()).is_some_and(|k| keys.contains(&k)))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let mut made = std::fs::OpenOptions::new().create(true).append(true).open(next.join(MADE)).map_err(|e| e.to_string())?;
+        made.write_all(lines.as_bytes()).map_err(|e| e.to_string())?;
+        eprintln!("[hd-pack] {textures} textures of other versions' files are kept in the new pack ({copied} files)");
+    }
+    Ok((textures, manifest.made_for()))
+}
+
+/// Notes in a finished pack's manifest that it is made for the version `version` too, when the
+/// build was of all of that version's textures. For a pack that is up to date already.
+pub fn record_version(pack: &Path, version: For) -> Result<(), String> {
+    let (Some(id), true) = (version.game_id, version.whole) else { return Ok(()) };
+    let Some(manifest) = sb4_hd::read_manifest(pack) else { return Ok(()) };
+    if manifest.versions.iter().any(|v| v == id) {
+        return Ok(());
+    }
+    let manifest = manifest.with_version(id);
+    write_atomically_text(&pack.join(sb4_hd::MANIFEST), &manifest.to_text())
+}
+
+fn write_atomically_text(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+/// Builds the pack in `pack` for every texture in `found`, of the version `version`.
+pub fn build(found: &[Found], up: &Upscaler, pack: &Path, models: &Set, version: For) -> Result<Summary, String> {
     let stamp = stamp(models);
     // (A folder built the same way keeps its manifest while more is made in it: one broken off
-    // is shown all the same.)
+    // is shown all the same. The note says that it is not all done, whatever is there.)
+    let adding = pack.join(sb4_hd::manage::ADDING_NOTE);
+    std::fs::create_dir_all(pack).and_then(|()| std::fs::write(&adding, "A build of the HD texture pack is adding to this folder, or was cut off as it did.\n")).map_err(|e| format!("{}: {e}", adding.display()))?;
     prepare(pack, &stamp)?;
 
     // How many of the textures are in each group (see `group_of`).
@@ -784,6 +886,7 @@ pub fn build(found: &[Found], up: &Upscaler, pack: &Path, models: &Set) -> Resul
     // whose painted copies are missing (a recipe 7 pack's), for which only those are made.
     let mut todo = Vec::new();
     let mut painted_only = std::collections::HashSet::new();
+    // (What the folder holds of other versions' textures is not touched: only `found` is looked at.)
     for f in found {
         if file_for(pack, f.key).is_file() {
             if painted_missing(f, pack) {
@@ -843,7 +946,7 @@ pub fn build(found: &[Found], up: &Upscaler, pack: &Path, models: &Set) -> Resul
     let made_log = std::fs::OpenOptions::new().create(true).append(true).open(&made_path).map_err(|e| format!("{}: {e}", made_path.display()))?;
     // Several textures are made at once: while one is on the graphics card, the others' work on
     // the processor (cleaning, the checks, the mip levels) goes on, and the card never waits for it.
-    let progress = Mutex::new(Progress { summary, made_log, texels_done: 0, last_report: Instant::now() });
+    let progress = Mutex::new(Progress { summary, made_log, texels_done: 0, textures_done: 0, last_report: Instant::now() });
     let next = AtomicUsize::new(0);
     let room = Room::new(TEXELS_AT_ONCE);
     let stop = AtomicBool::new(false);
@@ -851,6 +954,8 @@ pub fn build(found: &[Found], up: &Upscaler, pack: &Path, models: &Set) -> Resul
     std::thread::scope(|scope| {
         for _ in 0..MAKERS {
             scope.spawn(|| {
+                // (One that ends in a panic, the graphics card gone or out of memory, stops the other.)
+                let _stop = StopOnPanic(&stop);
                 let sender = sender.clone();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -868,12 +973,17 @@ pub fn build(found: &[Found], up: &Upscaler, pack: &Path, models: &Set) -> Resul
                     let result = make_one(f, up, &asked, &made_before, &painted_only, pack, &sender, &progress);
                     let mut progress = progress.lock().unwrap();
                     progress.texels_done += texels;
+                    progress.textures_done += 1;
                     if progress.last_report.elapsed().as_secs_f64() >= 5.0 || progress.texels_done == total_texels {
                         progress.last_report = Instant::now();
                         let elapsed = started.elapsed().as_secs_f64();
                         let left = elapsed * (total_texels - progress.texels_done) as f64 / progress.texels_done.max(1) as f64;
+                        // Said for the launcher's bar too: the textures done of all there are, the earlier
+                        // run's included, in a file beside the pack.
+                        let (done, of) = (found.len() - todo.len() + progress.textures_done, found.len());
+                        sb4_hd::manage::write_progress(pack, sb4_hd::manage::Progress { done, of });
                         eprintln!(
-                            "[hd-pack] {:.1}/{:.1} M texels, {} so far, about {} left",
+                            "[hd-pack] {done}/{of} textures, {:.1}/{:.1} M texels, {} so far, about {} left",
                             progress.texels_done as f64 / 1e6,
                             total_texels as f64 / 1e6,
                             minutes(elapsed),
@@ -912,14 +1022,29 @@ pub fn build(found: &[Found], up: &Upscaler, pack: &Path, models: &Set) -> Resul
     if let Some(e) = failure.lock().unwrap().clone() {
         return Err(e);
     }
-    let manifest = sb4_hd::Manifest {
-        version: sb4_hd::PACK_VERSION,
-        model: models.label(),
-        // (Counted from the folder: making a group alike can leave one of it without a copy.)
-        textures: found.iter().filter(|f| file_for(pack, f.key).is_file()).count(),
-    };
-    std::fs::write(pack.join(sb4_hd::MANIFEST), manifest.to_text()).map_err(|e| e.to_string())?;
+    // (Counted from the folder: making a group alike can leave one of it without a copy.)
+    let mut manifest = manifest_after(pack, models, found, version);
+    let (carried, versions) = carry_over_other_versions(pack, &stamp)?;
+    manifest.textures += carried;
+    for id in versions {
+        if !manifest.versions.contains(&id) {
+            manifest.versions.insert(0, id);
+        }
+    }
+    write_atomically_text(&pack.join(sb4_hd::MANIFEST), &manifest.to_text())?;
+    std::fs::remove_file(&adding).map_err(|e| format!("{}: {e}", adding.display()))?;
     Ok(summary)
+}
+
+/// Sets the flag when the thread that holds this ends in a panic.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Makes again, the group's gentlest way, the copies of a group (see [`group_of`]) that came out
@@ -1087,6 +1212,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&pack);
     }
 
+    /// The launcher says what is there and what a build takes from its own copy of these.
+    #[test]
+    fn the_launcher_knows_the_recipe_and_the_models_it_downloads() {
+        assert_eq!(RECIPE, sb4_hd::manage::PACK_RECIPE, "raise sb4_hd::manage::PACK_RECIPE with RECIPE");
+        for id in [crate::models::DEFAULT, crate::models::DEFAULT_DRAWN, crate::models::DEFAULT_ALPHA, crate::models::DEFAULT_AGREEING] {
+            let model = crate::models::find(id).unwrap();
+            assert!(sb4_hd::manage::MODELS.iter().any(|(file, _)| *file == model.file), "sb4_hd::manage::MODELS lacks {}", model.file);
+        }
+        assert_eq!(sb4_hd::manage::MODELS.len(), 4);
+    }
+
     /// What decides how a copy comes out and is not written into a pack's `build.txt`: a
     /// change to any of it reaches a finished pack only with a new recipe.
     #[test]
@@ -1143,7 +1279,7 @@ mod tests {
         std::fs::write(dir.join(STAMP), stamp).unwrap();
         std::fs::write(dir.join("0000000000000001.dds"), stamp).unwrap();
         if finished {
-            std::fs::write(dir.join(sb4_hd::MANIFEST), sb4_hd::Manifest { version: sb4_hd::PACK_VERSION, model: stamp.into(), textures: 1 }.to_text()).unwrap();
+            std::fs::write(dir.join(sb4_hd::MANIFEST), sb4_hd::Manifest { version: sb4_hd::PACK_VERSION, model: stamp.into(), textures: 1, versions: Vec::new() }.to_text()).unwrap();
         }
     }
 
@@ -1198,11 +1334,11 @@ mod tests {
 
         // A rename refused (a game has a file of the old pack open): both stay, the new one finished.
         pack_of(&next, "C", true);
-        let said = settle_with(&pack, &|from, to| if to.ends_with("pack.old") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::rename(from, to) }).unwrap().unwrap();
+        let said = sb4_hd::manage::settle_with(&pack, &|from, to| if to.ends_with("pack.old") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::rename(from, to) }).unwrap().unwrap();
         assert!(said.contains("pack.next") && said.contains("without making anything again"), "{said}");
         assert!(is(&pack).as_deref() == Some("B") && sb4_hd::is_complete(&pack) && sb4_hd::is_complete(&next) && !old.exists());
         // The second rename refused after the first: the old pack goes back.
-        let said = settle_with(&pack, &|from, to| if from.ends_with("pack.next") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::rename(from, to) }).unwrap();
+        let said = sb4_hd::manage::settle_with(&pack, &|from, to| if from.ends_with("pack.next") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::rename(from, to) }).unwrap();
         assert!(said.is_some() && is(&pack).as_deref() == Some("B") && sb4_hd::is_complete(&next) && !old.exists());
         // The next build does it first thing.
         assert_eq!(settle(&pack).unwrap(), None);
@@ -1286,6 +1422,107 @@ mod tests {
         }
     }
 
+    /// A file of the pack: a copy (`dds`) or the note that a texture is left as it is.
+    fn put(dir: &Path, key: u64, extension: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(format!("{key:016x}.{extension}")), extension).unwrap();
+    }
+
+    fn manifest_in(dir: &Path) -> sb4_hd::Manifest {
+        sb4_hd::Manifest::parse(&std::fs::read_to_string(dir.join(sb4_hd::MANIFEST)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_build_from_another_versions_files_adds_to_the_pack_and_the_manifest_says_so() {
+        let (root, pack) = hd_folder("versions");
+        // A pack of today (no `versions` line): 3 textures, made from the first version's files.
+        let stamp = stamp(&models());
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join(STAMP), &stamp).unwrap();
+        for key in [1, 2, 3] {
+            put(&pack, key, "dds");
+        }
+        std::fs::write(pack.join(sb4_hd::MANIFEST), sb4_hd::Manifest { version: sb4_hd::PACK_VERSION, model: models().label(), textures: 3, versions: Vec::new() }.to_text()).unwrap();
+        // Another version's files hold texture 3 (there already) and 7 and 8 (its own, made now).
+        let found = vec![found(3, "Shared"), found(7, "Own7"), found(8, "Own8")];
+        prepare(&pack, &stamp).unwrap();
+        assert_eq!(is(&pack).as_deref(), Some(stamp.as_str()), "built the same way: kept");
+        assert!([1u64, 2, 3].iter().all(|k| pack.join(format!("{k:016x}.dds")).is_file()), "nothing is cleared for being another version's");
+        put(&pack, 7, "dds");
+        put(&pack, 8, "dds");
+        let europe = For { game_id: Some("SB4P01"), whole: true };
+        let manifest = manifest_after(&pack, &models(), &found, europe);
+        assert_eq!(manifest.textures, 5, "the 3 it had and the 2 made: not just this version's 3");
+        assert_eq!(manifest.versions, ["SB4E01", "SB4P01"], "a pack that did not say was made for the first version");
+        assert!(manifest.is_made_for("SB4E01") && manifest.is_made_for("SB4P01") && !manifest.is_made_for("SB4J01"));
+        // A build cut short (`--limit`) does not claim the version.
+        let limited = manifest_after(&pack, &models(), &found, For { game_id: Some("SB4P01"), whole: false });
+        assert_eq!((limited.versions.is_empty(), limited.made_for()), (true, vec!["SB4E01".to_string()]), "still as it was said");
+        // With the list of how each was made, a copy neither in it nor of these files is one for painted
+        // levels; and a copy made again is still one.
+        put(&pack, 50, "dds");
+        std::fs::write(pack.join("0000000000000003.n.dds"), b"x").unwrap();
+        std::fs::write(pack.join(MADE), "0000000000000001 Network Network\n0000000000000002 Network Network\n0000000000000007 Network Network\n0000000000000007 Gentle Network\n").unwrap();
+        assert_eq!(manifest_after(&pack, &models(), &found, europe).textures, 5);
+        // An up to date pack notes the version without being made again.
+        record_version(&pack, europe).unwrap();
+        assert_eq!(manifest_in(&pack).versions, ["SB4E01", "SB4P01"]);
+        assert_eq!(manifest_in(&pack).textures, 3, "(only the version is written)");
+        record_version(&pack, For { game_id: Some("SB4J01"), whole: false }).unwrap();
+        assert_eq!(manifest_in(&pack).versions, ["SB4E01", "SB4P01"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pack_made_beside_the_finished_one_keeps_what_the_other_versions_copies_were() {
+        let (root, pack) = hd_folder("keeps-versions");
+        let stamp = stamp(&models());
+        let next = sb4_hd::sibling(&pack, "next");
+        // The finished pack holds texture 1 and 2 of Europe's and America's files, 40 of America's alone; one left as it is.
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join(STAMP), &stamp).unwrap();
+        for key in [1, 2, 40] {
+            put(&pack, key, "dds");
+        }
+        put(&pack, 41, "original");
+        std::fs::write(pack.join(MADE), "0000000000000001 Network Network\n0000000000000002 Network Network\n0000000000000028 Gentle Network\n0000000000000029 Same Network\n").unwrap();
+        std::fs::write(pack.join(sb4_hd::MANIFEST), sb4_hd::Manifest { version: sb4_hd::PACK_VERSION, model: "m".into(), textures: 3, versions: vec!["SB4E01".into()] }.to_text()).unwrap();
+        // The new one, made from Europe's files, has 1 and 2 (and 9 of its own).
+        for key in [1, 2, 9] {
+            put(&next, key, "dds");
+        }
+        std::fs::write(next.join(STAMP), &stamp).unwrap();
+        std::fs::write(next.join(MADE), "0000000000000009 Network Network\n").unwrap();
+        let (carried, versions) = carry_over_other_versions(&next, &stamp).unwrap();
+        assert_eq!((carried, versions), (1, vec!["SB4E01".to_string()]), "40 is carried, and the note on 41");
+        assert!(next.join(format!("{:016x}.dds", 40)).is_file() && next.join(format!("{:016x}.original", 41)).is_file());
+        assert_eq!(std::fs::read(next.join(format!("{:016x}.dds", 1))).unwrap(), b"dds", "what the new pack made is not written over");
+        assert!(pack.join(format!("{:016x}.dds", 40)).is_file(), "the pack in use is not touched");
+        let made = std::fs::read_to_string(next.join(MADE)).unwrap();
+        assert!(made.contains("0000000000000028 Gentle") && made.contains("0000000000000029 Same") && made.contains("0000000000000009 Network"), "{made}");
+        // A pack built another way is not carried over: its copies are not this recipe's.
+        let (_, other) = hd_folder("keeps-versions-other");
+        let other_next = sb4_hd::sibling(&other, "next");
+        pack_of(&other, "another recipe", true);
+        std::fs::create_dir_all(&other_next).unwrap();
+        assert_eq!(carry_over_other_versions(&other_next, &stamp).unwrap().0, 0);
+        assert!(!other_next.join("0000000000000001.dds").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_a_pack_lacks_of_a_version_is_counted_apart_from_what_is_left_out() {
+        let (root, pack) = hd_folder("lacking");
+        put(&pack, 1, "dds");
+        put(&pack, 2, "original");
+        let found = vec![found(1, "A"), found(2, "B"), found(3, "C"), found(4, "OneColour")];
+        // 3 and 4 have neither; 4 is of one colour, which is left without either.
+        assert_eq!(lacking(&found, &pack, &|f| f.key != 4), (1, 32 * 32));
+        assert_eq!(lacking(&found, &pack, &|_| true), (2, 2 * 32 * 32));
+        assert_eq!(lacking(&found, &root.join("none"), &|f| f.key != 4), (3, 3 * 32 * 32));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_pack_built_another_way_starts_over() {
         let pack = std::env::temp_dir().join(format!("sb4-hd-pack-over-{}", std::process::id()));
@@ -1329,7 +1566,7 @@ mod tests {
         for name in ["0000000000000001.dds", MADE] {
             std::fs::write(pack.join(name), b"x").unwrap();
         }
-        let manifest = sb4_hd::Manifest { version: sb4_hd::PACK_VERSION, model: "pbrify-v4".into(), textures: 1 };
+        let manifest = sb4_hd::Manifest { version: sb4_hd::PACK_VERSION, model: "pbrify-v4".into(), textures: 1, versions: Vec::new() };
         std::fs::write(pack.join(sb4_hd::MANIFEST), manifest.to_text()).unwrap();
         assert!(sb4_hd::is_complete(&pack));
         std::fs::write(pack.join(STAMP), &seven).unwrap();

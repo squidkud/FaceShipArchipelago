@@ -11,6 +11,7 @@
 
 use crate::analysis::{Analysis, Function};
 use crate::config::Config;
+use crate::region::RegionMap;
 use sb4_ppc::{Ins, Op, spr};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -26,11 +27,13 @@ pub struct Options {
     pub runtime_path: String,
     /// Per-game adjustments: hooks, calls that never return, idle loops.
     pub config: Config,
+    /// How this version's addresses lie to the American one's, which functions are named by.
+    pub region: RegionMap,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { parts: 96, runtime_path: "../../../crates/runtime".into(), config: Config::default() }
+        Options { parts: 96, runtime_path: "../../../crates/runtime".into(), config: Config::default(), region: RegionMap::default() }
     }
 }
 
@@ -50,11 +53,15 @@ pub struct GenStats {
     pub hooked: usize,
 }
 
+/// The most functions the runtime keeps a bit for (`sb4_runtime::MOST_FUNCTIONS`).
+const MOST_FUNCTIONS: usize = 1 << 16;
+
 macro_rules! w {
     ($out:expr, $($arg:tt)*) => { write!($out, $($arg)*).unwrap() };
 }
 
-/// Name of the generated function for a guest address.
+/// Name of the generated function for an address of the American version (see
+/// [`RegionMap::function_name`] for another's).
 pub fn fn_name(addr: u32) -> String {
     format!("fn_{addr:08x}")
 }
@@ -62,6 +69,7 @@ pub fn fn_name(addr: u32) -> String {
 struct FnGen<'a> {
     analysis: &'a Analysis,
     config: &'a Config,
+    region: &'a RegionMap,
     /// Runtime hooks this crate routes to.
     hooks_used: &'a mut BTreeSet<String>,
     /// Block start address → `bb` value.
@@ -89,7 +97,7 @@ impl FnGen<'_> {
             format!("{poll}bb = {bb}; continue;")
         } else if self.analysis.entries.contains_key(&target) {
             self.callees.insert(target);
-            format!("{}(c); return;", fn_name(target))
+            format!("{}(c); return;", self.region.function_name(target))
         } else {
             self.stats.unknown_targets += 1;
             format!("c.call_indirect({target:#x}); return;")
@@ -103,7 +111,7 @@ impl FnGen<'_> {
             format!("c.lr = {ret:#x};")
         } else if self.analysis.entries.contains_key(&target) {
             self.callees.insert(target);
-            format!("c.lr = {ret:#x}; {}(c);", fn_name(target))
+            format!("c.lr = {ret:#x}; {}(c);", self.region.function_name(target))
         } else {
             self.stats.unknown_targets += 1;
             format!("c.lr = {ret:#x}; c.call_indirect({target:#x});")
@@ -308,7 +316,10 @@ impl FnGen<'_> {
             Eciwx | Ecowx => self.unimplemented(out, ins, "external control"),
 
             // ---- cache --------------------------------------------------------------------
-            Dcbf | Dcbi | Dcbst | Dcbt | Dcbtst | Icbi => {}
+            Dcbf | Dcbi | Dcbst | Dcbt | Dcbtst => {}
+            // Code written over (by a mod that loads code as the game runs) is run from memory
+            // from then on: the runtime is told.
+            Icbi => w!(out, "c.icbi({ea_x});"),
             Dcbz | DcbzL => w!(out, "c.mem.zero_block({ea_x});"),
 
             // ---- integer loads ------------------------------------------------------------
@@ -573,7 +584,8 @@ impl FnGen<'_> {
         code
     }
 
-    fn function(&mut self, f: &Function, out: &mut String) {
+    /// `f`, the `number`th function of the table.
+    fn function(&mut self, f: &Function, number: usize, out: &mut String) {
         self.index = f.blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
         self.uses_blocks = false;
 
@@ -592,13 +604,21 @@ impl FnGen<'_> {
                 self.stats.instructions += 1;
             }
             if !ended {
-                let goto = self.goto(block.end, block.end);
-                w!(body, "\n            {goto}");
+                // Running on into the next block closes no loop: nothing polls there. (Every loop
+                // has a branch back, or to itself, and that one does.)
+                let on = match self.index.get(&block.end) {
+                    Some(&bb) => {
+                        self.uses_blocks = true;
+                        format!("bb = {bb}; continue;")
+                    }
+                    None => self.goto(block.end, block.end),
+                };
+                w!(body, "\n            {on}");
             }
             arms.push(body);
         }
 
-        let mut name = fn_name(f.entry);
+        let mut name = self.region.function_name(f.entry);
         if let Some(hook) = self.config.hooks.get(&f.entry) {
             // Callers reach the hook; the translated original stays available to it.
             w!(out, "\n#[unsafe(no_mangle)]\npub fn {name}(c: &mut Cpu) {{\n    hle_{hook}(c);\n}}\n");
@@ -607,6 +627,10 @@ impl FnGen<'_> {
             name = format!("orig_{name}");
         }
         w!(out, "\n#[unsafe(no_mangle)]\npub fn {name}(c: &mut Cpu) {{");
+        if !self.config.hooks.contains_key(&f.entry) {
+            // A function whose code a mod changed runs from memory (a hooked one stays the hook).
+            w!(out, "\n    if sb4_runtime::patched({number}) && sb4_runtime::interp_redirect(c, {:#x}) {{ return; }}", f.entry);
+        }
         if f.blocks.len() == 1 && !self.uses_blocks {
             // Straight-line function: no dispatch loop needed.
             out.push_str(&arms[0].replace("\n            ", "\n    "));
@@ -621,6 +645,26 @@ impl FnGen<'_> {
         }
     }
 }
+
+/// The end of the table crate's ranges, and the look-up in them. It is done as the game is
+/// compiled: an address with no counterpart stops that.
+const AT: &str = "\
+];
+
+/// Where what is at `address` of the American version is in this one.
+pub const fn at(address: u32) -> u32 {
+    let mut i = 0;
+    while i < RANGES.len() {
+        let (low, high, moved) = RANGES[i];
+        if low <= address && address < high {
+            return address.wrapping_add(moved);
+        }
+        i += 1;
+    }
+    panic!(\"this version of the game has no counterpart of that address\")
+}
+
+";
 
 const PART_HEADER: &str = "\
 //! Generated by `sb4 recompile`. Do not edit; regenerate instead.
@@ -651,6 +695,11 @@ fn part_name(i: usize) -> String {
 /// Generates the code crates and the function-table crate under `out_dir`.
 pub fn generate(analysis: &Analysis, entry_point: u32, out_dir: &Path, options: &Options) -> io::Result<GenStats> {
     let mut stats = GenStats { functions: analysis.functions.len(), ..GenStats::default() };
+    // (The runtime keeps one bit for each, `sb4_runtime::MOST_FUNCTIONS`.)
+    if analysis.functions.len() > MOST_FUNCTIONS {
+        return Err(io::Error::other(format!("{} functions, more than the runtime's {MOST_FUNCTIONS}", analysis.functions.len())));
+    }
+    let number: HashMap<u32, usize> = analysis.functions.iter().enumerate().map(|(i, f)| (f.entry, i)).collect();
 
     // Split functions (already in address order) into parts of roughly equal instruction count.
     let total: u64 = analysis.functions.iter().map(|f| f.instruction_count() as u64).sum();
@@ -682,13 +731,14 @@ pub fn generate(analysis: &Analysis, entry_point: u32, out_dir: &Path, options: 
             let mut generator = FnGen {
                 analysis,
                 config: &options.config,
+                region: &options.region,
                 hooks_used: &mut hooks_used,
                 index: HashMap::new(),
                 callees: &mut callees,
                 stats: &mut stats,
                 uses_blocks: false,
             };
-            generator.function(f, &mut body);
+            generator.function(f, number[&f.entry], &mut body);
         }
 
         let mut source = String::with_capacity(body.len() + 4096);
@@ -697,7 +747,7 @@ pub fn generate(analysis: &Analysis, entry_point: u32, out_dir: &Path, options: 
         if !external.is_empty() || !hooks_used.is_empty() {
             source.push_str("\nunsafe extern \"Rust\" {\n");
             for addr in external {
-                w!(source, "    safe fn {}(c: &mut Cpu);\n", fn_name(addr));
+                w!(source, "    safe fn {}(c: &mut Cpu);\n", options.region.function_name(addr));
             }
             for hook in &hooks_used {
                 w!(source, "    safe fn hle_{hook}(c: &mut Cpu);\n");
@@ -734,15 +784,58 @@ pub fn generate(analysis: &Analysis, entry_point: u32, out_dir: &Path, options: 
         "//! Generated by `sb4 recompile`. Do not edit; regenerate instead.\n\nuse sb4_runtime::GuestFn;\n\n",
     );
     w!(table, "/// Guest address of the program entry point.\npub const ENTRY_POINT: u32 = {entry_point:#x};\n\n");
+    w!(table, "/// The game ID of the version this was made from.\npub const GAME_ID: &str = {:?};\n\n", options.region.game);
+    w!(table, "/// From, up to and how much further on: where the American version's addresses are in this one.\nconst RANGES: &[(u32, u32, u32)] = &[\n");
+    for (low, high, moved) in options.region.ranges() {
+        w!(table, "    ({low:#x}, {high:#x}, {moved:#x}),\n");
+    }
+    table.push_str(AT);
     w!(
         table,
         "/// Every recompiled function with its guest address, in address order.\npub static FUNCTIONS: [(u32, GuestFn); {}] = [\n",
         analysis.functions.len()
     );
     for f in &analysis.functions {
-        w!(table, "    ({:#x}, sb4_code_{}::{}),\n", f.entry, part_name(owner[&f.entry]), fn_name(f.entry));
+        w!(table, "    ({:#x}, sb4_code_{}::{}),\n", f.entry, part_name(owner[&f.entry]), options.region.function_name(f.entry));
     }
     table.push_str("];\n");
+
+    // For the interpreter, which runs code a mod changed: where each function's code is, and
+    // the branches the recompiled code treats as more than branches.
+    let mut code: Vec<(u32, u32, usize)> = Vec::new();
+    for (i, f) in analysis.functions.iter().enumerate() {
+        // A hooked function is always the hook, however it is reached: never run from memory.
+        if options.config.hooks.contains_key(&f.entry) {
+            continue;
+        }
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for block in &f.blocks {
+            match ranges.last_mut() {
+                Some(last) if last.1 == block.start => last.1 = block.end,
+                _ => ranges.push((block.start, block.end)),
+            }
+        }
+        code.extend(ranges.into_iter().map(|(start, end)| (start, end, i)));
+    }
+    code.sort_unstable();
+    w!(
+        table,
+        "\n/// Where each function's code is: from, up to, and its place in `FUNCTIONS`, by where it starts.\n/// (Code may be more than one function's.)\npub static CODE: [(u32, u32, u32); {}] = [\n",
+        code.len()
+    );
+    for (start, end, i) in &code {
+        w!(table, "    ({start:#x}, {end:#x}, {i}),\n");
+    }
+    table.push_str("];\n");
+    let list = |table: &mut String, doc: &str, name: &str, set: &BTreeSet<u32>| {
+        w!(table, "\n/// {doc}\npub static {name}: [u32; {}] = [", set.len());
+        for addr in set {
+            w!(table, "{addr:#x}, ");
+        }
+        table.push_str("];\n");
+    };
+    list(&mut table, "Calls after which the recompiled code returns: their callee does not come back.", "NORETURN", &options.config.noreturn);
+    list(&mut table, "Branches of loops that only wait for an interrupt.", "IDLE", &options.config.idle);
 
     let mut manifest = format!(
         "[package]\nname = \"sb4-code\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ndoctest = false\ntest = false\n\n[dependencies]\nsb4-runtime = {{ path = \"{}\" }}\n",
@@ -767,34 +860,56 @@ mod tests {
         31 << 26 | d << 21 | a << 16 | b << 11 | (oe as u32) << 10 | xo << 1 | rc as u32
     }
 
-    fn emitted(code: u32) -> (String, GenStats) {
-        // A program of one function: the instruction, then blr.
+    /// `make` with a generator for a program of one function: `code`, then `blr`.
+    fn generated(code: &[u32], make: impl FnOnce(&mut FnGen, &Analysis, u32)) -> GenStats {
         let base = 0x8000_4000u32;
         let mut d = vec![0u8; 0x100];
         let put = |d: &mut Vec<u8>, off: usize, v: u32| d[off..off + 4].copy_from_slice(&v.to_be_bytes());
         put(&mut d, 0x00, 0x100);
         put(&mut d, 0x48, base);
-        put(&mut d, 0x90, 8);
+        put(&mut d, 0x90, 4 * code.len() as u32 + 4);
         put(&mut d, 0xE0, base);
-        d.extend(code.to_be_bytes());
+        d.extend(code.iter().flat_map(|ins| ins.to_be_bytes()));
         d.extend(0x4E80_0020u32.to_be_bytes());
         let analysis = Analysis::run(&sb4_dol::Dol::parse(d).unwrap());
-        let config = Config::default();
+        let (config, region) = (Config::default(), RegionMap::default());
         let (mut hooks, mut callees, mut stats) = (BTreeSet::new(), BTreeSet::new(), GenStats::default());
+        let mut generator = FnGen {
+            analysis: &analysis,
+            config: &config,
+            region: &region,
+            hooks_used: &mut hooks,
+            index: HashMap::new(),
+            callees: &mut callees,
+            stats: &mut stats,
+            uses_blocks: false,
+        };
+        make(&mut generator, &analysis, base);
+        stats
+    }
+
+    fn emitted(code: u32) -> (String, GenStats) {
         let mut out = String::new();
-        {
-            let mut generator = FnGen {
-                analysis: &analysis,
-                config: &config,
-                hooks_used: &mut hooks,
-                index: HashMap::new(),
-                callees: &mut callees,
-                stats: &mut stats,
-                uses_blocks: false,
-            };
+        let stats = generated(&[code], |generator, _, base| {
             generator.emit(&Ins::new(code, base), &mut out);
-        }
+        });
         (out, stats)
+    }
+
+    #[test]
+    fn a_loop_polls_where_it_goes_back_and_nowhere_else() {
+        // li r3, 4; then addi r3, r3, -1; cmpwi r3, 0; bne back to the addi; and blr.
+        let mut out = String::new();
+        generated(&[0x3860_0004, 0x3863_FFFF, 0x2C03_0000, 0x4082_FFF8], |generator, analysis, _| {
+            generator.function(&analysis.functions[0], 0, &mut out);
+        });
+        assert_eq!(out.matches("bb = 1; continue;").count(), 2, "from above and from its end: {out}");
+        assert_eq!(out.matches("c.poll(); bb = 1; continue;").count(), 1, "{out}");
+        assert_eq!(out.matches("c.poll()").count(), 1, "{out}");
+        // A branch to itself waits in a loop too.
+        let mut out = String::new();
+        generated(&[0x4182_0000], |generator, analysis, _| generator.function(&analysis.functions[0], 0, &mut out));
+        assert_eq!(out.matches("c.poll()").count(), 1, "{out}");
     }
 
     #[test]

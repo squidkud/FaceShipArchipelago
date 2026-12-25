@@ -45,8 +45,12 @@ impl Pairer {
         let Some((jobs, _)) = &self.thread else { return };
         self.jobs += 1;
         let job = Job { number: self.jobs, before: before.clone(), frame: frame.clone(), camera };
-        if jobs.send(job).is_ok() {
+        // (One that cannot be sent finds the thread come to an end: the next ask makes it again.)
+        let sent = jobs.send(job).is_ok();
+        if sent {
             self.asked = Some(Asked { number: self.jobs, before: before.clone(), frame: frame.clone() });
+        } else {
+            self.thread = None;
         }
     }
 

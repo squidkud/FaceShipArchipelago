@@ -2,11 +2,14 @@
 
 mod compact;
 mod dat;
+mod dispatch;
 mod esrgan;
 mod layers;
 
 use crate::weights::Weights;
 use burn::tensor::{Device, FloatDType, Tensor};
+
+pub use dispatch::DISPATCH_MACS;
 
 enum Kind {
     Compact(compact::Compact),

@@ -6,7 +6,7 @@
 
 use crate::mem::Mem;
 use crate::ps::{self, Ps};
-use crate::table::lookup_function;
+use crate::table::{interpreter, lookup_function};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -516,7 +516,25 @@ impl Cpu {
     pub fn call_indirect(&mut self, addr: u32) {
         match lookup_function(addr) {
             Some(f) => f(self),
+            None => self.not_recompiled(addr),
+        }
+    }
+
+    /// A call to code that was not recompiled: a mod's, run by the interpreter if there is one.
+    #[cold]
+    #[inline(never)]
+    fn not_recompiled(&mut self, addr: u32) {
+        match interpreter() {
+            Some(interpreter) => (interpreter.run)(self, addr),
             None => self.unknown_function(addr),
+        }
+    }
+
+    /// `icbi`: tells the interpreter, if there is one, that code at `ea` may have changed.
+    #[inline]
+    pub fn icbi(&mut self, ea: u32) {
+        if let Some(interpreter) = interpreter() {
+            (interpreter.icbi)(self, ea);
         }
     }
 

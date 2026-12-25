@@ -2,6 +2,7 @@
 //!
 //! A DOL is a 0x100-byte header describing up to 7 text and 11 data sections (file offset, load
 //! address, size), the BSS range, and the entry point, followed by the section contents.
+#![forbid(unsafe_code)]
 
 use std::fmt;
 

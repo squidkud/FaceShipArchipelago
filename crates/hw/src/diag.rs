@@ -131,40 +131,38 @@ pub fn install_crash_report(mem: Mem) {
     let _ = mem;
 }
 
-/// Says on the error output that a bad memory access at the host address `address` was the
-/// guest's, if it lies in the guest's address space, with the guest state of the faulting
-/// thread. Called by the handler of the signals (see `crash`), which ends the program after.
+/// The words for the log that a bad memory access at the host address `address` was the guest's,
+/// if it lies in the guest's address space, with the guest state `cpu` of the faulting thread
+/// (which must be standing still). For the crash report's thread (see `crash`).
 #[cfg(unix)]
-pub(crate) fn guest_fault(address: usize, write: Option<bool>) {
-    crash::guest_fault(address, write);
+pub(crate) fn guest_fault(address: usize, write: Option<bool>, cpu: Option<&Cpu>) -> Option<String> {
+    crash::guest_fault(address, write, cpu)
 }
 
 #[cfg(unix)]
 mod crash {
-    use super::dump_cpu;
-    use crate::sched::with_current_cpu;
-    use sb4_runtime::Mem;
+    use super::write_cpu;
+    use sb4_runtime::{Cpu, Mem};
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     static MEM: OnceLock<Mem> = OnceLock::new();
-    static REPORTED: AtomicBool = AtomicBool::new(false);
 
     pub fn install(mem: Mem) {
         let _ = MEM.set(mem);
     }
 
-    pub fn guest_fault(address: usize, write: Option<bool>) {
-        let Some(phys) = MEM.get().and_then(|m| m.physical_of(address)) else { return };
-        if !REPORTED.swap(true, Ordering::AcqRel) {
-            let kind = match write {
-                Some(true) => "write to",
-                Some(false) => "read of",
-                None => "access to",
-            };
-            eprintln!("[crash] guest {kind} physical {phys:#010x}, outside the console's memory");
-            with_current_cpu(dump_cpu);
+    pub fn guest_fault(address: usize, write: Option<bool>, cpu: Option<&Cpu>) -> Option<String> {
+        let phys = MEM.get().and_then(|m| m.physical_of(address))?;
+        let kind = match write {
+            Some(true) => "write to",
+            Some(false) => "read of",
+            None => "access to",
+        };
+        let mut text = format!("[crash] guest {kind} physical {phys:#010x}, outside the console's memory\n");
+        if let Some(cpu) = cpu {
+            write_cpu(&mut text, cpu);
         }
+        Some(text)
     }
 }
 

@@ -140,6 +140,7 @@ impl Client {
     /// Starts the thread, which connects as soon as it can.
     pub fn start(config: Config) -> Client {
         // wss needs a crypto provider; without one rustls panics at the first secure connection. (Err: one is already set.)
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (commands, command_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();

@@ -1,3 +1,4 @@
+#![deny(unsafe_op_in_unsafe_fn)]
 // A release build has no console window of its own.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -8,9 +9,12 @@ use sb4_launcher::state::Screen;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "\
-sb4-launcher [options]: the Starship launcher
+sb4-launcher [options]: the FaceShip launcher
 
   --settings <file>              use this settings file instead of the default one
+  --game-folder <folder>         use this extracted game folder, and keep it in the settings once
+                                 it is found to hold the game (for a system where the first
+                                 start's message box cannot be shown: on Linux it needs zenity)
   --silent                       do not open an audio device
   --list-assets <folder> [text]  list the fonts, pictures and sounds found in an extracted
                                  game folder; with [text], also list every picture and sound
@@ -33,23 +37,56 @@ sb4-launcher [options]: the Starship launcher
                                  program's icon the next time the game is built (a .png
                                  beside the game, sb4-game.png, is its window's icon on Linux)
 
-  --check-updates                ask GitHub (through git) for a new version and say what was found
-  --install-update               the same, and then install it as the Updates screen does: get the
-                                 new source into this checkout and build it with `sb4 build`,
-                                 printing each step (needs the extracted game folder in the settings)
+  --check-updates                ask GitHub for a new version and say what was found (through git
+                                 in a checkout; its releases, in a copy the setup program made)
+  --install-update               the same, and then install it as the Updates screen does, printing
+                                 each step: in a checkout, get the new source and build it with
+                                 `sb4 build` (needs the extracted game folder in the settings); in
+                                 a copy the setup program made, download the new release's setup
+                                 program, check it, and run it on the copy
+
+Options for timing the launcher's frames (development):
+  --frame-log <file.csv>         write each frame's time to this file: seconds since the start,
+                                 milliseconds since the last frame, milliseconds its work took,
+                                 the screen shown, and the refresh the pace was taken from
+  --start <hd-build|check>       start the HD texture pack's build, or an update check, as if
+                                 the player had asked, once the window is up (repeat for both)
+  --tour <seconds>               go to the next screen every this many seconds, unattended:
+                                 home, files, three settings pages, music, updates
 
 Options for scripted screenshots:
   --screenshot <file.png>        save a picture of the window, then quit
-  --page <name>                  open on a screen: home, files, music, updates, settings, or a
+  --page <name>                  open on a screen: home, files, music, mods, gamebanana (the Mods
+                                 screen's GameBanana list; gamebanana:<id>, a mod's page on it;
+                                 gamebanana:search=<words>, the list searched for them;
+                                 mods:uninstall=<folder>, asking whether to uninstall one),
+                                 updates, settings, or a
                                  settings page: display, graphics, audio, controls, vr; or
                                  playing, the screen shown while the game runs (without
                                  starting it)
   --updates-state <name>         show the Updates screen in a state that is hard to reach:
                                  uptodate, norelease, available, changes, checking, updating,
                                  done, failed, offline, signin, interrupted, notcheckout
+  --mods-state installing:<id>   show the Mods screen with GameBanana's mod <id> being
+                                 installed, 40% in (it never ends)
+  --hd-state <name>              show the HD texture pack's rows (on the Graphics page and the
+                                 Updates screen) in a state that is hard to reach: none,
+                                 installed, older, partial, partial-size, replacing, tool,
+                                 downloading, starting, making, making-first, stopping, waiting,
+                                 failed, failed-other, stopped, made, removed; or a question:
+                                 asking-manage, asking-install, asking-rebuild, asking-continue, asking-game,
+                                 asking-uninstall, asking-models
+  --version-state <name>         show the game's program as built for another version than the
+                                 game files are, in a state that is hard to reach: mismatch,
+                                 asking, running, running-quick, done, failed
   --play                         press Play once the window is up
   --open-list <name>             open a drop-down list: monitor, resolution, refresh, audio_device
   --size <width>x<height>        window size in points
+  --phone                        draw the screens as on a phone, for fingers (--size 780x360 is a
+                                 phone's screen)
+  --app-home <folder>            in a development build with the window it has on Android: be the
+                                 launcher of an app that has its files in this folder (with
+                                 --game-folder, the game elsewhere); nothing is picked or played
   --scroll <points>              scroll the screen's rows this far down (past their end shows
                                  nothing)
   --pointer <x>,<y>              draw the pointer at this position
@@ -66,7 +103,7 @@ Options for scripted screenshots:
 ";
 
 /// The game's own icon: the one its save file shows (Mario and a Luma, 48 pixels).
-const GAME_ICON: &str = "ObjectData/SaveIconBanner.arc:SaveIcon00.bti";
+const GAME_ICON: &str = "SaveIcon00.bti";
 
 /// Lets a release build (which has no console) print to the terminal it was started from. False
 /// when it was not started from one: nobody sees what is printed then.
@@ -108,6 +145,7 @@ fn run() -> Result<(), String> {
             "--settings" => {
                 options.settings_path = Some(PathBuf::from(value(&mut i, "--settings")?))
             }
+            "--game-folder" => options.game_folder = Some(PathBuf::from(value(&mut i, "--game-folder")?)),
             "--silent" => options.silent = true,
             "--screenshot" => {
                 options.screenshot = Some(PathBuf::from(value(&mut i, "--screenshot")?))
@@ -116,6 +154,20 @@ fn run() -> Result<(), String> {
                 let name = value(&mut i, "--page")?;
                 if name.eq_ignore_ascii_case("playing") {
                     options.pretend_running = true;
+                } else if let Some(words) = name.get(..18).filter(|p| p.eq_ignore_ascii_case("gamebanana:search=")).map(|_| &name[18..]) {
+                    // GameBanana's list searched.
+                    options.page = Some((Screen::Mods, None));
+                    options.gamebanana = Some(None);
+                    options.gamebanana_search = Some(words.to_string());
+                } else if let Some(folder) = name.get(..15).filter(|p| p.eq_ignore_ascii_case("mods:uninstall=")).map(|_| &name[15..]) {
+                    // The installed mods, asking whether to uninstall one.
+                    options.page = Some((Screen::Mods, None));
+                    options.mods_uninstall = Some(folder.to_string());
+                } else if let Some(id) = name.to_ascii_lowercase().strip_prefix("gamebanana") {
+                    // GameBanana's list, or (`gamebanana:<id>`) one mod's page on it.
+                    let id = id.strip_prefix(':').map(|id| id.parse::<u64>().map_err(|_| format!("unknown page `{name}`"))).transpose()?;
+                    options.page = Some((Screen::Mods, None));
+                    options.gamebanana = Some(id);
                 } else {
                     options.page = Some(
                         Screen::from_name(&name).ok_or_else(|| format!("unknown page `{name}`"))?,
@@ -123,9 +175,29 @@ fn run() -> Result<(), String> {
                 }
             }
             "--updates-state" => options.pretend_update = Some(value(&mut i, "--updates-state")?),
+            "--hd-state" => options.pretend_hd = Some(value(&mut i, "--hd-state")?),
+            "--mods-state" => options.pretend_mods = Some(value(&mut i, "--mods-state")?),
+            "--version-state" => options.pretend_version = Some(value(&mut i, "--version-state")?),
             flag @ ("--check-updates" | "--install-update") => update_run = Some(flag == "--install-update"),
+            "--frame-log" => options.frame_log = Some(PathBuf::from(value(&mut i, "--frame-log")?)),
+            "--start" => options.start.push(value(&mut i, "--start")?),
+            "--tour" => {
+                let text = value(&mut i, "--tour")?;
+                options.tour = Some(text.parse::<f64>().ok().filter(|s| *s > 0.0).ok_or_else(|| format!("--tour wants a number of seconds, got `{text}`"))?);
+            }
             "--play" => options.press_play = true,
             "--pointer-held" => options.pointer_held = true,
+            "--phone" => sb4_look::ui::set_phone(true),
+            #[cfg(feature = "sdl-window")]
+            "--app-home" => {
+                let home = PathBuf::from(value(&mut i, "--app-home")?);
+                let pretend = sb4_launcher::host::Pretend::default();
+                let program = home.join("libmain.so");
+                if program.is_file() {
+                    pretend.answer("program", &format!("ready:{}", program.display()));
+                }
+                options.host = Some(sb4_launcher::host::Host::new(home, std::sync::Arc::new(pretend)));
+            }
             "--open-list" => options.open_list = Some(value(&mut i, "--open-list")?),
             "--nand" => options.nand = Some(PathBuf::from(value(&mut i, "--nand")?)),
             "--dolphin" => options.dolphin = Some(PathBuf::from(value(&mut i, "--dolphin")?)),
@@ -197,7 +269,10 @@ fn run() -> Result<(), String> {
                 sb4_launcher::formats::hd::use_pack(pack.as_deref());
                 let picture = match flag {
                     "--write-icon" => assets::ship_picture(&game).ok_or("the game's picture of the ship was not found in that folder"),
-                    _ => assets::load_image(&game, GAME_ICON).ok_or("the game's save-file icon was not found in that folder"),
+                    _ => sb4_launcher::saves::SAVE_ICON_ARCHIVES
+                        .iter()
+                        .find_map(|archive| assets::load_image(&game, &format!("{archive}:{GAME_ICON}")))
+                        .ok_or("the game's save-file icon was not found in that folder"),
                 };
                 let picture = picture?;
                 if picture.width != picture.height {
@@ -231,11 +306,45 @@ fn run() -> Result<(), String> {
     }
     // Started from a shortcut, the launcher has only its window to say anything in, and there is
     // none when it cannot open (no graphics driver it can use): the system's own box says why.
-    app::run(options).inspect_err(|why| {
-        if !attach_console() {
-            rfd::MessageDialog::new().set_title(app::WINDOW_TITLE).set_level(rfd::MessageLevel::Error).set_description(why).show();
+    let exe = std::env::current_exe();
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app::run(options)));
+    let what = match ran {
+        Ok(ran) => {
+            return ran.inspect_err(|why| {
+                if !attach_console() {
+                    rfd::MessageDialog::new().set_title(app::WINDOW_TITLE).set_level(rfd::MessageLevel::Error).set_description(why).show();
+                }
+            });
         }
-    })
+        Err(what) => what,
+    };
+    // It failed as it ran, which without a console nobody would hear of: the window was gone.
+    let why = what.downcast_ref::<String>().map(String::as_str).or(what.downcast_ref::<&str>().copied()).unwrap_or("an unknown error");
+    let told = if cfg!(windows) { attach_console() } else { std::io::IsTerminal::is_terminal(&std::io::stderr()) };
+    if !told && lost_the_card(why) {
+        let again = rfd::MessageDialog::new()
+            .set_title(app::WINDOW_TITLE)
+            .set_level(rfd::MessageLevel::Warning)
+            .set_description("The graphics driver was reset or updated, and the launcher's window went with it. A game that is running goes on.\n\nOpen the launcher again?")
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if again == rfd::MessageDialogResult::Yes {
+            exe.and_then(|exe| app::start_again(&exe)).map_err(|e| format!("The launcher could not be started again: {e}"))?;
+        }
+        std::process::exit(101);
+    }
+    if !told {
+        let text = format!("The launcher stopped because of an error of its own:\n\n{why}");
+        rfd::MessageDialog::new().set_title(app::WINDOW_TITLE).set_level(rfd::MessageLevel::Error).set_description(text).show();
+    }
+    std::panic::resume_unwind(what)
+}
+
+/// Whether the launcher failed because the graphics card was taken from it: a driver that was
+/// installed or reset takes it from every program, and wgpu ends the program there.
+fn lost_the_card(why: &str) -> bool {
+    let why = why.to_ascii_lowercase();
+    why.contains("device is lost") || why.contains("device lost")
 }
 
 /// Tells Windows that this program draws at each screen's own scaling, before anything is asked
@@ -254,6 +363,8 @@ fn handle_scaling() {
 
 fn main() {
     handle_scaling();
+    // The system's language, for the settings' Automatic, before any text is said in one.
+    sb4_look::read_system_language();
     if let Err(message) = run() {
         attach_console();
         eprintln!("{message}");

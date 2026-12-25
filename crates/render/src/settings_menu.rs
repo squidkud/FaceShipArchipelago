@@ -1,8 +1,9 @@
 //! The settings menu inside the game: the launcher's own settings screen, drawn with the
 //! launcher's look (the game's fonts, logo, window frames and pictures, through `sb4_look`)
 //! over the darkened game, and worked while playing with the keyboard, the mouse, a gamepad or
-//! the headset's controllers. F2 opens and closes it, as does holding both sticks pressed for
-//! a moment. While it is open the game hears nothing.
+//! the headset's controllers. F2 opens and closes it, as do a gamepad's View (while bound to
+//! nothing) and holding both sticks pressed for a moment. While it is open the game hears
+//! nothing.
 //!
 //! In a normal game it has the launcher's Display, Graphics, Audio, Controls and Game pages. The
 //! VR page is offered only while the game is played in a headset, where the menu opens on it.
@@ -15,6 +16,7 @@
 //! and saves it, and the renderer paints the screen's triangles (see [`crate::painter`]).
 
 use crate::painter::{MenuFrame, Page};
+use crate::touch_controls::{self, Shown};
 use egui::{Color32, Id, Pos2, Rect, pos2, vec2};
 use sb4_input::Nav;
 use sb4_look::assets::{ThemeOverrides, load_menu};
@@ -23,7 +25,7 @@ use sb4_look::monitors::Monitor;
 use sb4_look::page::{self, Popup};
 use sb4_look::settings::{self, Capture, Focus, Host, Leave, Pages, Tab, VrHost};
 use sb4_look::ui::theme::Theme;
-use sb4_look::ui::{Cx, NavInput, Sfx, Sounds, fade, interface_scale, play_sfx};
+use sb4_look::ui::{Cx, NavInput, Sfx, Sounds, by_finger, fade, interface_scale, note_hand, phone, play_sfx, use_fingers};
 use sb4_settings::{FramerateCap, GamepadBind, InputBind, Settings};
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -44,7 +46,7 @@ pub const PAGE_HEIGHT: f32 = 720.0;
 /// How much the game behind is darkened: as the launcher darkens its window behind a message.
 const DIM: f32 = 0.6;
 /// What stands in for the logo if the game's could not be read, as in the launcher.
-const NAME: &str = "Starship";
+const NAME: &str = "FaceShip";
 /// A stick or trigger pushed this far from within [`AXIS_REST`] is taken as a binding: the
 /// launcher's own thresholds.
 const AXIS_BIND: f32 = 0.6;
@@ -188,6 +190,8 @@ pub struct Running {
     pub gpus: Vec<String>,
     /// What of the graphics card makers' kits the game can use as it runs.
     pub kits: settings::Kits,
+    /// The version of the game being played.
+    pub region: sb4_settings::Region,
 }
 
 /// The screen's shape: the picture's width for its height, and the most pixels a point covers
@@ -196,12 +200,39 @@ pub struct Running {
 pub struct Shape {
     pub aspect: f32,
     pub pixels_per_point: f32,
+    pub room: Room,
+}
+
+/// How much room there is for the screen, in points: how tall it is, and how far a phone's rounded
+/// corners and camera reach into it from the left, top, right and bottom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Room {
+    pub height: f32,
+    pub insets: [f32; 4],
+}
+
+impl Default for Room {
+    fn default() -> Room {
+        Room { height: PAGE_HEIGHT, insets: [0.0; 4] }
+    }
+}
+
+impl Room {
+    /// The least a screen is laid out for: a small phone's, held sideways.
+    const LEAST: f32 = 320.0;
+
+    /// The room on a phone whose picture is `height` pixels tall, `scale` pixels to a point there,
+    /// with `insets` in pixels. No more than a computer's: a tablet's screens are as large.
+    pub fn on_a_phone(height: f32, scale: f32, insets: [f32; 4]) -> Room {
+        let points = (height / scale.max(0.1)).clamp(Room::LEAST, PAGE_HEIGHT);
+        Room { height: points, insets: insets.map(|inset| inset.max(0.0) * points / height.max(1.0)) }
+    }
 }
 
 impl Shape {
     /// The screen's size, in points.
     pub fn size(&self) -> [f32; 2] {
-        [PAGE_HEIGHT * self.aspect.max(0.5), PAGE_HEIGHT]
+        [self.room.height * self.aspect.max(0.5), self.room.height]
     }
 }
 
@@ -218,6 +249,8 @@ pub struct World<'a> {
     pub audio_status: (bool, &'a str),
     /// Where the screen's interface sounds go.
     pub sounds: &'a dyn Sounds,
+    /// A touch screen's controls, which show while the menu is closed.
+    pub touch: Option<Shown>,
 }
 
 /// The mouse, from the window, in the screen's points.
@@ -327,6 +360,15 @@ impl settings::Pad for PadView {
     fn is_held(&self, bind: GamepadBind, threshold: f32) -> bool {
         self.0.is_some_and(|pad| pad.is_held(bind, threshold.max(0.05)))
     }
+
+    fn wii_remotes(&self) -> Option<settings::WiiRemotes> {
+        let said = |info: sb4_input::wiimote::Info| settings::WiiRemote { battery: info.battery.min(4), nunchuk: info.nunchuk, sees_bar: info.sees_bar };
+        match sb4_input::remote_state() {
+            sb4_input::RemoteState::Off => None,
+            sb4_input::RemoteState::Unreadable(why) => Some(settings::WiiRemotes::Unreadable(why)),
+            sb4_input::RemoteState::Read(remotes) => Some(settings::WiiRemotes::Read(remotes.map(|remote| remote.map(said)))),
+        }
+    }
 }
 
 /// What was last pressed on the gamepad, for the prompt that takes a binding.
@@ -358,6 +400,11 @@ impl settings::PadPresses for Presses {
     }
 }
 
+/// What a phone's finger did, for egui: there is only the one that is the pointer.
+fn finger(phase: egui::TouchPhase, pos: egui::Pos2) -> egui::Event {
+    egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(0), phase, pos, force: None }
+}
+
 pub struct SettingsMenu {
     open: bool,
     /// It was open when last looked at: its popping up has been heard (see
@@ -367,6 +414,8 @@ pub struct SettingsMenu {
     pending_open: bool,
     /// Where the mouse is over the screen, kept while it is closed too.
     pointer_at: Option<[f32; 2]>,
+    /// A phone's finger is on the screen, and egui knows (see [`SettingsMenu::pointer`]).
+    finger_down: bool,
     /// The settings being worked on: in effect as soon as changed (where they can be).
     settings: Settings,
     running: Running,
@@ -377,6 +426,8 @@ pub struct SettingsMenu {
     /// Since when both sticks have been held, and whether that hold has opened or closed the
     /// menu already.
     chord: Option<(Instant, bool)>,
+    /// A gamepad's View was held when last looked at: it opens or closes the menu once a press.
+    menu_held: bool,
     ctx: egui::Context,
     look: Look,
     start: Instant,
@@ -414,6 +465,8 @@ pub struct SettingsMenu {
     shoulders: (bool, bool),
     cursor: Pos2,
     cursor_active: bool,
+    /// The touch screen's controls the renderer is showing.
+    touch: Option<Shown>,
 }
 
 impl SettingsMenu {
@@ -426,12 +479,14 @@ impl SettingsMenu {
             heard_open: false,
             pending_open: false,
             pointer_at: None,
+            finger_down: false,
             settings: running.settings.clone(),
             running,
             monitors: Vec::new(),
             last: Nav::default(),
             repeat: None,
             chord: None,
+            menu_held: false,
             ctx: ctx.clone(),
             look: Look::Failed,
             start: Instant::now(),
@@ -456,10 +511,12 @@ impl SettingsMenu {
             shoulders: (false, false),
             cursor: pos2(480.0, 270.0),
             cursor_active: false,
+            touch: None,
         };
         // A first frame tells egui how big a picture may be, which the look checks its pictures
         // against.
-        menu.run(Shape { aspect: 16.0 / 9.0, pixels_per_point: 1.0 }, |_| {});
+        menu.run(Shape { aspect: 16.0 / 9.0, pixels_per_point: 1.0, room: Room::default() }, |_| {});
+        use_fingers(&menu.ctx);
         if let Some(look) = look {
             sb4_look::ui::theme::show_hd(look.hd_pack.is_some());
             let (tx, rx) = channel();
@@ -528,7 +585,7 @@ impl SettingsMenu {
                 Look::Ready(_) => self.open_on(current),
                 Look::Loading(_) => self.pending_open = true,
                 Look::Failed => {
-                    eprintln!("[menu] the settings menu cannot be opened: its look could not be read (see above); the launcher has the settings")
+                    eprintln!("[menu] the settings menu cannot be opened: its look could not be read, or it could not be drawn (see above); the launcher has the settings")
                 }
             }
         }
@@ -543,6 +600,11 @@ impl SettingsMenu {
     /// What of the graphics card makers' kits the game can use, once the renderer knows.
     pub fn set_kits(&mut self, kits: settings::Kits) {
         self.running.kits = kits;
+    }
+
+    /// The graphics card or its driver turned out to have no FSR 4: the page says that FSR 3.1 runs.
+    pub fn fsr4_falls_back(&mut self) {
+        self.running.kits.fsr4_falls_back = true;
     }
 
     /// For a game started only to calibrate HDR: the calibration opens with the menu, and the
@@ -613,6 +675,15 @@ impl SettingsMenu {
         }
     }
 
+    /// The renderer could not draw it (see `Renderer::menu_failed`): it closes, and does not open
+    /// again, as if its look could not be read (the game would hear nothing while it stood open
+    /// unseen).
+    pub fn cannot_show(&mut self) {
+        self.close();
+        self.pending_open = false;
+        self.look = Look::Failed;
+    }
+
     fn close(&mut self) {
         sb4_look::tracker::trace(format!("menu: closed (tracker {})", self.tracker_open));
         self.open = false;
@@ -635,11 +706,11 @@ impl SettingsMenu {
         let tabs = self.tabs();
         let screen = &mut self.screen;
         if self.running.vr_page {
-            // In a headset: on the VR page's place (VR mode itself only changes at the next
+            // In a headset: on the VR page's view (VR mode itself only changes at the next
             // start).
             screen.tab = Tab::Vr;
             screen.focus = Focus::Panel;
-            screen.row = 1;
+            screen.row = 2;
         } else {
             // On the menu of pages, at the page last open.
             if !tabs.contains(&screen.tab) {
@@ -663,9 +734,13 @@ impl SettingsMenu {
     /// Every mouse button let go, as egui events, without clicking anything: let go away from
     /// the screen (egui takes a press let go after moving away for no click), then back where
     /// the mouse is, where a slider being dragged stays.
-    fn let_go(&self) -> Vec<egui::Event> {
+    fn let_go(&mut self) -> Vec<egui::Event> {
         let away = pos2(-10_000.0, -10_000.0);
-        let mut events = vec![egui::Event::PointerMoved(away)];
+        let mut events = Vec::new();
+        if std::mem::take(&mut self.finger_down) {
+            events.push(finger(egui::TouchPhase::Cancel, away));
+        }
+        events.push(egui::Event::PointerMoved(away));
         events.extend(
             [egui::PointerButton::Primary, egui::PointerButton::Secondary, egui::PointerButton::Middle]
                 .map(|button| egui::Event::PointerButton { pos: away, button, pressed: false, modifiers: egui::Modifiers::default() }),
@@ -688,6 +763,19 @@ impl SettingsMenu {
             return;
         }
         let at = |p: [f32; 2]| pos2(p[0], p[1]);
+        // On a phone this mouse is a finger, which egui must be told: only a finger that stays
+        // where it is stands for the right button there.
+        let phase = match pointer {
+            Pointer::Button { button: egui::PointerButton::Primary, down, .. } if phone() && down != self.finger_down => {
+                self.finger_down = down;
+                Some(if down { egui::TouchPhase::Start } else { egui::TouchPhase::End })
+            }
+            Pointer::Moved(_) if self.finger_down => Some(egui::TouchPhase::Move),
+            _ => None,
+        };
+        if let (Some(phase), Pointer::Moved(p) | Pointer::Button { at: p, .. }) = (phase, &pointer) {
+            self.events.push(finger(phase, at(*p)));
+        }
         match pointer {
             Pointer::Moved(p) => {
                 self.cursor_active = false;
@@ -758,6 +846,12 @@ impl SettingsMenu {
         } else {
             self.chord = None;
         }
+        // A gamepad's View, bound to nothing: open or close at once, once per press. (Not while a
+        // binding waits for a press: it is what is being bound.)
+        if nav.menu && !self.menu_held && self.screen.capture.is_none() {
+            self.toggle(world.current);
+        }
+        self.menu_held = nav.menu;
         // Popped up since the last look, however it was opened (the F2 key, both sticks held
         // on a gamepad or a headset's controllers, or asked for while its look was still
         // being read): the game's own sound for its pause menu appearing.
@@ -793,10 +887,15 @@ impl SettingsMenu {
             if self.drawn.is_none_or(|t| now.duration_since(t) >= REDRAW) {
                 update.frame = Some(self.draw_notices(now, world));
             }
-        } else if !self.open && (self.showing || !self.textures.is_empty()) {
-            // Hidden; what egui changed of its pictures still goes to the renderer.
-            self.showing = false;
-            update.frame = Some(MenuFrame { page: None, textures: std::mem::take(&mut self.textures) });
+        } else if !self.open {
+            let touch = world.touch.filter(|_| matches!(self.look, Look::Ready(_)));
+            if self.showing || self.touch != touch || !self.textures.is_empty() {
+                // Hidden, but for a touch screen's controls; what egui changed of its pictures
+                // still goes to the renderer.
+                (self.showing, self.touch) = (false, touch);
+                let page = touch.map(|touch| self.draw_touch(&touch));
+                update.frame = Some(MenuFrame { page, textures: std::mem::take(&mut self.textures) });
+            }
         }
         update
     }
@@ -869,7 +968,7 @@ impl SettingsMenu {
             let SettingsMenu { ctx, events, textures, look, max_texture_side, .. } = self;
             let Look::Ready(theme) = &*look else { unreachable!("drawn only with the look read") };
             let events = std::mem::take(events);
-            run_egui(ctx, events, textures, time, *max_texture_side, world.shape, |ctx| {
+            run_egui(ctx, events, textures, time, *max_texture_side, world.shape.size(), world.shape.pixels_per_point, |ctx| {
                 let s = interface_scale(ctx.screen_rect());
                 let cx = Cx { theme, sounds: world.sounds, s, time, nav: NavInput::default(), last_hovered: None, hovered: Cell::new(None) };
                 leave = if warp { sb4_look::warp_hud::draw(ctx, &cx, keys, pointer, (time - shop_since) as f32, shop_leaving) } else if shop { sb4_look::shop_hud::draw(ctx, &cx, keys, pointer, (time - shop_since) as f32, shop_leaving) } else { sb4_look::tracker_hud::draw(ctx, &cx, keys, pointer, (time - shop_since) as f32, shop_leaving) };
@@ -890,7 +989,7 @@ impl SettingsMenu {
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         let textures = std::mem::take(&mut self.textures);
         self.showing = self.open;
-        let page = self.open.then(|| Page { primitives: Arc::new(primitives), size: world.shape.size(), patches: Vec::new() });
+        let page = self.open.then(|| Page { primitives: Arc::new(primitives), size: world.shape.size(), whole: false, patches: Vec::new() });
         MenuFrame { page, textures }
     }
 
@@ -904,7 +1003,7 @@ impl SettingsMenu {
         let output = {
             let SettingsMenu { ctx, textures, look, max_texture_side, .. } = self;
             let Look::Ready(theme) = &*look else { unreachable!("drawn only with the look read") };
-            run_egui(ctx, Vec::new(), textures, time, *max_texture_side, world.shape, |ctx| {
+            run_egui(ctx, Vec::new(), textures, time, *max_texture_side, world.shape.size(), world.shape.pixels_per_point, |ctx| {
                 let s = interface_scale(ctx.screen_rect());
                 let cx = Cx { theme, sounds: world.sounds, s, time, nav: NavInput::default(), last_hovered: None, hovered: Cell::new(None) };
                 sb4_look::notices::draw(ctx, &cx, &shown);
@@ -917,7 +1016,19 @@ impl SettingsMenu {
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         let textures = std::mem::take(&mut self.textures);
         self.showing = true;
-        MenuFrame { page: Some(Page { primitives: Arc::new(primitives), size: world.shape.size(), patches: Vec::new() }), textures }
+        MenuFrame { page: Some(Page { primitives: Arc::new(primitives), size: world.shape.size(), whole: false, patches: Vec::new() }), textures }
+    }
+
+    /// Draws a touch screen's controls.
+    fn draw_touch(&mut self, shown: &Shown) -> Page {
+        let SettingsMenu { ctx, textures, look, start, max_texture_side, .. } = self;
+        let time = start.elapsed().as_secs_f64();
+        let output = run_egui(ctx, Vec::new(), textures, time, *max_texture_side, shown.size, shown.pixels_per_point, |ctx| {
+            if let Look::Ready(theme) = &*look {
+                touch_controls::draw(ctx, theme, shown);
+            }
+        });
+        Page { primitives: Arc::new(ctx.tessellate(output.shapes, output.pixels_per_point)), size: shown.size, whole: true, patches: Vec::new() }
     }
 
     /// Notes the presses made since the last call: each press once, a held direction again
@@ -988,7 +1099,7 @@ impl SettingsMenu {
     /// Runs one egui frame of `ui` at `shape`, keeping what it changed of its pictures.
     fn run(&mut self, shape: Shape, ui: impl FnMut(&egui::Context)) -> egui::FullOutput {
         let events = std::mem::take(&mut self.events);
-        run_egui(&self.ctx, events, &mut self.textures, self.start.elapsed().as_secs_f64(), self.max_texture_side, shape, ui)
+        run_egui(&self.ctx, events, &mut self.textures, self.start.elapsed().as_secs_f64(), self.max_texture_side, shape.size(), shape.pixels_per_point, ui)
     }
 
     /// Whether what was changed could not be written to the settings file (it is tried again
@@ -1053,13 +1164,15 @@ impl SettingsMenu {
                     screen: Some(running.screen),
                     gpus: &running.gpus,
                     kits: running.kits,
+                    region: running.region,
                 },
                 in_headset: running.in_headset,
                 recenter: &recenter,
                 sounds: world.sounds,
+                insets: world.shape.room.insets,
             };
             let events = std::mem::take(events);
-            run_egui(ctx, events, textures, time, *max_texture_side, world.shape, |ctx| left = draw_screen(ctx, &scene, settings, screen))
+            run_egui(ctx, events, textures, time, *max_texture_side, world.shape.size(), world.shape.pixels_per_point, |ctx| left = draw_screen(ctx, &scene, settings, screen))
         };
         self.drawn = Some(now);
         if self.settings != before {
@@ -1084,28 +1197,30 @@ impl SettingsMenu {
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         let textures = std::mem::take(&mut self.textures);
         self.showing = self.open;
+        self.touch = None;
         // The HDR calibration's test patches, for the renderer to show at their true brightness.
         let patches = settings::take_patches(&self.ctx)
             .into_iter()
             .map(|p| crate::painter::Patch { rect: [p.rect.left(), p.rect.top(), p.rect.right(), p.rect.bottom()], levels: p.levels, signal: p.signal, compare: p.compare })
             .collect();
-        let page = self.open.then(|| Page { primitives: Arc::new(primitives), size: world.shape.size(), patches });
+        let page = self.open.then(|| Page { primitives: Arc::new(primitives), size: world.shape.size(), whole: false, patches });
         MenuFrame { page, textures }
     }
 }
 
-/// Runs one egui frame of `ui` at `shape` with `events`, at `time` seconds, adding what it
-/// changed of its pictures to `textures`.
+/// Runs one egui frame of `ui` on a screen of `size` points with `events`, at `time` seconds,
+/// adding what it changed of its pictures to `textures`.
+#[allow(clippy::too_many_arguments)]
 fn run_egui(
     ctx: &egui::Context,
     events: Vec<egui::Event>,
     textures: &mut egui::TexturesDelta,
     time: f64,
     max_texture_side: usize,
-    shape: Shape,
+    size: [f32; 2],
+    pixels_per_point: f32,
     ui: impl FnMut(&egui::Context),
 ) -> egui::FullOutput {
-    let size = shape.size();
     let mut input = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(size[0], size[1]))),
         max_texture_side: Some(max_texture_side),
@@ -1114,7 +1229,7 @@ fn run_egui(
         events,
         ..Default::default()
     };
-    input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(shape.pixels_per_point.max(0.25));
+    input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(pixels_per_point.max(0.25));
     let mut output = ctx.run(input, ui);
     textures.append(std::mem::take(&mut output.textures_delta));
     output
@@ -1138,14 +1253,17 @@ struct Scene<'a> {
     in_headset: bool,
     recenter: &'a Cell<bool>,
     sounds: &'a dyn Sounds,
+    /// See [`Room::insets`].
+    insets: [f32; 4],
 }
 
 /// One frame of the menu: the launcher's settings screen over the darkened game, laid out as
-/// in the launcher's window (below where its title strip is), with the button hints at the
-/// foot. Returns how the player left it, when they did: to quit or restart only once they
+/// in the launcher's window (below where its title strip is) or on its phone screens, with the
+/// button hints at the foot. Returns how the player left it, when they did: to quit or restart only once they
 /// said yes.
 fn draw_screen(ctx: &egui::Context, scene: &Scene, settings: &mut Settings, screen: &mut ScreenState) -> Option<Leave> {
     let Scene { theme, time, tabs, host, in_headset, recenter, sounds, .. } = scene;
+    note_hand(ctx, &scene.keys);
     let rect = ctx.screen_rect();
     let s = interface_scale(rect);
     // While a prompt waits for a key or button, nothing else hears the keys; while a list is
@@ -1172,9 +1290,17 @@ fn draw_screen(ctx: &egui::Context, scene: &Scene, settings: &mut Settings, scre
         }
         theme.fill(ui.painter(), rect, fade(Color32::from_rgb(2, 4, 18), DIM));
         settings::column_shade(ui.painter(), &cx, rect);
-        let area = Rect::from_min_max(pos2(rect.left(), rect.top() + settings::TITLE_STRIP * s), rect.max);
+        let area = if phone() {
+            let [left, top, right, bottom] = scene.insets;
+            Rect::from_min_max(rect.min + vec2(left, top), rect.max - vec2(right, bottom))
+        } else {
+            Rect::from_min_max(pos2(rect.left(), rect.top() + settings::TITLE_STRIP * s), rect.max)
+        };
         let l = settings::layout(area, s, theme.logo_aspect());
-        settings::header(ui.painter(), &cx, &l, NAME);
+        // (A page has the whole of a small phone's screen.)
+        if l.whole.is_none() || screen.focus == Focus::Menu {
+            settings::header(ui.painter(), &cx, &l, NAME);
+        }
         let mut asked = || {
             recenter.set(true);
             if *in_headset {
@@ -1210,7 +1336,9 @@ fn draw_screen(ctx: &egui::Context, scene: &Scene, settings: &mut Settings, scre
             host,
             VrHost { recenter: &mut asked, mode_note },
         );
-        page::button_hints(ui.painter(), &cx, l.footer, settings::hints(screen.focus), true);
+        if !by_finger() {
+            page::button_hints(ui.painter(), &cx, l.footer, settings::hints(screen.focus), true);
+        }
     });
     page::draw_popup(&mut screen.popup, &mut screen.picked, ctx, &cx, rect);
     settings::draw_capture(&mut screen.capture, ctx, &cx, rect);
@@ -1246,12 +1374,12 @@ mod tests {
     use sb4_look::ui::Silent;
     use sb4_settings::{Action, Key, PadButton, ScreenCurve, VR_SCREEN_WIDTH};
     #[cfg(not(target_os = "macos"))]
-    use sb4_settings::{VrSettings, VrTheme};
+    use sb4_settings::{VrSettings, VrView};
 
-    const SHAPE: Shape = Shape { aspect: 16.0 / 9.0, pixels_per_point: 1.5 };
+    const SHAPE: Shape = Shape { aspect: 16.0 / 9.0, pixels_per_point: 1.5, room: Room { height: PAGE_HEIGHT, insets: [0.0; 4] } };
 
     fn world(current: &Settings) -> World<'_> {
-        World { current, shape: SHAPE, held: &[], pad: None, audio_devices: &[], audio_status: (false, "No sound in this test"), sounds: &Silent }
+        World { current, shape: SHAPE, held: &[], pad: None, audio_devices: &[], audio_status: (false, "No sound in this test"), sounds: &Silent, touch: None }
     }
 
     /// One monitor, whatever this machine has.
@@ -1272,7 +1400,7 @@ mod tests {
     fn menu(headset: bool, name: &str) -> SettingsMenu {
         let root = sb4_look::assets::tests::build_test_game(&format!("render-settings-menu-{name}"));
         let look = LookFiles { files: root.join("files"), hd_pack: None, overrides: ThemeOverrides::default() };
-        let running = Running { settings: Settings::default(), vr_page: headset, in_headset: headset, hd_pack: true, texture_pack_files: None, texture_dump: PathBuf::new(), hdr_active: false, screen: None, gpus: Vec::new(), kits: Default::default() };
+        let running = Running { settings: Settings::default(), vr_page: headset, in_headset: headset, hd_pack: true, texture_pack_files: None, texture_dump: PathBuf::new(), hdr_active: false, screen: None, gpus: Vec::new(), kits: Default::default(), region: Default::default() };
         let mut menu = SettingsMenu::new(running, Some(look), 8192);
         let waited = Instant::now();
         while matches!(menu.look, Look::Loading(_)) && waited.elapsed() < Duration::from_secs(20) {
@@ -1303,7 +1431,7 @@ mod tests {
         press(menu, Nav::default(), at, current);
     }
 
-    const NONE: Nav = Nav { up: false, down: false, left: false, right: false, accept: false, back: false, both_sticks: false };
+    const NONE: Nav = Nav { up: false, down: false, left: false, right: false, accept: false, back: false, both_sticks: false, menu: false };
     const UP: Nav = Nav { up: true, ..NONE };
     const DOWN: Nav = Nav { down: true, ..NONE };
     const LEFT: Nav = Nav { left: true, ..NONE };
@@ -1519,28 +1647,21 @@ mod tests {
         let mut at = Instant::now();
         open(&mut menu, &mut at, &current);
         press(&mut menu, DOWN, &mut at, &current);
-        // A carries on into the page, at its first row: the frame rate cap.
+        // A carries on into the page, at its first row: the preset.
         press(&mut menu, ACCEPT, &mut at, &current);
         assert_eq!((menu.screen.tab, menu.screen.focus, menu.screen.row), (Tab::Graphics, Focus::Panel, 0));
-        let update = press(&mut menu, RIGHT, &mut at, &current);
+        let presets = sb4_settings::Preset::ALL;
+        let was = presets.iter().position(|p| Some(*p) == sb4_settings::Preset::of(&current.graphics)).unwrap();
+        let update = press(&mut menu, LEFT, &mut at, &current);
         let changed = changes(&update);
         assert_eq!(changed.len(), 1, "{:?}", update.effects);
-        assert_eq!(changed[0].0, current);
-        assert_eq!(changed[0].1.graphics.framerate_cap, FramerateCap::Monitor);
+        assert_eq!(changed[0].0, current, "each change says what it was before");
+        assert_eq!(sb4_settings::Preset::of(&changed[0].1.graphics), Some(presets[was - 1]));
         assert!(menu.screen.saved_at.is_some(), "saved, and the window says so");
-        // Two rows down: VSync, a choice of three: on with Right, half rate with Right again,
-        // and back to off with Left twice.
-        press(&mut menu, DOWN, &mut at, &current);
-        press(&mut menu, DOWN, &mut at, &current);
-        assert_eq!(menu.screen.row, 2);
-        let update = press(&mut menu, RIGHT, &mut at, &current);
-        assert_eq!(changes(&update)[0].1.graphics.vsync, sb4_settings::Vsync::On);
-        assert!(!changes(&update)[0].0.graphics.vsync.on(), "each change says what it was before");
+        // And back with Right: the preset's settings as they were.
         press(&mut menu, RIGHT, &mut at, &current);
-        assert_eq!(menu.settings.graphics.vsync, sb4_settings::Vsync::Half);
-        press(&mut menu, LEFT, &mut at, &current);
-        press(&mut menu, LEFT, &mut at, &current);
-        assert!(!menu.settings.graphics.vsync.on());
+        assert_eq!(sb4_settings::Preset::of(&menu.settings.graphics), Some(presets[was]));
+        let _ = FramerateCap::ALL;
         // Everything but graphics is as it was.
         assert_eq!(Settings { graphics: current.graphics.clone(), ..menu.settings.clone() }, current);
     }
@@ -1641,8 +1762,9 @@ mod tests {
         let update = press(&mut menu, RIGHT, &mut at, &current);
         assert_eq!(changes(&update)[0].1.play.in_background, sb4_settings::InBackground::Pause);
         press(&mut menu, DOWN, &mut at, &current);
+        // Automatic comes first, so one step right is English.
         let update = press(&mut menu, RIGHT, &mut at, &current);
-        assert_eq!(changes(&update)[0].1.play.language, sb4_settings::Language::French);
+        assert_eq!(changes(&update)[0].1.play.language, sb4_settings::Language::English);
         // Everything but the game's own table is as it was.
         assert_eq!(Settings { play: current.play.clone(), ..menu.settings.clone() }, current);
     }
@@ -1769,11 +1891,12 @@ mod tests {
         assert!(menu.screen.popup.is_some(), "the fourth row is the output device");
     }
 
-    /// The Controls page's row of the first binding: after the prompt style, vibration and its
-    /// strength, the second player, the pointer's source, and the pointer speed, two dead zones,
-    /// the inverted pointer and the trigger threshold, and pointing by turning, its speed, the
-    /// touchpad, the shake and the tilt.
-    const FIRST_BINDING: usize = 15;
+    /// The Controls page's row of the first binding: after the prompt style, vibration, its
+    /// strength and the Wii Remote's speaker on the pad, the real Wii Remote's switch, its sensor bar and its pointer speed, the second
+    /// player, the pointer's source, and the pointer speed, two dead zones, the inverted pointer
+    /// and the trigger threshold, and pointing by turning, its speed, the touchpad, the shake and
+    /// the tilt.
+    const FIRST_BINDING: usize = 19;
 
     #[test]
     fn a_binding_is_taken_from_the_keyboard_and_from_the_gamepad() {
@@ -1819,6 +1942,20 @@ mod tests {
         menu.update(Nav::default(), at, &World { pad: Some(pad), ..world(&current) });
         assert!(menu.screen.capture.is_none());
         assert_eq!(menu.settings.input.gamepad.get(action), Some(GamepadBind::Button(PadButton::North)));
+        // View, bound to nothing, opens and closes the menu; at a prompt it is what is bound.
+        at += Duration::from_millis(20);
+        press(&mut menu, Nav::default(), &mut at, &current);
+        press(&mut menu, ACCEPT, &mut at, &current);
+        assert!(menu.screen.capture.is_some());
+        let mut pad = sb4_input::Pad::default();
+        pad.set_button(PadButton::Select, true);
+        let view = Nav { menu: true, ..Nav::default() };
+        menu.update(view, at, &World { pad: Some(pad), ..world(&current) });
+        assert!(menu.is_open() && menu.screen.capture.is_none());
+        assert_eq!(menu.settings.input.gamepad.get(action), Some(GamepadBind::Button(PadButton::Select)));
+        at += Duration::from_millis(20);
+        menu.update(view, at, &World { pad: Some(pad), ..world(&current) });
+        assert!(menu.is_open(), "still held after the prompt took it: not a press of its own");
         // Closing the menu ends a prompt.
         at += Duration::from_millis(20);
         press(&mut menu, Nav::default(), &mut at, &current);
@@ -1831,7 +1968,10 @@ mod tests {
     #[test]
     fn a_display_list_takes_the_keys_and_back_closes_only_the_list() {
         let mut menu = menu(false, "list");
-        let current = Settings::default();
+        // A window, whose size is chosen from a list.
+        let mut current = Settings::default();
+        current.display.window_mode = sb4_settings::WindowMode::Windowed;
+        (current.display.width, current.display.height) = (1920, 1080);
         let mut at = Instant::now();
         open(&mut menu, &mut at, &current);
         press(&mut menu, ACCEPT, &mut at, &current);
@@ -1846,7 +1986,7 @@ mod tests {
         assert!(menu.screen.popup.is_none());
         assert!(menu.is_open(), "B closed the list only");
         assert_eq!(menu.screen.focus, Focus::Panel);
-        // The resolution's list, a row further down: picking from it changes the settings.
+        // The window size's list, a row further down: picking from it changes the settings.
         press(&mut menu, DOWN, &mut at, &current);
         press(&mut menu, ACCEPT, &mut at, &current);
         assert!(menu.screen.popup.is_some());
@@ -1862,21 +2002,19 @@ mod tests {
     // A headset is never used on macOS, which has no VR runtime.
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn in_a_headset_it_opens_on_the_vr_pages_place_and_changes_it_at_once() {
-        let mut menu = menu(true, "place");
+    fn in_a_headset_it_opens_on_the_vr_pages_view_and_changes_it_at_once() {
+        let mut menu = menu(true, "view");
         let current = Settings::default();
         let mut at = Instant::now();
         open(&mut menu, &mut at, &current);
         assert!(menu.is_open());
-        // After Resume and the five other pages.
-        assert_eq!((menu.screen.tab, menu.screen.focus, menu.screen.row, menu.screen.cursor), (Tab::Vr, Focus::Panel, 1, 6));
-        // The room a new settings file starts with is the list's last: left is the one before.
-        assert_eq!(VrTheme::ALL.last(), Some(&current.vr.theme));
-        let update = press(&mut menu, LEFT, &mut at, &current);
+        // After Resume and the five other pages; under VR mode and VR server.
+        assert_eq!((menu.screen.tab, menu.screen.focus, menu.screen.row, menu.screen.cursor), (Tab::Vr, Focus::Panel, 2, 6));
+        assert_eq!(current.vr.view, VrView::Theater);
+        let update = press(&mut menu, RIGHT, &mut at, &current);
         let changed = changes(&update);
         assert_eq!(changed.len(), 1, "{:?}", update.effects);
-        let themes = VrTheme::ALL;
-        assert_eq!(changed[0].1.vr.theme, themes[themes.len() - 2]);
+        assert_eq!(changed[0].1.vr.view, VrView::Immersive);
         assert!(menu.screen.saved_at.is_some(), "saved, and the window says so");
     }
 
@@ -1888,8 +2026,11 @@ mod tests {
         let current = Settings { vr: VrSettings { screen_width: 4.0, ..Default::default() }, ..Default::default() };
         let mut at = Instant::now();
         open(&mut menu, &mut at, &current);
-        press(&mut menu, DOWN, &mut at, &current);
-        assert_eq!(menu.screen.row, 2);
+        // From the View, past Immersive and First person's eight rows and the theater's Place, to Width.
+        for _ in 0..10 {
+            press(&mut menu, DOWN, &mut at, &current);
+        }
+        assert_eq!(menu.screen.row, 12);
         press(&mut menu, RIGHT, &mut at, &current);
         assert!((menu.settings.vr.screen_width - 4.25).abs() < 1e-4, "{}", menu.settings.vr.screen_width);
         for _ in 0..60 {
@@ -1907,16 +2048,16 @@ mod tests {
         let mut at = Instant::now();
         open(&mut menu, &mut at, &current);
         menu.update(DOWN, at, &world(&current));
-        assert_eq!(menu.screen.row, 2);
+        assert_eq!(menu.screen.row, 3);
         at += Duration::from_millis(200);
         menu.update(DOWN, at, &world(&current));
-        assert_eq!(menu.screen.row, 2, "not yet");
+        assert_eq!(menu.screen.row, 3, "not yet");
         at += Duration::from_millis(250);
         menu.update(DOWN, at, &world(&current));
-        assert_eq!(menu.screen.row, 3);
+        assert_eq!(menu.screen.row, 4);
         at += Duration::from_millis(120);
         menu.update(DOWN, at, &world(&current));
-        assert_eq!(menu.screen.row, 4);
+        assert_eq!(menu.screen.row, 5);
     }
 
     #[test]
@@ -1946,10 +2087,27 @@ mod tests {
     }
 
     #[test]
+    fn a_gamepads_view_opens_and_closes_it_at_once_once_a_press() {
+        let mut menu = menu(false, "view");
+        let current = Settings::default();
+        let mut at = Instant::now();
+        let view = Nav { menu: true, ..Default::default() };
+        menu.update(view, at, &world(&current));
+        assert!(menu.is_open(), "at once, not held");
+        at += Duration::from_millis(1500);
+        menu.update(view, at, &world(&current));
+        assert!(menu.is_open(), "once per press");
+        menu.update(Nav::default(), at, &world(&current));
+        at += Duration::from_millis(20);
+        menu.update(view, at, &world(&current));
+        assert!(!menu.is_open(), "pressed again, it closes");
+    }
+
+    #[test]
     fn asked_to_open_while_its_look_is_read_it_opens_once_read_without_the_presses_made_before() {
         let root = sb4_look::assets::tests::build_test_game("render-settings-menu-early");
         let files = LookFiles { files: root.join("files"), hd_pack: None, overrides: ThemeOverrides::default() };
-        let running = || Running { settings: Settings::default(), vr_page: false, in_headset: false, hd_pack: false, texture_pack_files: None, texture_dump: PathBuf::new(), hdr_active: false, screen: None, gpus: Vec::new(), kits: Default::default() };
+        let running = || Running { settings: Settings::default(), vr_page: false, in_headset: false, hd_pack: false, texture_pack_files: None, texture_dump: PathBuf::new(), hdr_active: false, screen: None, gpus: Vec::new(), kits: Default::default(), region: Default::default() };
         let mut menu = SettingsMenu::new(running(), None, 8192);
         let (tx, rx) = channel();
         menu.look = Look::Loading(rx);
@@ -2030,23 +2188,24 @@ mod tests {
             effects
         };
         // The menu's third item, after Resume and Display, as the launcher lays it out at
-        // 1280 x 720: Graphics.
+        // 1280 x 720: Graphics; then the second, Display.
         let l = settings::layout(Rect::from_min_max(pos2(0.0, settings::TITLE_STRIP), pos2(1280.0, 720.0)), 1.0, menu_logo_aspect(&menu));
         let row = sb4_look::ui::widgets::menu_row(sb4_look::ui::widgets::MENU_TEXT);
         click(&mut menu, [l.menu.left() + 60.0, l.menu.top() + row * 2.5]);
         assert_eq!(menu.screen.tab, Tab::Graphics);
-        // Its VSync switch: the third row of the page (rows are 48 points apart under the
-        // heading), and the On half of its Off / On control, which starts where the labels end.
+        click(&mut menu, [l.menu.left() + 60.0, l.menu.top() + row * 1.5]);
+        assert_eq!(menu.screen.tab, Tab::Display);
+        // Its window mode: the first row of the page (under the heading, rows 48 points apart),
+        // and the Windowed third of its control, which starts where the labels end.
         let content = page::panel_content(l.panel, 1.0);
         let (left, width) = (content.left() + 26.0, content.width() - 44.0);
-        let on = [left + width * 0.36 + 180.0, content.top() + 4.0 + 48.0 * 3.0 + 20.0];
-        assert!(!menu.settings.graphics.vsync.on());
-        let effects = click(&mut menu, on);
+        let windowed = [left + width * 0.36 + 80.0, content.top() + 4.0 + 48.0 + 20.0];
+        assert_eq!(menu.settings.display.window_mode, sb4_settings::WindowMode::Borderless);
+        let effects = click(&mut menu, windowed);
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::Changed { before, after } if !before.graphics.vsync.on() && after.graphics.vsync.on())),
-            "a click on On switches VSync on: {effects:?}"
+            effects.iter().any(|e| matches!(e, Effect::Changed { after, .. } if after.display.window_mode == sb4_settings::WindowMode::Windowed)),
+            "a click on Windowed makes a window: {effects:?}"
         );
-        assert!(menu.settings.graphics.vsync.on());
     }
 
     /// The bar stays on the item the pointer was last over when it goes to the page or off the
@@ -2173,6 +2332,72 @@ mod tests {
         assert!(menu.screen.capture.is_none(), "cleared, not asked for anew");
     }
 
+    #[test]
+    fn a_finger_held_on_a_binding_clears_it_on_a_phone() {
+        sb4_look::ui::set_phone(true);
+        let mut menu = menu(false, "hold");
+        let current = Settings::default();
+        let phone = Shape { aspect: 1690.0 / 780.0, pixels_per_point: 2.0, room: Room::on_a_phone(780.0, 2.0, [0.0; 4]) };
+        let world = || World { shape: phone, ..world(&current) };
+        let mut at = Instant::now();
+        let mut effects = Vec::new();
+        let mut draw = |menu: &mut SettingsMenu, nav: Nav, ms: u64| {
+            at += Duration::from_millis(ms);
+            effects.extend(menu.update(nav, at, &world()).effects);
+        };
+        menu.start_on(Tab::Controls);
+        menu.toggle(&current);
+        draw(&mut menu, NONE, 20);
+        draw(&mut menu, ACCEPT, 20);
+        // Down the page until the first button that is bound is well in view.
+        let bound = |menu: &SettingsMenu| {
+            Action::ALL.into_iter().filter(|a| menu.settings.input.gamepad.get(*a).is_some()).find_map(|a| {
+                let place = menu.ctx.read_response(egui::Id::new(("bind", a, 2usize)))?.rect.center();
+                (120.0..270.0).contains(&place.y).then_some((a, [place.x, place.y]))
+            })
+        };
+        let mut steps = 0;
+        while bound(&menu).is_none() {
+            steps += 1;
+            assert!(steps < 80, "no binding came into view");
+            draw(&mut menu, DOWN, 20);
+            for _ in 0..12 {
+                std::thread::sleep(Duration::from_millis(5));
+                draw(&mut menu, NONE, 20);
+            }
+        }
+        // (The first touch after the keys lays the page out anew, without their hints: one beside
+        // everything, and then it rests.)
+        let beside = [420.0, 12.0];
+        for down in [true, false] {
+            menu.pointer(Pointer::Button { at: beside, button: egui::PointerButton::Primary, down });
+            draw(&mut menu, NONE, 20);
+        }
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(5));
+            draw(&mut menu, NONE, 20);
+        }
+        let (action, p) = bound(&menu).expect("a binding is still in view");
+        menu.pointer(Pointer::Moved(p));
+        menu.pointer(Pointer::Button { at: p, button: egui::PointerButton::Primary, down: true });
+        draw(&mut menu, NONE, 20);
+        assert!(menu.settings.input.gamepad.get(action).is_some());
+        // (egui goes by the real clock.)
+        let held = Instant::now();
+        while menu.settings.input.gamepad.get(action).is_some() {
+            assert!(held.elapsed() < Duration::from_secs(5), "held long enough");
+            std::thread::sleep(Duration::from_millis(20));
+            draw(&mut menu, NONE, 20);
+        }
+        assert!(held.elapsed() > Duration::from_millis(500), "a tap does not clear it");
+        menu.pointer(Pointer::Button { at: p, button: egui::PointerButton::Primary, down: false });
+        draw(&mut menu, NONE, 20);
+        draw(&mut menu, NONE, 20);
+        assert!(menu.settings.input.gamepad.get(action).is_none() && menu.screen.capture.is_none(), "letting go asks for nothing");
+        assert!(!menu.ctx.input(|i| i.any_touches()));
+        sb4_look::ui::set_phone(false);
+    }
+
     fn menu_logo_aspect(menu: &SettingsMenu) -> Option<f32> {
         match &menu.look {
             Look::Ready(theme) => theme.logo_aspect(),
@@ -2246,8 +2471,8 @@ mod tests {
         let current = Settings { vr: vr.clone(), ..Default::default() };
         let mut at = Instant::now();
         open(&mut menu, &mut at, &current);
-        // Position (row 5): A recenters.
-        for _ in 0..4 {
+        // Position (row 16, under the Curve slider and its presets): A recenters.
+        for _ in 0..14 {
             press(&mut menu, DOWN, &mut at, &current);
         }
         let update = press(&mut menu, ACCEPT, &mut at, &current);
@@ -2327,7 +2552,8 @@ mod tests {
             hdr_active: true,
             screen: Some(sb4_look::hdr::Screen { capable: true, on: true, sdr_white: Some(240.0), peak: Some(1000.0), full_frame: Some(400.0) }),
             gpus: vec!["NVIDIA GeForce RTX 4070 Ti SUPER".into(), "AMD Radeon(TM) Graphics".into()],
-            kits: settings::Kits { reflex: true, fsr: true, xess: true, dlss: true, fsr_frame_generation: true, dlss_frame_generation: true, ray_tracing: true },
+            kits: settings::Kits { reflex: true, own_low_latency: false, fsr: true, fsr_kit: true, fsr4: true, fsr4_falls_back: false, xess: true, dlss: true, metalfx: true, fsr_frame_generation: true, dlss_frame_generation: true, ray_tracing: true },
+            region: Default::default(),
         };
         let mut menu = SettingsMenu::new(running, Some(look), 8192);
         let waited = Instant::now();
@@ -2372,13 +2598,13 @@ mod tests {
     /// text. A path or a device name cut ("ElidedUnknown") is allowed and left out.
     fn watched(menu: &mut SettingsMenu, aspect: f32, place: &str, seen: &mut std::collections::HashSet<String>) -> Vec<String> {
         use sb4_look::ui::theme::{CutKind, overlapping};
-        let shape = Shape { aspect, pixels_per_point: 1.0 };
+        let shape = Shape { aspect, pixels_per_point: 1.0, room: Room::default() };
         let [width, height] = shape.size();
         let s = interface_scale(Rect::from_min_size(Pos2::ZERO, vec2(width, height)));
         let devices: Vec<String> = TEST_DEVICES.iter().map(|d| d.to_string()).collect();
         let current = Settings::default();
         let status = format!("Playing on {}", TEST_DEVICES[0]);
-        let world = World { current: &current, shape, held: &[], pad: None, audio_devices: &devices, audio_status: (true, &status), sounds: &Silent };
+        let world = World { current: &current, shape, held: &[], pad: None, audio_devices: &devices, audio_status: (true, &status), sounds: &Silent, touch: None };
         let mut at = Instant::now();
         for _ in 0..2 {
             menu.drawn = None;
@@ -2408,11 +2634,12 @@ mod tests {
     fn sweep(menu: &mut SettingsMenu, state: &str, seen: &mut std::collections::HashSet<String>) -> Vec<String> {
         let lists = |tab| -> &'static [&'static str] {
             match tab {
-                Tab::Display => &["monitor", "resolution", "refresh"],
-                Tab::Graphics => &["upscale_quality", "internal_resolution", "gpu"],
+                Tab::Display => &["monitor", "resolution", "screen_mode"],
+                Tab::Graphics => &["upscaler", "render_resolution", "gpu"],
                 Tab::Audio => &["audio_device"],
-                Tab::Controls => &["prompts"],
-                Tab::Game | Tab::Archipelago => &[],
+                Tab::Controls => &["co_star", "prompts"],
+                Tab::Game => &["language"],
+                Tab::Archipelago => &[],
                 Tab::Vr => &["vr_theme", "vr_resolution"],
             }
         };
@@ -2449,7 +2676,9 @@ mod tests {
         // The sweep reached the states it sets up: a few of their texts.
         for text in [
             "NVIDIA DLSS",
-            "Ultra performance",
+            "Your own size",
+            "Screen mode",
+            "Frames a second",
             "HDR Calibration",
             "Always these, whatever you play on.",
             "R Stick Click",
@@ -2500,10 +2729,14 @@ mod tests {
             found.extend(sweep(&mut menu, name, &mut seen));
 
             // Every upscaler, with Reflex boosting; the widest screens; a texture pack and dumping.
-            for upscaler in [Upscaler::Fsr, Upscaler::Xess, Upscaler::Dlss] {
+            for upscaler in [Upscaler::Fsr, Upscaler::Fsr4, Upscaler::Xess, Upscaler::Dlss, Upscaler::MetalFx] {
                 reset(&mut menu);
                 menu.settings.graphics.upscaler = upscaler;
                 menu.settings.graphics.reflex = sb4_settings::Reflex::Boost;
+                // (FSR with the player's own size, and its row.)
+                if upscaler == Upscaler::Fsr {
+                    menu.settings.graphics.upscale_quality = sb4_settings::UpscaleQuality::Custom;
+                }
                 found.extend(sweep(&mut menu, &format!("{name}, {upscaler:?}"), &mut seen));
             }
             reset(&mut menu);
@@ -2522,6 +2755,12 @@ mod tests {
             menu.settings.display.monitor_name = r"\\.\DISPLAY2".into();
             found.extend(sweep(&mut menu, &format!("{name}, changed for the next start"), &mut seen));
             menu.running.settings.graphics.texture_pack_folder = None;
+            // Fullscreen, its list of the screen's modes; a frame rate cap of its own.
+            reset(&mut menu);
+            menu.settings.display.window_mode = sb4_settings::WindowMode::Fullscreen;
+            menu.settings.display.refresh_rate = 144;
+            menu.settings.graphics.framerate_cap = sb4_settings::FramerateCap::Custom;
+            found.extend(sweep(&mut menu, &format!("{name}, fullscreen"), &mut seen));
 
             // The HDR calibration, with the picture in HDR and not.
             for active in [true, false] {
@@ -2549,7 +2788,7 @@ mod tests {
                     found.extend(watched(&mut menu, aspect, &format!("{name}, prompts {prompts:?}"), &mut seen));
                 }
             }
-            for co_star in [CoStar::Mouse, CoStar::Gamepad, CoStar::Headset] {
+            for co_star in [CoStar::Mouse, CoStar::Gamepad, CoStar::WiiRemote, CoStar::Headset] {
                 reset(&mut menu);
                 menu.settings.input.co_star = co_star;
                 menu.start_on(Tab::Controls);
@@ -2621,7 +2860,7 @@ mod tests {
                 reset(&mut menu);
                 menu.settings.vr.screen_width = VR_SCREEN_WIDTH.1;
                 menu.settings.vr.screen_distance = VR_SCREEN_DISTANCE.0;
-                menu.settings.vr.curve = ScreenCurve::AroundYou;
+                menu.settings.vr.set_curve(ScreenCurve::AroundYou);
                 menu.start_on(Tab::Vr);
                 for aspect in ASPECTS {
                     found.extend(watched(&mut menu, aspect, &format!("{name}, widest screen"), &mut seen));

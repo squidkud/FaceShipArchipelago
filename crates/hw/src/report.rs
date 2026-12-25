@@ -106,21 +106,29 @@ pub fn format(mem: Mem, format: u32, args: &mut GuestArgs) -> String {
             }
             i += 1;
         }
-        let number = |i: &mut usize, args: &mut GuestArgs| -> Option<usize> {
+        // (A width or precision the game passes, `*`, may be below nought: as C has it, a width
+        // then asks for the text on the left, and a precision is as if none were given. Neither
+        // is let past a page of text.)
+        const MOST: i64 = 4096;
+        let number = |i: &mut usize, args: &mut GuestArgs| -> Option<i64> {
             if fmt.get(*i) == Some(&'*') {
                 *i += 1;
-                return Some(args.next_u32() as i32 as isize as usize);
+                return Some(args.next_u32() as i32 as i64);
             }
             let start = *i;
             while fmt.get(*i).is_some_and(|d| d.is_ascii_digit()) {
                 *i += 1;
             }
-            fmt[start..*i].iter().collect::<String>().parse().ok()
+            fmt[start..*i].iter().collect::<String>().parse::<i64>().ok()
         };
         let width = number(&mut i, args).unwrap_or(0);
+        if width < 0 {
+            left = true;
+        }
+        let width = width.unsigned_abs().min(MOST as u64) as usize;
         let precision = if fmt.get(i) == Some(&'.') {
             i += 1;
-            Some(number(&mut i, args).unwrap_or(0))
+            number(&mut i, args).unwrap_or(0).try_into().ok().map(|p: usize| p.min(MOST as usize))
         } else {
             None
         };
@@ -194,7 +202,7 @@ mod tests {
         cpu.r[4] = (-7i32) as u32;
         cpu.r[5] = 0xBEEF;
         cpu.r[6] = 0x8000_1100;
-        cpu.f[1].0 = 3.14159;
+        cpu.f[1].0 = std::f64::consts::PI;
         cpu.r[7] = b'Z' as u32;
         cpu.r[8] = 42;
         cpu.r[9] = 3;

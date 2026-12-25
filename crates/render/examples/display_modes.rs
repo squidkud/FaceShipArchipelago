@@ -1,6 +1,7 @@
 //! Prints the display modes each display lists and the one a fullscreen setting would choose,
 //! without switching anything: `cargo run -p sb4-render --example display_modes`, or with a
 //! setting to try, `... -- 1920x1200 60` (pixels, then the refresh rate in Hz; 0 is the current one).
+//! On Linux it prints the monitors as the settings list them, with what each is known by.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -58,7 +59,24 @@ fn main() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn main() {
-    println!("display_modes is for macOS: it reads the modes CoreGraphics lists.");
+    if let Err(e) = sb4_sdl::init(sb4_sdl::INIT_VIDEO).and_then(|()| sb4_look::monitors::read_through_sdl()) {
+        eprintln!("display_modes: {e}");
+        std::process::exit(1);
+    }
+    for monitor in sb4_look::monitors::enumerate() {
+        let now = monitor.current;
+        println!("\n{}{} (kept as \"{}\")", monitor.label, if monitor.primary { ", the primary one" } else { "" }, monitor.id);
+        println!("  desktop mode: {}x{} at {} Hz", now.width, now.height, now.refresh);
+        for (w, h) in monitor.resolutions() {
+            let rates: Vec<String> = monitor.modes.iter().filter(|m| (m.width, m.height) == (w, h)).map(|m| m.refresh.to_string()).collect();
+            println!("    {w}x{h}: {} Hz", rates.join(", "));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn main() {
+    println!("display_modes is for macOS and Linux.");
 }

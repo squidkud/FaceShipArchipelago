@@ -1,4 +1,4 @@
-//! The launcher's screens: Home, Game Files, Settings, Music and Updates. Each is laid out the same way:
+//! The launcher's screens: Home, Game Files, Settings, Music, Mods (`mods_page.rs`) and Updates. Each is laid out the same way:
 //! the game's logo at the top left with the launcher's name under it, a big menu down the left,
 //! a framed panel on the right, and the version and button hints along the bottom.
 //!
@@ -9,27 +9,17 @@
 use crate::gamefiles::Check;
 use crate::state::{Focus, PathTarget, Screen, State};
 use crate::ui::theme::{Face, Ink};
-use crate::ui::widgets::{self, Kind, MENU_TEXT, MenuItem, ROW, Rows, SMALL, TEXT};
+use crate::ui::widgets::{self, Kind, MenuItem, ROW, Rows, SMALL, TEXT};
 use crate::ui::{Cx, NavInput, Sfx, color, fade};
-use eframe::egui::{Align2, Color32, Id, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, Id, Rect, Sense, Ui, pos2, vec2};
 use sb4_look::page;
 use sb4_look::settings::{self, Tab};
+use sb4_look::ui::{by_finger, phone};
 pub use sb4_look::settings::{Layout, layout};
 
 /// The recompilation's name.
-pub const APP_NAME: &str = "Starship";
+pub const APP_NAME: &str = "FaceShip";
 pub const LAUNCHER_NAME: &str = "FaceShip Archipelago Launcher";
-
-/// The region a game id is for, from its fourth letter.
-fn region(game_id: &str) -> &'static str {
-    match game_id.as_bytes().get(3) {
-        Some(b'E') => "North America",
-        Some(b'P') => "Europe",
-        Some(b'J') => "Japan",
-        Some(b'K') => "Korea",
-        _ => "Unknown region",
-    }
-}
 
 impl State {
     /// The menu moves this frame, unless a list, prompt or message has them.
@@ -38,7 +28,10 @@ impl State {
             || self.modal.is_some()
             || self.capture.is_some()
             || self.dialog.is_some()
+            || self.app.busy()
             || self.update_question_up()
+            || self.hd_question_up()
+            || self.mods_question_up()
             || self.saves.busy()
         {
             NavInput::default()
@@ -51,18 +44,22 @@ impl State {
     pub fn draw_screen(&mut self, ui: &mut Ui, cx: &Cx) {
         let area = ui.max_rect();
         let l = layout(area, cx.s, cx.theme.logo_aspect());
-        self.draw_header(ui, cx, &l);
+        if self.logo_shown(&l) {
+            self.draw_header(ui, cx, &l);
+        }
         let nav = self.nav(cx);
         if self.game_running {
             self.draw_running(ui, cx, nav);
         } else {
             match self.screen {
                 Screen::Home => self.draw_home(ui, cx, &l, nav),
+                Screen::Files if self.host.is_some() => self.draw_app_files(ui, cx, &l, nav),
                 Screen::Files => self.draw_files(ui, cx, &l, nav),
                 Screen::Settings => self.draw_settings(ui, cx, &l, nav),
                 Screen::Music => self.draw_music(ui, cx, &l, nav),
                 Screen::Updates => self.draw_updates(ui, cx, &l, nav),
                 Screen::Archipelago => self.draw_pages(ui, cx, &l, nav, &[Tab::Archipelago]),
+                Screen::Mods => self.draw_mods(ui, cx, &l, nav),
             }
         }
         self.draw_footer(ui, cx, &l);
@@ -101,8 +98,9 @@ impl State {
 
         let title = cx.theme.game_title.as_deref().unwrap_or(APP_NAME);
         let line = format!("{title} is running");
-        let size = 60.0 * s;
-        let fitted = cx.theme.fit(Face::Title, &line, size, width);
+        // (Smaller where the window is too narrow for it.)
+        let size = 60.0 * s * (width / cx.theme.measure(Face::Title, &line, 60.0 * s).max(1.0)).clamp(0.5, 1.0);
+        let fitted = cx.theme.fit(Face::Title, &line, size, width + 1.0);
         cx.theme.text_ink(
             painter,
             Face::Title,
@@ -135,6 +133,18 @@ impl State {
     // What every screen has
     // -----------------------------------------------------------------------------------------
 
+    /// Whether the logo has a place on the screen that is up: always, but on a small phone's
+    /// screen only beside a menu that has nothing else beside it.
+    fn logo_shown(&self, l: &Layout) -> bool {
+        l.whole.is_none()
+            || !self.game_running
+                && match self.screen {
+                    Screen::Home => true,
+                    Screen::Settings | Screen::Mods => self.focus == Focus::Menu,
+                    Screen::Files | Screen::Music | Screen::Updates | Screen::Archipelago => false,
+                }
+    }
+
     fn draw_header(&self, ui: &Ui, cx: &Cx, l: &Layout) {
         settings::header(ui.painter(), cx, l, APP_NAME);
     }
@@ -143,15 +153,22 @@ impl State {
         let s = cx.s;
         let painter = ui.painter();
         let f = l.footer;
-        cx.theme.text_ink(
-            painter,
-            Face::Body,
-            f.left_center(),
-            Align2::LEFT_CENTER,
-            &format!("FaceShip Archipelago Launcher v{} based on FaceShip by tangerineturtle1 on GitHub", env!("CARGO_PKG_VERSION")),
-            SMALL * s,
-            Ink::plain(color::FAINT),
-        );
+        // (On a small phone's screen there is room for its name while no buttons are named.)
+        if l.whole.is_none() || by_finger() && self.logo_shown(l) {
+            let (at, align) = if l.whole.is_none() { (f.left_center(), Align2::LEFT_CENTER) } else { (f.center(), Align2::CENTER_CENTER) };
+            cx.theme.text_ink(
+                painter,
+                Face::Body,
+                at,
+                align,
+                &format!("{LAUNCHER_NAME} v{} based on FaceShip by tangerineturtle1 on GitHub", env!("CARGO_PKG_VERSION")),
+                SMALL * s,
+                Ink::plain(color::FAINT),
+            );
+        }
+        if by_finger() {
+            return;
+        }
         // The game's own A and B button pictures, with what they do here.
         let hints: &[(char, &str)] = match (self.screen, self.focus) {
             _ if self.game_running => &[('0', "Show the game")],
@@ -174,18 +191,8 @@ impl State {
     ) -> Option<usize> {
         let mut cursor = *self.cursor();
         let before = cursor;
-        let picked = widgets::menu(
-            ui,
-            cx,
-            Id::new(name),
-            l.menu.left(),
-            l.menu.top(),
-            l.menu.width(),
-            MENU_TEXT * cx.s,
-            items,
-            &mut cursor,
-            nav,
-        );
+        let (top, text) = l.menu_lines(items.len(), cx.s);
+        let picked = widgets::menu(ui, cx, Id::new(name), l.menu.left(), top, l.menu.width(), text, items, &mut cursor, nav);
         *self.cursor() = cursor;
         // The pointer moving the cursor takes the keys back to the menu.
         if cursor != before && self.focus == Focus::Panel {
@@ -195,7 +202,7 @@ impl State {
     }
 
     /// Up, Down and Back while the keys are in the panel. Returns the moves left for the menu.
-    fn panel_keys(&mut self, nav: NavInput) -> NavInput {
+    pub(crate) fn panel_keys(&mut self, nav: NavInput) -> NavInput {
         if self.focus != Focus::Panel {
             return nav;
         }
@@ -236,39 +243,44 @@ impl State {
     // -----------------------------------------------------------------------------------------
 
     fn draw_home(&mut self, ui: &mut Ui, cx: &Cx, l: &Layout, nav: NavInput) {
-        const QUIT: usize = 6;
-        let items = [
+        let mut items = vec![
             MenuItem::new("Play").silent(),
             MenuItem::new("Archipelago Settings"),
             MenuItem::new("Game Files"),
+            MenuItem::new("Mods"),
             MenuItem::new("Settings"),
             MenuItem::new("Music"),
-            MenuItem::new("Check for Updates"),
-            MenuItem::new("Quit").back(),
         ];
+        // (On a phone a new version is a new app, which the system installs.)
+        if !phone() {
+            items.push(MenuItem::new("Check for Updates"));
+        }
+        items.push(MenuItem::new("Quit").back());
+        let quit = items.len() - 1;
         // Back moves to Quit; Back on Quit quits.
         if nav.back {
-            if *self.cursor() == QUIT {
+            if *self.cursor() == quit {
                 self.want_quit = true;
             } else {
-                *self.cursor() = QUIT;
+                *self.cursor() = quit;
                 cx.sfx(Sfx::Back);
             }
         }
         let picked = self.screen_menu(ui, cx, l, "home_menu", &items, nav);
         // No page follows Home's cursor, so it goes with the bar: Back does not quit from a Quit
         // the pointer has left. Nor from one it only rests on: Back goes there first.
-        if let Some(on) = widgets::menu_bar(ui.ctx(), Id::new("home_menu")).filter(|&on| on != QUIT) {
+        if let Some(on) = widgets::menu_bar(ui.ctx(), Id::new("home_menu")).filter(|&on| on != quit) {
             *self.cursor() = on;
         }
         match picked {
             Some(0) => self.want_play = true,
             Some(1) => self.go(Screen::Archipelago, cx.time),
             Some(2) => self.go(Screen::Files, cx.time),
-            Some(3) => self.go(Screen::Settings, cx.time),
-            Some(4) => self.go(Screen::Music, cx.time),
-            Some(5) => self.go(Screen::Updates, cx.time),
-            Some(QUIT) => self.want_quit = true,
+            Some(3) => self.go(Screen::Mods, cx.time),
+            Some(4) => self.go(Screen::Settings, cx.time),
+            Some(5) => self.go(Screen::Music, cx.time),
+            Some(i) if i == quit => self.want_quit = true,
+            Some(6) => self.go(Screen::Updates, cx.time),
             _ => {}
         }
         self.home_status(ui, cx, l);
@@ -302,16 +314,28 @@ impl State {
         let painter = ui.painter();
         let mut lines: Vec<(Color32, String)> = Vec::new();
         if self.checks.ready() {
-            let id = sb4_settings::GAME_ID;
-            lines.push((color::PLATE_TEXT, format!("Installed - {}", region(id))));
+            // The version the files are of: the one that will be played.
+            let region = self.files_version.unwrap_or_default();
+            lines.push((color::PLATE_TEXT, format!("Installed - {}", region.name())));
         } else {
             lines.push((color::ORANGE_DEEP, "Game files needed".to_string()));
         }
-        if !self.game_built {
+        if !self.game_built && self.host.is_some() {
+            lines.push((color::ORANGE_DEEP, "Game program needed".to_string()));
+        } else if !self.game_built {
             let exe = crate::state::game_exe_name();
             lines.push((color::ORANGE_DEEP, format!("{exe} not found")));
         }
-        if self.settings.graphics.hd_textures && self.hd_pack.is_none() {
+        // The program is of another version than the files: the plate says so, and Play asks.
+        if self.host.is_some() && self.version_mismatch().is_some() {
+            lines.push((color::ORANGE_DEEP, "Game program for another version".to_string()));
+        } else if self.version_mismatch().is_some()
+            && matches!(self.updates.change.status, crate::updates::change::Status::Idle | crate::updates::change::Status::Done { .. })
+        {
+            lines.push((color::ORANGE_DEEP, "Game built for another version: Play changes it".to_string()));
+        }
+        // (In an app they come with the game bundle, or not at all.)
+        if self.settings.graphics.hd_textures && self.hd_pack.is_none() && self.host.is_none() {
             lines.push((color::ORANGE_DEEP, "HD textures not built".to_string()));
         }
         if self.look_loading {
@@ -368,22 +392,33 @@ impl State {
         const RELOAD: usize = 4;
         const IMPORT: usize = 5;
         const OPTIONS: usize = 6;
-        const BACK: usize = 7;
+        // The game's program for the version of the files, where it is another: before Back.
+        let mismatch = self.version_mismatch();
+        let version = mismatch.map(|_| OPTIONS + 1);
+        let back = OPTIONS + 1 + usize::from(mismatch.is_some());
         // The save's lists open over the window at the right.
         let anchor_width = (l.panel.width() - 80.0 * cx.s).max(200.0 * cx.s);
         self.saves.anchor = Some(Rect::from_min_size(l.panel.min + vec2(40.0 * cx.s, 96.0 * cx.s), vec2(anchor_width, 40.0 * cx.s)));
         self.poll_saves(cx.time);
         let can_reload = self.checks.extracted_dir.is_usable() && !self.look_loading;
-        let items = [
+        let mut items = vec![
             MenuItem::new("Game Folder"),
             MenuItem::new("Disc Image"),
             MenuItem::new("Common Key"),
-            MenuItem::new("Extract Disc").enabled(self.checks.can_extract() && !self.checks.ready() && self.extraction.is_none()),
+            MenuItem::new("Extract Disc").enabled(self.can_extract_now()),
             MenuItem::new("Reload Look").enabled(can_reload),
             MenuItem::new("Import Save"),
             MenuItem::new("Save Options"),
-            MenuItem::new("Back").back(),
         ];
+        if mismatch.is_some() {
+            items.push(MenuItem::new("Change Version").enabled(!self.updates.busy()));
+        }
+        items.push(MenuItem::new("Back").back());
+        // Back moves when the line before it comes or goes: a cursor that was on it goes with it.
+        if self.files_back != back && *self.cursor() == self.files_back && self.files_back != 0 {
+            *self.cursor() = back;
+        }
+        self.files_back = back;
         if nav.back {
             cx.sfx(Sfx::Back);
             self.go(Screen::Home, cx.time);
@@ -400,7 +435,12 @@ impl State {
             Some(RELOAD) => self.want_reload_look = true,
             Some(IMPORT) => self.open_import_list(cx.time),
             Some(OPTIONS) => self.open_options_list(cx.time),
-            Some(BACK) => self.go(Screen::Home, cx.time),
+            Some(i) if Some(i) == version => {
+                if let Some((files, _)) = mismatch {
+                    self.ask_version_change(files, cx.time);
+                }
+            }
+            Some(i) if i == back => self.go(Screen::Home, cx.time),
             _ => {}
         }
         // The path of the item the bar is on is marked in the window.
@@ -430,6 +470,9 @@ impl State {
                 "An extracted game folder, or a disc image to extract one from (with its key file, for a .wbfs or .iso).",
                 color::DIM,
             );
+            // Where the program is built for another version than the files are: said first, where
+            // the files are chosen.
+            state.game_program_version_rows(ui, cx, rows);
             rows.space(8.0);
             for (target, label, hint) in [
                 (
@@ -460,7 +503,7 @@ impl State {
                 };
                 rows.note(ui, cx, &text, color::ACCENT);
                 rows.note(ui, cx, &format!("Into {}", job.dest.display()), color::FAINT);
-            } else if state.checks.can_extract() && !state.checks.ready() {
+            } else if state.can_extract_now() {
                 rows.note(
                     ui,
                     cx,
@@ -603,11 +646,14 @@ impl State {
             }
         };
         let choose_pack = std::cell::Cell::new(false);
+        // What the pack is, what making it takes and its buttons, under the HD textures switch.
+        self.hd_seen();
+        settings::set_pack_row(ui.ctx(), self.hd_row());
         let pack_files = self.texture_pack_count();
         let dump_folder = self.texture_dump.clone();
-        // The kits are Windows programs: the game uses none on macOS or Linux, whatever is in the
-        // folder.
-        let kits = self.kits.as_deref().filter(|_| cfg!(windows));
+        // The kits are Windows programs, but FSR's upscaler, which Linux has built from AMD's open
+        // source: frame generation is offered on Windows only, and on a Mac no kit.
+        let kits = self.kit_files();
         let host = settings::Host {
             monitors: &self.monitors,
             audio_devices: &self.audio_devices,
@@ -625,21 +671,35 @@ impl State {
             // Reflex is NVIDIA's: offered where one of its cards is there (the game uses it if
             // the card it draws with has it). On a Mac the row is the game's own low latency, which
             // the game uses where its MoltenVK can wait for a present (as recent ones can; the
-            // game's own menu asks the device, and its row says what it needs). An
-            // upscaler where `sb4 build` fetched its kit; the kits are Windows programs, so a Mac
-            // offers none of them.
+            // game's own menu asks the device, and its row says what it needs). On Linux with
+            // another maker's card it is AMD's Anti-Lag, where the driver has it. An
+            // upscaler where `sb4 build` fetched its kit and it runs here (XeSS and DLSS on
+            // Windows; AMD's FSR there and, built from its open source, on Linux, and NVIDIA's
+            // DLSS on x86-64 Linux through its driver, without frame generation); FSR is offered
+            // everywhere, as the game runs its own passes of it where AMD's library is not there.
             kits: settings::Kits {
-                reflex: cfg!(target_os = "macos") || self.gpus.iter().any(|g| g.contains("NVIDIA") || g.contains("GeForce")),
-                fsr: kits.is_some_and(|k| sb4_hd::kit_fetched(k, "fsr")),
-                xess: kits.is_some_and(|k| sb4_hd::kit_fetched(k, "xess")),
+                // (Android's drivers have none of these.)
+                reflex: cfg!(not(target_os = "android")) && (cfg!(not(windows)) || self.gpus.iter().any(|g| g.contains("NVIDIA") || g.contains("GeForce"))),
+                own_low_latency: cfg!(target_os = "macos")
+                    || (cfg!(target_os = "linux") && !self.gpus.iter().any(|g| g.contains("NVIDIA") || g.contains("GeForce"))),
+                fsr: true,
+                fsr_kit: kits.fsr,
+                // FSR 4 is in AMD's Windows program, and runs on a Radeon (the game asks the card itself).
+                fsr4: cfg!(windows) && kits.fsr && self.gpus.iter().any(|g| settings::may_run_fsr4(g)),
+                fsr4_falls_back: settings::fsr4_falls_back(&self.gpus, &self.settings.graphics.gpu),
+                xess: kits.xess,
                 // DLSS runs on NVIDIA's RTX cards only.
-                dlss: kits.is_some_and(|k| sb4_hd::kit_fetched(k, "dlss")) && self.gpus.iter().any(|g| g.contains("NVIDIA") || g.contains("GeForce")),
-                fsr_frame_generation: kits.is_some_and(|k| sb4_hd::frame_generation_fetched(k, "fsr")),
-                dlss_frame_generation: kits.is_some_and(|k| sb4_hd::frame_generation_fetched(k, "dlss"))
+                dlss: kits.dlss && self.gpus.iter().any(|g| g.contains("NVIDIA") || g.contains("GeForce")),
+                // MetalFX is macOS's own (the game's menu checks MoltenVK hands over what it needs).
+                metalfx: cfg!(target_os = "macos"),
+                fsr_frame_generation: kits.fsr_frame_generation,
+                dlss_frame_generation: kits.dlss_frame_generation
                     && self.gpus.iter().any(|g| g.contains("NVIDIA") || g.contains("GeForce")),
-                // Path tracing, where a card traces rays (the game checks the one it draws with).
-                ray_tracing: self.ray_tracing,
+                // Path tracing, where a card traces rays (the game checks the one it draws with, and
+                // on Android leaves it alone).
+                ray_tracing: self.ray_tracing && cfg!(not(target_os = "android")),
             },
+            region: self.files_version.unwrap_or_default(),
         };
         let cursor = self.screen.index();
         let back = settings::settings_screen(
@@ -671,6 +731,9 @@ impl State {
         );
         if choose_pack.get() {
             self.browse(PathTarget::TexturePack);
+        }
+        if let Some(press) = settings::take_pack_press(ui.ctx()) {
+            self.hd_pressed(press);
         }
         if back.is_some() {
             self.go(Screen::Home, cx.time);
@@ -756,6 +819,9 @@ impl State {
             NavInput::default()
         };
         let mut chosen = None;
+        // On a small phone's screen the numbers and the letters are closer.
+        let small = l.whole.is_some();
+        let (number_right, title_left) = if small { (46.0, 56.0) } else { (62.0, 78.0) };
         self.scrolled_rows(ui, cx, content, "music_list", keys, |state, ui, rows| {
             if tracks.is_empty() {
                 rows.note(
@@ -765,6 +831,12 @@ impl State {
                     color::FAINT,
                 );
                 return;
+            }
+            let mut letters = TEXT * 1.05 * s;
+            if small {
+                let room = rows.width() - (title_left + 8.0) * s - 1.0;
+                let widest = tracks.iter().map(|t| cx.theme.measure(Face::Body, &t.name, letters)).fold(1.0, f32::max);
+                letters *= (room / widest).clamp(0.7, 1.0);
             }
             for (i, track) in tracks.iter().enumerate() {
                 let rect = rows.row(ui, cx, 36.0);
@@ -791,7 +863,7 @@ impl State {
                 // A note beside the track that is playing.
                 if current {
                     if let Some(note) = cx.theme.note {
-                        let bounce = (cx.time as f32 * 4.0).sin().abs() * 3.0 * s;
+                        let bounce = (cx.motion() as f32 * 4.0).sin().abs() * 3.0 * s;
                         cx.theme.text(
                             ui.painter(),
                             Face::Body,
@@ -807,14 +879,14 @@ impl State {
                 cx.theme.text(
                     ui.painter(),
                     Face::Body,
-                    pos2(rect.left() + 62.0 * s, rect.center().y),
+                    pos2(rect.left() + number_right * s, rect.center().y),
                     Align2::RIGHT_CENTER,
                     &(i + 1).to_string(),
                     TEXT * s,
                     if playable { color::DIM } else { color::FAINT },
                 );
                 let text_rect = Rect::from_min_max(
-                    pos2(rect.left() + 78.0 * s, rect.top()),
+                    pos2(rect.left() + title_left * s, rect.top()),
                     pos2(rect.right() - 8.0 * s, rect.bottom()),
                 );
                 let ink = if current {
@@ -824,7 +896,7 @@ impl State {
                 } else {
                     Ink::plain(color::FAINT)
                 };
-                widgets::left_ink(ui, cx, text_rect, &track.name, TEXT * 1.05 * s, ink);
+                widgets::left_ink(ui, cx, text_rect, &track.name, letters, ink);
                 let pressed = rows.keys().is_some_and(|k| k.select);
                 if playable && (response.clicked() || pressed) {
                     cx.sfx(Sfx::Select);
@@ -859,8 +931,6 @@ mod tests {
         });
         assert_eq!(page::key_step(left), -1);
         assert_eq!(page::key_step(select), 0);
-        assert_eq!(region("SB4E01"), "North America");
-        assert_eq!(region("SB4P01"), "Europe");
     }
 
     #[test]

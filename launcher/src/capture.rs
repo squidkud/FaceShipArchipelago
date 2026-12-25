@@ -1,8 +1,11 @@
 //! Reading raw input for rebinding: which keys and mouse buttons are held, and what the gamepad
 //! is doing.
 
+#[cfg(any(windows, target_os = "macos"))]
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
-use sb4_settings::{AxisDirection, GamepadBind, InputBind, PadAxis, PadButton};
+use sb4_settings::InputBind;
+#[cfg(any(windows, target_os = "macos"))]
+use sb4_settings::{AxisDirection, GamepadBind, PadAxis, PadButton};
 
 // ---------------------------------------------------------------------------------------------
 // Keyboard and mouse
@@ -11,7 +14,7 @@ use sb4_settings::{AxisDirection, GamepadBind, InputBind, PadAxis, PadButton};
 #[cfg(windows)]
 mod keys {
     use sb4_settings::{InputBind, Key, MouseButton};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
 
     /// Virtual-key code for every bindable key and mouse button, on a US keyboard.
     const TABLE: &[(i32, InputBind)] = {
@@ -162,21 +165,38 @@ mod keys {
 
     /// Every bindable key and mouse button held right now, system-wide. Only call while the
     /// launcher window has focus.
-    pub fn held(_ctx: &eframe::egui::Context) -> Vec<InputBind> {
-        TABLE
-            .iter()
-            .filter(|(vk, bind)| is_down(code_of(*vk, *bind)))
-            .map(|(_, bind)| *bind)
-            .collect()
+    pub fn held(_ctx: &egui::Context) -> Vec<InputBind> {
+        thread_local! {
+            /// The table's codes on the keyboard layout they were looked up for.
+            static CODES: std::cell::RefCell<(usize, Vec<i32>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+        }
+        // SAFETY: GetKeyboardLayout has no preconditions (0: this thread's).
+        let layout = unsafe { GetKeyboardLayout(0) } as usize;
+        let held = CODES.with_borrow_mut(|(of, codes)| {
+            if *of != layout || codes.is_empty() {
+                (*of, *codes) = (layout, TABLE.iter().map(|&(vk, bind)| code_of(vk, bind)).collect());
+            }
+            TABLE.iter().zip(codes.iter()).filter(|&(_, &code)| is_down(code)).map(|((_, bind), _)| *bind).collect()
+        });
+        without_made_up_ctrl(held)
+    }
+
+    /// Where the right Alt is AltGr (German, French, Spanish and more), Windows makes up a left
+    /// Ctrl that goes down with it. It is no key the player pressed, and the game leaves it out too.
+    pub(super) fn without_made_up_ctrl(mut held: Vec<InputBind>) -> Vec<InputBind> {
+        if held.contains(&InputBind::Key(Key::AltRight)) {
+            held.retain(|bind| *bind != InputBind::Key(Key::ControlLeft));
+        }
+        held
     }
 }
 
-#[cfg(not(windows))]
-mod keys {
-    use eframe::egui;
-    use sb4_settings::{InputBind, Key, MouseButton};
+#[cfg(any(not(windows), feature = "sdl-window"))]
+mod names {
+    use sb4_settings::Key;
 
-    fn map_key(key: egui::Key) -> Option<Key> {
+    /// The settings' name of the key egui calls `key`, by its place.
+    pub(super) fn map_key(key: egui::Key) -> Option<Key> {
         use egui::Key as E;
         Some(match key {
             E::A => Key::KeyA,
@@ -243,6 +263,8 @@ mod keys {
             E::PageUp => Key::PageUp,
             E::PageDown => Key::PageDown,
             E::Minus => Key::Minus,
+            // (Only the numeric pad's key is named so by its place: the other is `Equals`.)
+            E::Plus => Key::NumpadAdd,
             E::Equals => Key::Equal,
             E::OpenBracket => Key::BracketLeft,
             E::CloseBracket => Key::BracketRight,
@@ -257,13 +279,55 @@ mod keys {
         })
     }
 
+    /// The key egui knows at the place of `key`: none for one egui has no name for. The numeric
+    /// pad's digits and Enter are the row's, as egui has them.
+    #[cfg(any(target_os = "android", feature = "sdl-window"))]
+    pub(crate) fn egui_key(key: Key) -> Option<egui::Key> {
+        let key = match key {
+            Key::NumpadEnter => Key::Enter,
+            Key::Numpad0 => Key::Digit0,
+            Key::Numpad1 => Key::Digit1,
+            Key::Numpad2 => Key::Digit2,
+            Key::Numpad3 => Key::Digit3,
+            Key::Numpad4 => Key::Digit4,
+            Key::Numpad5 => Key::Digit5,
+            Key::Numpad6 => Key::Digit6,
+            Key::Numpad7 => Key::Digit7,
+            Key::Numpad8 => Key::Digit8,
+            Key::Numpad9 => Key::Digit9,
+            key => key,
+        };
+        egui::Key::ALL.iter().copied().find(|named| map_key(*named) == Some(key))
+    }
+
+    #[cfg(all(test, any(target_os = "android", feature = "sdl-window")))]
+    #[test]
+    fn a_key_is_named_to_egui_by_its_place() {
+        assert_eq!(egui_key(Key::Enter), Some(egui::Key::Enter));
+        assert_eq!(egui_key(Key::NumpadEnter), Some(egui::Key::Enter));
+        assert_eq!(egui_key(Key::Numpad7), Some(egui::Key::Num7));
+        assert_eq!(egui_key(Key::Equal), Some(egui::Key::Equals));
+        assert_eq!(egui_key(Key::NumpadAdd), Some(egui::Key::Plus));
+        assert_eq!(egui_key(Key::ShiftLeft), None, "a modifier");
+        for key in egui::Key::ALL.iter().copied().filter(|key| map_key(*key).is_some()) {
+            assert_eq!(map_key(key).and_then(egui_key), Some(key));
+        }
+    }
+}
+#[cfg(any(target_os = "android", feature = "sdl-window"))]
+pub(crate) use names::egui_key;
+
+#[cfg(not(windows))]
+mod keys {
+    use super::names::map_key;
+    use sb4_settings::{InputBind, Key, MouseButton};
+
     /// The keys held, by their place on the keyboard, after `events`: what each key does on the
     /// player's layout does not matter to the game, which reads their places. Every key
     /// event names its place (`physical_key`), and a press that does not is taken as typed.
     /// Nothing is held as the window loses the keyboard or has it back (what was let go of in
     /// between was not told), and a key pressed with Command is not held at all: the system
     /// tells of no letting go of it.
-    #[cfg(target_os = "macos")]
     pub(super) fn track(held: &mut Vec<egui::Key>, events: &[egui::Event]) {
         for event in events {
             match event {
@@ -281,12 +345,12 @@ mod keys {
     }
 
     /// Keys and mouse buttons held right now, as far as the windowing layer reports them.
-    /// Left and right modifier keys cannot be told apart here, so the left one is reported.
+    /// Left and right modifier keys cannot be told apart here, so the left one is reported; nor
+    /// can the numeric pad's digits from the row's, and Caps Lock is not reported at all.
     pub fn held(ctx: &egui::Context) -> Vec<InputBind> {
-        // On macOS the keys are taken by their place, from the key events (egui's own list is
-        // by what they type). A key pressed with Command is never let go of as far as the
+        // The keys are taken by their place, from the key events (egui's own list is by what
+        // they type). On macOS a key pressed with Command is never let go of as far as the
         // system tells, and Command is not a key the game binds, so none count while it is down.
-        #[cfg(target_os = "macos")]
         let places: Vec<egui::Key> = {
             let id = egui::Id::new("held_keys_by_place");
             let mut held: Vec<egui::Key> = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
@@ -295,11 +359,7 @@ mod keys {
             if ctx.input(|i| i.modifiers.mac_cmd) { Vec::new() } else { held }
         };
         ctx.input(|i| {
-            #[cfg(target_os = "macos")]
-            let down = &places;
-            #[cfg(not(target_os = "macos"))]
-            let down = &i.keys_down;
-            let mut out: Vec<InputBind> = down
+            let mut out: Vec<InputBind> = places
                 .iter()
                 .filter_map(|k| map_key(*k))
                 .map(InputBind::Key)
@@ -330,7 +390,7 @@ mod keys {
 }
 
 /// Every bindable key and mouse button held right now.
-pub fn held_inputs(ctx: &eframe::egui::Context) -> Vec<InputBind> {
+pub fn held_inputs(ctx: &egui::Context) -> Vec<InputBind> {
     keys::held(ctx)
 }
 
@@ -349,6 +409,7 @@ pub fn is_mouse(bind: InputBind) -> bool {
 // Gamepad
 // ---------------------------------------------------------------------------------------------
 
+#[cfg(any(windows, target_os = "macos"))]
 fn map_button(button: Button) -> Option<PadButton> {
     Some(match button {
         Button::South => PadButton::South,
@@ -372,8 +433,9 @@ fn map_button(button: Button) -> Option<PadButton> {
     })
 }
 
-fn unmap_button(button: PadButton) -> Button {
-    match button {
+#[cfg(any(windows, target_os = "macos"))]
+fn unmap_button(button: PadButton) -> Option<Button> {
+    Some(match button {
         PadButton::South => Button::South,
         PadButton::East => Button::East,
         PadButton::North => Button::North,
@@ -391,9 +453,16 @@ fn unmap_button(button: PadButton) -> Button {
         PadButton::DPadDown => Button::DPadDown,
         PadButton::DPadLeft => Button::DPadLeft,
         PadButton::DPadRight => Button::DPadRight,
-    }
+        // gilrs has none of these: only SDL reads them (a Steam Controller's back buttons and
+        // trackpad clicks), and without SDL they are never held. (Not its `Unknown`: asked
+        // whether that is pressed, it panics.)
+        PadButton::LeftPaddle1 | PadButton::RightPaddle1 | PadButton::LeftPaddle2 | PadButton::RightPaddle2 | PadButton::LeftPad | PadButton::RightPad => {
+            return None;
+        }
+    })
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn map_axis(axis: Axis) -> Option<PadAxis> {
     Some(match axis {
         Axis::LeftStickX => PadAxis::LeftStickX,
@@ -406,6 +475,7 @@ fn map_axis(axis: Axis) -> Option<PadAxis> {
     })
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn unmap_axis(axis: PadAxis) -> Axis {
     match axis {
         PadAxis::LeftStickX => Axis::LeftStickX,
@@ -420,13 +490,18 @@ fn unmap_axis(axis: PadAxis) -> Axis {
 /// How far an axis must be pushed to be taken as a binding.
 pub const AXIS_BIND_THRESHOLD: f32 = 0.6;
 /// How close to rest an axis must return before it can be bound again.
-const AXIS_REST_THRESHOLD: f32 = 0.25;
+pub(crate) const AXIS_REST_THRESHOLD: f32 = 0.25;
+
+/// The gamepads, through the system's SDL 3 on Linux (`pads.rs`), which needs no libudev to build.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub use crate::pads::Pads;
 
 /// A menu move made on a gamepad (shared with the look's `NavInput`).
 pub use sb4_look::ui::Nav;
 
+#[cfg(any(windows, target_os = "macos"))]
 /// The gamepads, through gilrs.
-pub struct Pads {
+pub struct GilrsPads {
     gilrs: Option<Gilrs>,
     active: Option<GamepadId>,
     /// Something bindable the player just did, waiting to be taken by a capture prompt.
@@ -435,30 +510,72 @@ pub struct Pads {
     rested: [bool; PadAxis::ALL.len()],
     /// Menu moves since the interface last asked.
     nav: Vec<Nav>,
+    /// When gilrs is to be started again, after it failed to (see `poll_events`).
+    reopen_at: Option<f64>,
 }
 
-impl Default for Pads {
+#[cfg(any(windows, target_os = "macos"))]
+impl Default for GilrsPads {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Pads {
-    pub fn new() -> Pads {
-        let gilrs = match Gilrs::new() {
-            Ok(g) => Some(g),
-            Err(gilrs::Error::NotImplemented(g)) => Some(g),
-            Err(_) => None,
-        };
+/// gilrs, started: `None` where it cannot read gamepads here, and where it panicked starting (it
+/// reads every pad there is as it starts, and gilrs-core's Windows code unwraps what Windows says
+/// of each, which fails for a pad pulled out at that moment).
+#[cfg(any(windows, target_os = "macos"))]
+fn open_gilrs() -> Option<Gilrs> {
+    match std::panic::catch_unwind(Gilrs::new) {
+        Ok(Ok(g)) => Some(g),
+        Ok(Err(gilrs::Error::NotImplemented(g))) => Some(g),
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
+/// How long after gilrs failed to start again it is tried once more, in seconds.
+#[cfg(any(windows, target_os = "macos"))]
+const REOPEN_AFTER: f64 = 2.0;
+
+/// Takes the events `next` gives until it has no more, handing each to `take`; `false` where
+/// `next` panicked, which ends the taking.
+///
+/// gilrs 0.11 can panic in `next_event` on Windows when a gamepad is plugged in (issue 23: the
+/// launcher closed then, with a Switch Pro Controller, Nintendo's and 8BitDo's). Its own thread
+/// finds the new pad in Windows' list of controllers and reads it every 8 ms, and a pad that keeps
+/// sending reports, as a Switch pad does with its sticks never quite still, gives events at once.
+/// The pad's `Connected` comes from Windows' callback, on another thread. An event that comes
+/// before it is for a pad gilrs knows but its own list of gamepads does not have yet, and
+/// `Gilrs::gamepad` indexes that list past its end. (An Xbox pad at rest reads the same twice and
+/// gives no event, and pads already there when gilrs starts are on both lists.) The launcher has
+/// no panic hook that ends it, so the panic is caught here. That gilrs is not used again, its two
+/// lists of pads being of different lengths by then: it is started anew (see
+/// `GilrsPads::poll_events`), and lists the pad as it starts.
+#[cfg(any(windows, target_os = "macos"))]
+fn drain<E>(mut next: impl FnMut() -> Option<E>, mut take: impl FnMut(E)) -> bool {
+    loop {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut next)) {
+            Ok(Some(event)) => take(event),
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl GilrsPads {
+    pub fn new() -> GilrsPads {
+        let gilrs = open_gilrs();
         let active = gilrs
             .as_ref()
             .and_then(|g| g.gamepads().next().map(|(id, _)| id));
-        Pads {
+        GilrsPads {
             gilrs,
             active,
             pressed: None,
             rested: [true; PadAxis::ALL.len()],
             nav: Vec::new(),
+            reopen_at: None,
         }
     }
 
@@ -468,17 +585,30 @@ impl Pads {
     }
 
     /// Drains pending gamepad events. Call once per frame, with the time in seconds.
-    pub fn poll(&mut self, _now: f64) {
-        self.poll_events();
+    pub fn poll(&mut self, now: f64) {
+        if self.gilrs.is_none() {
+            match self.reopen_at {
+                // (Not opened at the start: tried again in a while, as after it stopped.)
+                None => self.reopen_at = Some(now + REOPEN_AFTER),
+                Some(at) if now >= at => {
+                    self.gilrs = open_gilrs();
+                    self.reopen_at = self.gilrs.is_none().then_some(now + REOPEN_AFTER);
+                }
+                Some(_) => {}
+            }
+        }
+        self.poll_events(now);
         // Keep the queue short if nothing is reading it.
         if self.nav.len() > 16 {
             self.nav.drain(..self.nav.len() - 16);
         }
     }
 
-    fn poll_events(&mut self) {
+    fn poll_events(&mut self, now: f64) {
         let Some(gilrs) = &mut self.gilrs else { return };
-        while let Some(event) = gilrs.next_event() {
+        let mut events = Vec::new();
+        let whole = drain(|| gilrs.next_event(), |event| events.push(event));
+        for event in events {
             match event.event {
                 EventType::Connected => {
                     if self.active.is_none() {
@@ -527,8 +657,18 @@ impl Pads {
                 _ => {}
             }
         }
+        if !whole {
+            // (See `drain`.) Started again, gilrs lists the gamepads that are there now, the new
+            // one too, so the next events find it; the ids of the gilrs before mean nothing to it.
+            eprintln!("[launcher] gilrs failed on a gamepad that had just been plugged in, and is started again");
+            self.gilrs = open_gilrs();
+            self.active = None;
+            // (Tried again later where it does not start: see `poll`.)
+            self.reopen_at = self.gilrs.is_none().then_some(now + REOPEN_AFTER);
+        }
         if self.active.is_none() {
-            self.active = gilrs.gamepads().next().map(|(id, _)| id);
+            let first = self.gilrs.as_ref().and_then(|g| g.gamepads().next());
+            self.active = first.map(|(id, _)| id);
         }
     }
 
@@ -538,37 +678,40 @@ impl Pads {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 /// The settings screen's binding prompt takes its presses from here.
-impl sb4_look::settings::PadPresses for Pads {
+impl sb4_look::settings::PadPresses for GilrsPads {
     fn clear_pressed(&mut self) {
-        Pads::clear_pressed(self);
+        GilrsPads::clear_pressed(self);
     }
 
     fn take_pressed(&mut self) -> Option<GamepadBind> {
-        Pads::take_pressed(self)
+        GilrsPads::take_pressed(self)
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 /// The Controls page shows this gamepad.
-impl sb4_look::settings::Pad for Pads {
+impl sb4_look::settings::Pad for GilrsPads {
     fn name(&self) -> Option<String> {
-        Pads::name(self)
+        GilrsPads::name(self)
     }
 
     fn kind(&self) -> sb4_settings::PadKind {
-        Pads::kind(self)
+        GilrsPads::kind(self)
     }
 
     fn stick(&self, left: bool) -> (f32, f32) {
-        Pads::stick(self, left)
+        GilrsPads::stick(self, left)
     }
 
     fn is_held(&self, bind: GamepadBind, threshold: f32) -> bool {
-        Pads::is_held(self, bind, threshold)
+        GilrsPads::is_held(self, bind, threshold)
     }
 }
 
-impl Pads {
+#[cfg(any(windows, target_os = "macos"))]
+impl GilrsPads {
 
     /// Forgets any press that happened before a capture prompt opened.
     pub fn clear_pressed(&mut self) {
@@ -595,7 +738,7 @@ impl Pads {
             return Vec::new();
         };
         let pushed = |x: Axis, y: Axis| pad.value(x).hypot(pad.value(y)) > 0.5;
-        let in_use = sb4_settings::PadButton::ALL.iter().any(|&b| pad.is_pressed(unmap_button(b)))
+        let in_use = sb4_settings::PadButton::ALL.iter().filter_map(|&b| unmap_button(b)).any(|b| pad.is_pressed(b))
             || pushed(Axis::LeftStickX, Axis::LeftStickY)
             || pushed(Axis::RightStickX, Axis::RightStickY);
         let mut state = sb4_input::Pad::default();
@@ -632,7 +775,7 @@ impl Pads {
         };
         match bind {
             GamepadBind::Button(button) => {
-                let button = unmap_button(button);
+                let Some(button) = unmap_button(button) else { return false };
                 pad.is_pressed(button)
                     || pad
                         .button_data(button)
@@ -645,10 +788,185 @@ impl Pads {
     }
 }
 
+/// The launcher's gamepads on macOS: gilrs's.
+#[cfg(target_os = "macos")]
+pub type Pads = GilrsPads;
+
+/// The launcher's gamepads on Windows. Where SDL's library is beside the launcher or beside the
+/// game (a build puts it beside the game), XInput's and SDL's, read as the game reads them
+/// (`crate::pads`): gilrs reads what Windows.Gaming.Input lists, and that left a DualSense on USB
+/// out altogether, while SDL read it at once (19 Dec). Elsewhere gilrs's, as before, which also
+/// takes over where SDL's library loads but SDL will not start.
+#[cfg(windows)]
+pub enum Pads {
+    Sdl(crate::pads::Pads),
+    /// gilrs's, and, while it reads them for want of SDL's library, when and where that is
+    /// looked for again (a game built while the launcher is open brings it).
+    Gilrs(GilrsPads, Option<LookAgain>),
+}
+
+/// When SDL's library is looked for again, and the game's folder it is looked for in.
+#[cfg(windows)]
+pub struct LookAgain {
+    at: f64,
+    folder: Option<std::path::PathBuf>,
+}
+
+/// How long gilrs reads the gamepads before SDL's library is looked for again, in seconds.
+#[cfg(windows)]
+const LOOK_AGAIN_AFTER: f64 = 5.0;
+
+/// The same call on either kind of [`Pads`].
+#[cfg(windows)]
+macro_rules! either {
+    ($pads:expr, $each:ident => $call:expr) => {
+        match $pads {
+            Pads::Sdl($each) => $call,
+            Pads::Gilrs($each, _) => $call,
+        }
+    };
+}
+
+#[cfg(windows)]
+impl Default for Pads {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+impl Pads {
+    /// With SDL's library where it is beside the launcher's own program only.
+    pub fn new() -> Pads {
+        Pads::with(crate::pads::Pads::open(None), None)
+    }
+
+    /// With SDL's library beside the launcher or beside `game_exe`, the game's program.
+    pub fn for_game(game_exe: &std::path::Path) -> Pads {
+        let folder = game_exe.parent().filter(|folder| !folder.as_os_str().is_empty());
+        let folder = folder.map(|folder| std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf()));
+        Pads::with(crate::pads::Pads::open(folder.as_deref()), folder)
+    }
+
+    /// SDL's gamepads if its library was found (in `folder` too, if given), else gilrs's until it is.
+    fn with(sdl: Result<crate::pads::Pads, String>, folder: Option<std::path::PathBuf>) -> Pads {
+        match sdl {
+            Ok(pads) => Pads::Sdl(pads),
+            Err(why) => Pads::without_sdl(&why, Some(LookAgain { at: LOOK_AGAIN_AFTER, folder })),
+        }
+    }
+
+    fn without_sdl(why: &str, again: Option<LookAgain>) -> Pads {
+        eprintln!("[launcher] {why}: gamepads are read through gilrs, which may not see a PlayStation pad");
+        Pads::Gilrs(GilrsPads::new(), again)
+    }
+
+    /// Reads the gamepads. Call once per frame, with the time in seconds.
+    pub fn poll(&mut self, now: f64) {
+        match self {
+            // SDL that would not start is not tried again.
+            Pads::Sdl(pads) => {
+                if let Some(why) = pads.failed() {
+                    *self = Pads::without_sdl(&why, None);
+                }
+            }
+            Pads::Gilrs(_, Some(again)) if now >= again.at => match crate::pads::Pads::open(again.folder.as_deref()) {
+                Ok(pads) => {
+                    eprintln!("[launcher] SDL's library is there now: gamepads are read as the game reads them");
+                    *self = Pads::Sdl(pads);
+                }
+                Err(_) => again.at = now + LOOK_AGAIN_AFTER,
+            },
+            Pads::Gilrs(..) => {}
+        }
+        either!(self, pads => pads.poll(now))
+    }
+
+    /// The menu moves made since the last call.
+    pub fn take_nav(&mut self) -> Vec<Nav> {
+        either!(self, pads => pads.take_nav())
+    }
+
+    /// Takes the most recent button press or stick push, if there was one since the last call.
+    pub fn take_pressed(&mut self) -> Option<GamepadBind> {
+        either!(self, pads => pads.take_pressed())
+    }
+
+    /// Forgets any press that happened before a capture prompt opened.
+    pub fn clear_pressed(&mut self) {
+        either!(self, pads => pads.clear_pressed())
+    }
+
+    /// Name of the gamepad in use, if one is connected.
+    pub fn name(&self) -> Option<String> {
+        either!(self, pads => pads.name())
+    }
+
+    /// What kind of gamepad the one in use is (an Xbox pad's, with none connected).
+    pub fn kind(&self) -> sb4_settings::PadKind {
+        either!(self, pads => pads.kind())
+    }
+
+    /// The gamepad in use as the game's device tracking takes one (see `GilrsPads::connected`).
+    pub fn connected(&self) -> Vec<sb4_input::Connected> {
+        either!(self, pads => pads.connected())
+    }
+
+    /// Position of the left (`true`) or right stick, each axis in -1.0..1.0, up positive.
+    pub fn stick(&self, left: bool) -> (f32, f32) {
+        either!(self, pads => pads.stick(left))
+    }
+
+    /// True while the input of `bind` is held past `threshold`.
+    pub fn is_held(&self, bind: GamepadBind, threshold: f32) -> bool {
+        either!(self, pads => pads.is_held(bind, threshold))
+    }
+}
+
+/// The settings screen's binding prompt takes its presses from here.
+#[cfg(windows)]
+impl sb4_look::settings::PadPresses for Pads {
+    fn clear_pressed(&mut self) {
+        Pads::clear_pressed(self);
+    }
+
+    fn take_pressed(&mut self) -> Option<GamepadBind> {
+        Pads::take_pressed(self)
+    }
+}
+
+/// The Controls page shows this gamepad.
+#[cfg(windows)]
+impl sb4_look::settings::Pad for Pads {
+    fn name(&self) -> Option<String> {
+        Pads::name(self)
+    }
+
+    fn kind(&self) -> sb4_settings::PadKind {
+        Pads::kind(self)
+    }
+
+    fn stick(&self, left: bool) -> (f32, f32) {
+        Pads::stick(self, left)
+    }
+
+    fn is_held(&self, bind: GamepadBind, threshold: f32) -> bool {
+        Pads::is_held(self, bind, threshold)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sb4_settings::{Key, MouseButton};
+    use sb4_settings::{GamepadBind, Key, MouseButton, PadButton};
+
+    #[cfg(windows)]
+    #[test]
+    fn altgr_is_one_key_and_not_ctrl_with_it() {
+        let [ctrl, alt, a] = [Key::ControlLeft, Key::AltRight, Key::KeyA].map(InputBind::Key);
+        assert_eq!(keys::without_made_up_ctrl(vec![a, ctrl, alt]), [a, alt]);
+        assert_eq!(keys::without_made_up_ctrl(vec![a, ctrl]), [a, ctrl]);
+    }
 
     #[cfg(windows)]
     #[test]
@@ -668,10 +986,10 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     #[test]
-    fn keys_are_told_by_their_place_on_the_mac() {
-        use eframe::egui::{Event, Key as E, Modifiers};
+    fn keys_are_told_by_their_place_from_their_events() {
+        use egui::{Event, Key as E, Modifiers};
         let key = |key, physical_key, pressed| Event::Key { key, physical_key, pressed, repeat: false, modifiers: Modifiers::NONE };
         let mut held = Vec::new();
         // On a French layout the key in A's place types Q.
@@ -692,16 +1010,85 @@ mod tests {
         assert!(held.is_empty());
     }
 
+#[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn every_button_and_axis_maps_both_ways() {
         for &button in PadButton::ALL {
-            assert_eq!(map_button(unmap_button(button)), Some(button));
+            match unmap_button(button) {
+                // Only SDL reads it.
+                None => assert!(PadButton::ALL.iter().position(|&b| b == button) >= PadButton::ALL.iter().position(|&b| b == PadButton::LeftPaddle1)),
+                Some(gilrs) => {
+                    assert_ne!(gilrs, Button::Unknown, "gilrs panics when it is asked for this one");
+                    assert_eq!(map_button(gilrs), Some(button));
+                }
+            }
         }
         for &axis in PadAxis::ALL {
             assert_eq!(map_axis(unmap_axis(axis)), Some(axis));
         }
         assert_eq!(map_button(Button::Unknown), None);
         assert_eq!(map_axis(Axis::Unknown), None);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_panic_of_gilrs_ends_the_taking_and_does_not_end_the_launcher() {
+        // Every event, then none: all taken.
+        let mut queue = vec![1, 2, 3].into_iter();
+        let mut taken = Vec::new();
+        assert!(drain(|| queue.next(), |e| taken.push(e)));
+        assert_eq!(taken, [1, 2, 3]);
+        // As gilrs does with a pad's event that comes before its `Connected` (issue 23): the
+        // events before the panic are taken, and the panic goes no further.
+        let mut given = 0;
+        let mut taken = Vec::new();
+        let next = || {
+            given += 1;
+            assert!(given < 3, "index out of bounds: the len is 0 but the index is 0");
+            Some(given)
+        };
+        assert!(!drain(next, |e| taken.push(e)));
+        assert_eq!(taken, [1, 2]);
+        // An empty queue.
+        assert!(drain(|| None::<u8>, |_| unreachable!()));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn gilrs_that_failed_to_start_again_is_tried_later() {
+        let mut pads = GilrsPads::new();
+        let starts = pads.gilrs.is_some();
+        pads.gilrs = None;
+        pads.reopen_at = Some(10.0);
+        pads.poll(9.0);
+        assert!(pads.gilrs.is_none(), "not before its time");
+        pads.poll(10.0);
+        // Where gilrs starts here at all, it does now; where not, it is tried again later.
+        assert_eq!(pads.gilrs.is_some(), starts);
+        assert_eq!(pads.reopen_at, (!starts).then_some(10.0 + REOPEN_AFTER));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sdl_s_library_missing_is_looked_for_again_now_and_then() {
+        // A folder with no SDL3.dll in it (nor is there one beside the tests' program).
+        let folder = std::env::temp_dir().join(format!("sb4-no-sdl-{}", std::process::id()));
+        let mut pads = Pads::Gilrs(GilrsPads::new(), Some(LookAgain { at: 10.0, folder: Some(folder.clone()) }));
+        let again_at = |pads: &Pads| match pads {
+            Pads::Gilrs(_, again) => again.as_ref().map(|again| again.at),
+            Pads::Sdl(_) => panic!("no SDL library here"),
+        };
+        pads.poll(9.0);
+        assert_eq!(again_at(&pads), Some(10.0), "not before its time");
+        pads.poll(10.0);
+        assert_eq!(again_at(&pads), Some(10.0 + LOOK_AGAIN_AFTER), "still missing: later again");
+        // gilrs taken for SDL that would not start is kept.
+        let mut kept = Pads::Gilrs(GilrsPads::new(), None);
+        kept.poll(100.0);
+        assert_eq!(again_at(&kept), None);
+        // Made from scratch with no library to be found, it reads through gilrs and looks again.
+        let made = Pads::for_game(&folder.join("sb4-game.exe"));
+        assert_eq!(again_at(&made), Some(LOOK_AGAIN_AFTER));
     }
 
     #[test]

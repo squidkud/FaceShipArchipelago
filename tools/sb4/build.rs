@@ -1,8 +1,8 @@
 //! Puts a release's source inside `sb4` when `SB4_SETUP_SOURCE` names a zip of it (made with
 //! `git archive --format=zip <tag>`): that program is then the release's setup program, and
-//! started with nothing it unpacks and builds Starship (`src/setup.rs`). Built without it, `sb4`
+//! started with nothing it unpacks and builds FaceShip (`src/setup.rs`). Built without it, `sb4`
 //! is the checkout's own tool, as it always was. With the `gui` feature (the setup programs), the
-//! Windows program file gets the Starship star as its icon (`setup-icon.ico`).
+//! Windows program file gets the FaceShip star as its icon (`setup-icon.ico`).
 
 #[path = "../../launcher/icon_resource.rs"]
 mod icon_resource;

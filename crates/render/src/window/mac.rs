@@ -3,7 +3,7 @@
 //! MoltenVK). It turns winit's events into the parent module's input functions and wakes. What
 //! is drawn, and the input's meaning, is in the parent module.
 
-use super::{APP, App, FOCUSED, MESSAGES_EVERY, MODAL, Placed, Wake, WindowShape, cursor_hidden, finish_create, focus, key_event, mouse_button, mouse_leave, mouse_move};
+use super::{APP, App, FOCUSED, MODAL, Placed, Wake, WindowShape, cursor_hidden, finish_create, focus, key_event, mouse_button, mouse_leave, mouse_move};
 use super::{settle_now, shutdown, waiting, wheel, with_app};
 use crate::gpu::NativeWindow;
 use crate::Options;
@@ -24,11 +24,12 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::platform::macos::{EventLoopBuilderExtMacOS, MonitorHandleExtMacOS};
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
+use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
@@ -68,6 +69,8 @@ struct Shell {
     proxy: EventLoopProxy<Wake>,
     /// The window is hidden behind others or on another space: nothing is drawn.
     occluded: Cell<bool>,
+    /// What of that the renderer was last told (see [`Shell::tell_renderer`]).
+    unseen: Cell<bool>,
     /// The system's cursor is hidden now (see [`Shell::sync_cursor`]).
     cursor_hidden: Cell<bool>,
     /// The player left fullscreen with the keyboard: the window is not put back over its monitor
@@ -100,6 +103,7 @@ impl Shell {
             layer,
             proxy,
             occluded: Cell::new(false),
+            unseen: Cell::new(false),
             cursor_hidden: Cell::new(false),
             windowed_by_player: Cell::new(false),
             drawn_at: Cell::new((0, 0)),
@@ -134,10 +138,16 @@ impl Shell {
         }
     }
 
-    /// Tells the renderer the window's size if it has changed and the app is not busy: where it
-    /// is, the size waits for the next call (the main loop makes one each pass), so that no
-    /// resize is lost.
+    /// Tells the renderer the window's size, and whether anything of it shows, where that has changed
+    /// and the app is not busy: where it is, they wait for the next call (the main loop makes one
+    /// each pass), so that neither is lost.
     fn tell_renderer(&self) {
+        // (Covered whole, no picture is asked of the layer: the system may hold a hidden one's back,
+        // and the wait would hold up the game with it.)
+        let unseen = self.occluded.get();
+        if unseen != self.unseen.get() && with_app(|app| app.see(unseen)).is_some() {
+            self.unseen.set(unseen);
+        }
         if !self.size_changed.get() {
             return;
         }
@@ -409,11 +419,43 @@ struct Handler {
     cursor: (i32, i32),
     /// What a trackpad scrolled that is not a notch yet.
     scrolled: f32,
+    /// The monitors as last looked at, and when (see [`Handler::follow_desktop`]). `None` until the
+    /// game runs: while the window is being made, nothing is drawn from the event loop.
+    desktop: Option<Desktop>,
 }
+
+/// When the monitors were last looked at, and what they were.
+type Desktop = (Instant, Vec<(u32, (u32, u32), (i32, i32), u32)>);
 
 impl Handler {
     fn new(plan: Plan) -> Handler {
-        Handler { plan, shell: None, failed: None, modifiers: ModifiersState::empty(), cursor: (0, 0), scrolled: 0.0 }
+        Handler { plan, shell: None, failed: None, modifiers: ModifiersState::empty(), cursor: (0, 0), scrolled: 0.0, desktop: None }
+    }
+
+    /// Looks at the desktop, about once a second: a window that covers a monitor covers it again
+    /// as the desktop is now (the monitor may have another size, or have gone). The screens' HDR
+    /// is read then too: AppKit answers only here, on the main thread, and the thread that asks
+    /// the system about the window's screen (see `ScreenWatch`) is given what was read.
+    fn follow_desktop(&mut self, shell: &Shell) {
+        let Some(seen) = &mut self.desktop else { return };
+        if seen.0.elapsed() < MONITORS_EVERY {
+            return;
+        }
+        seen.0 = Instant::now();
+        sb4_look::hdr::refresh();
+        let now = shell.desktop();
+        if now == seen.1 {
+            return;
+        }
+        seen.1 = now;
+        eprintln!("[window] the monitors changed");
+        if !shell.windowed_by_player.get() {
+            with_app(|app| {
+                if app.covers.is_some() {
+                    app.place();
+                }
+            });
+        }
     }
 
     /// A key went down or up. What is pressed with Cmd is the system's (Cmd+Q, Cmd+H) or ours (the
@@ -491,6 +533,39 @@ impl ApplicationHandler<Wake> for Handler {
             }
             Wake::Close => shutdown(0),
         }
+    }
+
+    /// Everything that had come was handled: the window follows what it brought, a frame whose time
+    /// has come is drawn, and the loop sleeps until the next one's, or until anything arrives.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.desktop.is_none() {
+            return;
+        }
+        // In a loop of the system's own (see `new_events`) frames are drawn as they come.
+        if MODAL.with(|m| m.get()) {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        let Some(shell) = self.shell.clone() else { return };
+        shell.tell_renderer();
+        shell.sync_cursor();
+        self.follow_desktop(&shell);
+        let ticking = sb4_perf::timing();
+        let wait = with_app(App::tick).flatten();
+        sb4_perf::slow_over("window tick", ticking, Duration::from_millis(50));
+        event_loop.set_control_flow(match wait {
+            // Frames waiting with no event to draw them by (see `App::draw_pending`): never
+            // waited for.
+            None if waiting() > 0 => {
+                wake(Wake::Frames);
+                ControlFlow::Poll
+            }
+            // Nothing to draw until the game's next frame, which comes as an event.
+            None => ControlFlow::Wait,
+            // The system's timers may be a little late: the last of a wait is spent awake.
+            Some(wait) if wait >= Duration::from_millis(2) => ControlFlow::WaitUntil(Instant::now() + wait - Duration::from_millis(1)),
+            Some(_) => ControlFlow::Poll,
+        });
     }
 
     fn window_event(&mut self, _event_loop: &ActiveEventLoop, _window: WindowId, event: WindowEvent) {
@@ -943,7 +1018,7 @@ mod power {
         // SAFETY: both strings are made here and let go after the call, which copies them.
         unsafe {
             let kind = CFStringCreateWithCString(std::ptr::null(), c"PreventUserIdleDisplaySleep".as_ptr(), UTF8);
-            let name = CFStringCreateWithCString(std::ptr::null(), c"Starship is being played".as_ptr(), UTF8);
+            let name = CFStringCreateWithCString(std::ptr::null(), c"FaceShip is being played".as_ptr(), UTF8);
             if IOPMAssertionCreateWithName(kind, LEVEL_ON, name, &mut id) == 0 {
                 HELD.store(id, Ordering::Relaxed);
             }
@@ -1031,71 +1106,20 @@ impl Display {
         pump(&mut self.event_loop, &mut self.handler, timeout);
     }
 
-    /// Waits for the game's next frame's turn: a long wait is the system's own (it ends when
-    /// anything arrives), the last of it is given up to the other threads.
-    fn wait(&mut self, wait: Duration) {
-        if wait >= Duration::from_millis(2) {
-            self.pump(Some(wait - Duration::from_millis(1)));
-        } else if !wait.is_zero() {
-            std::thread::yield_now();
-        }
-    }
-
-    /// Looks at the desktop, about once a second: a window that covers a monitor covers it again
-    /// as the desktop is now (the monitor may have another size, or have gone). The screens' HDR
-    /// is read then too: AppKit answers only here, on the main thread, and the thread that asks
-    /// the system about the window's screen (see `ScreenWatch`) is given what was read.
-    fn follow_desktop(&mut self, shell: &Shell, seen: &mut (Instant, Vec<(u32, (u32, u32), (i32, i32), u32)>)) {
-        if seen.0.elapsed() < MONITORS_EVERY {
-            return;
-        }
-        seen.0 = Instant::now();
-        sb4_look::hdr::refresh();
-        let now = shell.desktop();
-        if now == seen.1 {
-            return;
-        }
-        seen.1 = now;
-        eprintln!("[window] the monitors changed");
-        if !shell.windowed_by_player.get() {
-            with_app(|app| {
-                if app.covers.is_some() {
-                    app.place();
-                }
-            });
-        }
-    }
-
-    /// Runs the window until it is closed, then exits the process: handles what the system has
-    /// for it, and between that draws frames between game frames while there are any to draw.
+    /// Runs the window until it is closed, then exits the process. The system's own loop runs all
+    /// the while, and the frames are drawn from inside it (see [`Handler::about_to_wait`]).
+    ///
+    /// It is not left and entered again for each frame, as `pump` does: on macOS 27.3 with a 50 Hz
+    /// main screen, a `pump` that waits for nothing took 19.7 ms (the median), about one refresh, and
+    /// with up to three to a frame the title screen ran at 37 frames a second.
     pub fn run(mut self) -> ! {
         let shell = self.handler.shell.clone().expect("the window exists once it is created");
-        let mut desktop = (Instant::now(), shell.desktop());
-        loop {
-            let pumping = sb4_perf::timing();
-            let began = Instant::now();
-            // Input first, and the tick has its turn at least every `MESSAGES_EVERY`.
-            self.pump(Some(Duration::ZERO));
-            shell.tell_renderer();
-            shell.sync_cursor();
-            self.follow_desktop(&shell, &mut desktop);
-            sb4_perf::slow_over("window messages handled", pumping, Duration::from_millis(50));
-            let ticking = sb4_perf::timing();
-            let wait = with_app(App::tick).flatten();
-            sb4_perf::slow_over("window tick", ticking, Duration::from_millis(50));
-            // Events took long: more may be waiting, and are not waited for.
-            if began.elapsed() >= MESSAGES_EVERY {
-                continue;
-            }
-            match wait {
-                // Frames waiting with no event to draw them by (see `App::draw_pending`): never
-                // waited for.
-                None if waiting() > 0 => wake(Wake::Frames),
-                // Nothing to draw until the game's next frame, which comes as an event.
-                None => self.pump(None),
-                Some(wait) => self.wait(wait),
-            }
+        self.handler.desktop = Some((Instant::now(), shell.desktop()));
+        if let Err(e) = self.event_loop.run_app_on_demand(&mut self.handler) {
+            eprintln!("error: the window's event loop: {e}");
+            shutdown(1);
         }
+        shutdown(0)
     }
 }
 

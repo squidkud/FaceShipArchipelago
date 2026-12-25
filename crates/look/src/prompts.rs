@@ -254,7 +254,12 @@ pub fn action_symbol(action: Action, prompts: Prompts, input: &InputSettings) ->
     Some(match prompts {
         Prompts::Wii => return None,
         Prompts::KeyboardMouse => input.keyboard.shown(action).map_or(Symbol::Unbound, Symbol::Input),
-        Prompts::Gamepad(kind) => input.gamepad.shown(action).map_or(Symbol::Unbound, |b| Symbol::Pad(kind, b)),
+        Prompts::Gamepad(kind) => {
+            // (− pauses the game as + does, and has no button of its own on a gamepad unless the
+            // player gives it one: where the game shows it, + is what to press.)
+            let shown = input.gamepad.shown(action).or_else(|| input.gamepad.shown(Action::Plus).filter(|_| action == Action::Minus));
+            shown.map_or(Symbol::Unbound, |b| Symbol::Pad(kind, b))
+        }
         Prompts::Vr(kind) => kind.shown(action).map_or(Symbol::Unbound, |input| Symbol::Vr(kind, input)),
     })
 }
@@ -709,6 +714,8 @@ pub struct Art {
 
 const WHITE: [u8; 3] = [246, 247, 250];
 const OUTLINE: [u8; 3] = [0, 0, 0];
+/// A Steam Controller's trackpads in its picture: a shade under the body's white.
+const TRACKPAD: [u8; 3] = [208, 214, 224];
 /// The blue the game lights a D-pad arm with.
 const LIT: [u8; 3] = [16, 160, 255];
 
@@ -965,7 +972,7 @@ impl Art {
         let ink = face_color(kind, button).unwrap_or(self.ink);
         let label = button.label_for(kind);
         match (kind, button) {
-            (PadKind::Xbox | PadKind::Switch, B::South | B::East | B::West | B::North) => self.on_round(|art, to, center, cap| {
+            (PadKind::Xbox | PadKind::Switch | PadKind::Steam, B::South | B::East | B::West | B::North) => self.on_round(|art, to, center, cap| {
                 art.letters.write(to, label, center, cap, cap * 1.3, ink);
             }),
             (PadKind::PlayStation, B::South | B::East | B::West | B::North) => self.on_round(|art, to, center, cap| {
@@ -989,6 +996,19 @@ impl Art {
                 }
             }),
             (_, B::LeftTrigger | B::RightTrigger) => self.key((label, None), self.cell.0, 0.62),
+            // The buttons on the back, lettered as a Steam Controller's are (L4, R4, L5, R5).
+            (_, B::LeftPaddle1 | B::RightPaddle1 | B::LeftPaddle2 | B::RightPaddle2) => self.key((label, None), self.cell.0, 0.62),
+            // A trackpad's click, as a stick's is drawn: a PlayStation pad's one touchpad's "TP".
+            (_, B::LeftPad | B::RightPad) => {
+                let text = match (kind, button) {
+                    (PadKind::PlayStation, B::LeftPad) => "TP",
+                    (_, B::LeftPad) => "LP",
+                    _ => "RP",
+                };
+                self.on_round(|art, to, center, cap| {
+                    art.letters.write(to, text, center, cap * 0.74, cap * 1.5, art.ink);
+                })
+            }
             (_, B::LeftTrigger2 | B::RightTrigger2) => {
                 let mut out = self.trigger.art.clone();
                 let room = out.width as f32 - self.px(7.0);
@@ -999,8 +1019,8 @@ impl Art {
                 let text = match (kind, button) {
                     (PadKind::Xbox | PadKind::Switch, B::LeftThumb) => "LS",
                     (PadKind::Xbox | PadKind::Switch, _) => "RS",
-                    (PadKind::PlayStation, B::LeftThumb) => "L3",
-                    (PadKind::PlayStation, _) => "R3",
+                    (PadKind::PlayStation | PadKind::Steam, B::LeftThumb) => "L3",
+                    (PadKind::PlayStation | PadKind::Steam, _) => "R3",
                 };
                 self.on_round(|art, to, center, cap| {
                     art.letters.write(to, text, center, cap * 0.74, cap * 1.5, art.ink);
@@ -1023,7 +1043,7 @@ impl Art {
                         }
                     }
                     // View: two windows, one over the other.
-                    (PadKind::Xbox, _) => {
+                    (PadKind::Xbox | PadKind::Steam, _) => {
                         let side = cap * 0.3;
                         to.stroke(art.ink, w, |p| rounded_box(p, (center.0 + side * 0.4, center.1 + side * 0.4), (side, side * 0.8), w * 0.3));
                         to.fill(WHITE, |p| rounded_box(p, (center.0 - side * 0.4, center.1 - side * 0.4), (side + w * 0.5, side * 0.8 + w * 0.5), w * 0.3));
@@ -1045,6 +1065,7 @@ impl Art {
                 let text = match kind {
                     PadKind::PlayStation => "PS",
                     PadKind::Switch => "H",
+                    PadKind::Steam => "S",
                     PadKind::Xbox => "G",
                 };
                 art.letters.write(to, text, center, cap * if text.len() > 1 { 0.74 } else { 1.0 }, cap * 1.5, art.ink);
@@ -1162,6 +1183,9 @@ impl Art {
 
     /// A gamepad, for "on the Nunchuk".
     fn pad_itself(&self, kind: PadKind) -> Bitmap {
+        if kind == PadKind::Steam {
+            return self.steam_pad_itself();
+        }
         let (w, h) = (self.px(30.0), self.px(21.0));
         let mut out = Bitmap::new(w.ceil() as u32, h.ceil() as u32);
         let line = self.px(1.7);
@@ -1186,6 +1210,55 @@ impl Art {
         let sticks = if kind == PadKind::PlayStation { [(0.39, 0.56), (0.61, 0.56)] } else { [(0.4, 0.58), (0.6, 0.58)] };
         for (x, y) in sticks {
             out.stroke(self.ink, mark * 0.8, |p| ((p.0 - w * x).powi(2) + (p.1 - h * y).powi(2)).sqrt() - w * 0.05);
+        }
+        out
+    }
+
+    /// The Steam Controller itself, drawn as the other pads are, after Steam's own outline of
+    /// it: a wide body whose underside arches up between its short grips, the D-pad and the
+    /// face buttons at the top corners, the small sticks between them with the Steam button
+    /// in the middle, and its two big square trackpads, turned a little outward, below.
+    fn steam_pad_itself(&self) -> Bitmap {
+        let (w, h) = (self.px(30.0), self.px(21.0));
+        let mut out = Bitmap::new(w.ceil() as u32, h.ceil() as u32);
+        let line = self.px(1.7);
+        let round = |p: (f32, f32), at: (f32, f32), r: f32| ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt() - r;
+        let body = |p: (f32, f32)| {
+            let bar = rounded_box(p, (w * 0.5, h * 0.43), (w * 0.5 - line, h * 0.37), h * 0.25);
+            let grip = |x: f32| rounded_box(p, (x, h * 0.7), (w * 0.14, h * 0.27 - line * 0.5), w * 0.13);
+            let arch = round(p, (w * 0.5, h * 1.32), h * 0.5);
+            bar.min(grip(w * 0.16)).min(grip(w * 0.84)).max(-arch)
+        };
+        out.fill(WHITE, body);
+        out.stroke(OUTLINE, line, body);
+        let mark = line * 0.85;
+        // The trackpads first, under everything else: pale, outlined, each turned outward.
+        let pad = w * 0.09;
+        for (x, turn) in [(0.32_f32, -0.1_f32), (0.68, 0.1)] {
+            let center = (w * x, h * 0.63);
+            let (sin, cos) = turn.sin_cos();
+            let square = move |p: (f32, f32)| {
+                let (dx, dy) = (p.0 - center.0, p.1 - center.1);
+                rounded_box((center.0 + dx * cos + dy * sin, center.1 - dx * sin + dy * cos), center, (pad, pad), pad * 0.3)
+            };
+            out.fill(TRACKPAD, square);
+            out.stroke(self.ink, mark * 0.5, square);
+        }
+        let arm = w * 0.055;
+        let cross = (w * 0.17, h * 0.27);
+        out.stroke(self.ink, mark, |p| {
+            segment(p, (cross.0 - arm, cross.1), (cross.0 + arm, cross.1)).min(segment(p, (cross.0, cross.1 - arm), (cross.0, cross.1 + arm)))
+        });
+        for (dx, dy) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
+            let at = (w * 0.83 + dx * arm, h * 0.27 + dy * arm);
+            out.fill(self.ink, |p| round(p, at, mark * 0.5));
+        }
+        for x in [0.37, 0.63] {
+            out.stroke(self.ink, mark * 0.6, |p| round(p, (w * x, h * 0.29), w * 0.045));
+        }
+        // The Steam button, where there are pixels enough for it to stand apart from the sticks.
+        if self.scale > 1 {
+            out.fill(self.ink, |p| round(p, (w * 0.5, h * 0.27), mark * 0.45));
         }
         out
     }
@@ -1355,6 +1428,7 @@ pub fn sheet(art: &Art, input: &InputSettings) -> Bitmap {
         Prompts::Gamepad(PadKind::Xbox),
         Prompts::Gamepad(PadKind::PlayStation),
         Prompts::Gamepad(PadKind::Switch),
+        Prompts::Gamepad(PadKind::Steam),
         Prompts::KeyboardMouse,
     ];
     styles.extend(VrPad::ALL.map(Prompts::Vr));
@@ -1377,7 +1451,7 @@ pub fn sheet(art: &Art, input: &InputSettings) -> Bitmap {
         }
     }
     let mut extra: Vec<Symbol> = Vec::new();
-    for kind in [PadKind::Xbox, PadKind::PlayStation, PadKind::Switch] {
+    for kind in [PadKind::Xbox, PadKind::PlayStation, PadKind::Switch, PadKind::Steam] {
         extra.extend(PadButton::ALL.iter().map(|&b| Symbol::Pad(kind, GamepadBind::Button(b))));
         extra.push(Symbol::Pad(kind, GamepadBind::Axis(PadAxis::RightStickX, AxisDirection::Positive)));
         extra.push(Symbol::PadItself(kind));
@@ -1692,7 +1766,7 @@ mod tests {
             let art = test_art(hd);
             assert_eq!(art.scale(), if hd { 4 } else { 1 });
             let mut symbols: Vec<Symbol> = vec![Symbol::Stick(true), Symbol::Stick(false), Symbol::Dpad, Symbol::KeyboardItself, Symbol::Unbound];
-            for kind in [PadKind::Xbox, PadKind::PlayStation, PadKind::Switch] {
+            for kind in [PadKind::Xbox, PadKind::PlayStation, PadKind::Switch, PadKind::Steam] {
                 symbols.push(Symbol::PadItself(kind));
                 symbols.extend(PadButton::ALL.iter().map(|&b| Symbol::Pad(kind, GamepadBind::Button(b))));
                 symbols.extend(PadAxis::ALL.iter().map(|&a| Symbol::Pad(kind, GamepadBind::Axis(a, AxisDirection::Positive))));
@@ -1869,6 +1943,12 @@ mod tests {
         assert_eq!(symbol(Wii::A, xbox, &input), Some(Symbol::Pad(PadKind::Xbox, GamepadBind::Button(PadButton::RightTrigger))));
         input.gamepad.set_slot(Action::A, Slot::Alt, None);
         assert_eq!(symbol(Wii::A, xbox, &input), Some(Symbol::Unbound));
+        // − has no button of its own on a gamepad: what the game shows for it is the other pause
+        // button, until the player gives it one.
+        let start = Some(Symbol::Pad(PadKind::Xbox, GamepadBind::Button(PadButton::Start)));
+        assert_eq!((action_symbol(Action::Minus, xbox, &input), action_symbol(Action::Plus, xbox, &input)), (start, start));
+        input.gamepad.set(Action::Minus, Some(GamepadBind::Button(PadButton::LeftPaddle1)));
+        assert_eq!(action_symbol(Action::Minus, xbox, &input), Some(Symbol::Pad(PadKind::Xbox, GamepadBind::Button(PadButton::LeftPaddle1))));
         // Movement put on the D-pad shows the D-pad; the camera on the right stick, that stick.
         for (action, button) in STICK.into_iter().zip([PadButton::DPadUp, PadButton::DPadDown, PadButton::DPadLeft, PadButton::DPadRight]) {
             input.gamepad.assign(action, GamepadBind::Button(button));

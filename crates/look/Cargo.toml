@@ -15,6 +15,8 @@ sb4-formats = { path = "../formats" }
 sb4-hd = { path = "../hd" }
 # The disc's file list (`sys/fst.bin`), to tell whether a game folder has every file.
 sb4-disc = { path = "../disc" }
+# Whether a Discord application id is built in, for the Discord status row.
+sb4-presence = { path = "../presence" }
 # Plain egui: the launcher paints it through eframe and wgpu, the game through its own Vulkan
 # renderer (`sb4-render`'s painter).
 egui = { version = "0.29", default-features = false, features = ["bytemuck", "default_fonts"] }
@@ -25,7 +27,7 @@ toml = "1"
 
 [target.'cfg(windows)'.dependencies]
 # The monitors and their display modes, for the Display page.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The displays and their modes, for the Display page.

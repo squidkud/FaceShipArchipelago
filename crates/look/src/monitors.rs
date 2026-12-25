@@ -182,6 +182,8 @@ mod platform {
     const PRIMARY_DEVICE: u32 = 0x4;
     const MIRRORING_DRIVER: u32 = 0x8;
     const CURRENT_SETTINGS: u32 = 0xFFFF_FFFF;
+    /// The desktop's own mode, whatever mode a fullscreen game has put on the screen meanwhile.
+    const REGISTRY_SETTINGS: u32 = 0xFFFF_FFFE;
     /// Asks for the monitor's device path as its id, in place of its driver's.
     const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
 
@@ -218,7 +220,8 @@ mod platform {
             if dd.StateFlags & ATTACHED_TO_DESKTOP == 0 || dd.StateFlags & MIRRORING_DRIVER != 0 {
                 continue;
             }
-            let Some(current) = mode_at(&dd.DeviceName, CURRENT_SETTINGS) else {
+            let saved = mode_at(&dd.DeviceName, REGISTRY_SETTINGS).filter(|m| m.width > 0 && m.height > 0 && m.refresh > 1);
+            let Some(current) = saved.or_else(|| mode_at(&dd.DeviceName, CURRENT_SETTINGS)) else {
                 continue;
             };
 
@@ -492,7 +495,8 @@ pub fn sdl_display(device: &str) -> Option<u32> {
 /// Linux: the monitors are SDL's, read on the main thread (see [`read_through_sdl`]). Each is
 /// known by its name (the monitor's own where the system says it, else its connector's), made
 /// different from the others' (a second of the same is "… (2)"); SDL keeps no id for a monitor
-/// from one run to the next, so the settings find it again by that name.
+/// from one run to the next, so the settings find it again by its name and, among several of the
+/// same, its place on the desktop (see `identities`).
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use super::{Mode, Monitor};
@@ -509,10 +513,39 @@ mod platform {
         KNOWN.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(_, m)| m.device == device).map(|(id, _)| *id)
     }
 
+    /// A screen's name without the plug it is on, which some desktops put at its end
+    /// ("Maker Model (DP-1)"): it stays the same one on another.
+    fn without_plug(name: &str) -> &str {
+        let plug = |text: &str| text.rsplit_once('-').is_some_and(|(kind, n)| kind.starts_with(|c: char| c.is_ascii_alphabetic()) && !kind.contains(' ') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        match name.strip_suffix(')').and_then(|name| name.rsplit_once(" (")) {
+            Some((name, inside)) if plug(inside) => name,
+            _ => name,
+        }
+    }
+
+    /// What each of `screens` (its name, and where it is on the desktop) is known by from one run
+    /// to the next: its name, which on Wayland has the maker, the model and mostly the serial
+    /// number in it, and for one of several of the same name, which of them it is by their
+    /// places, from the left and then from the top. (SDL's own order has the primary one first,
+    /// which may be another tomorrow.)
+    pub(super) fn identities(screens: &[(&str, (i32, i32))]) -> Vec<String> {
+        let screens: Vec<_> = screens.iter().map(|&(name, place)| (without_plug(name), place)).collect();
+        let nth = |name: &str, place| screens.iter().filter(|(n, p)| *n == name && *p < place).count() + 1;
+        screens.iter().map(|&(name, place)| format!("{name} #{}", nth(name, place))).collect()
+    }
+
+    fn name_of(screen: &sb4_sdl::Screen) -> &str {
+        match screen.name.trim() {
+            "" => "Monitor",
+            name => name,
+        }
+    }
+
     pub fn read() -> Result<(), String> {
         let screens = sb4_sdl::screens()?;
+        let ids = identities(&screens.iter().map(|s| (name_of(s), (s.bounds.x, s.bounds.y))).collect::<Vec<_>>());
         let mut known: Vec<(u32, Monitor)> = Vec::new();
-        for screen in screens {
+        for (screen, id) in screens.iter().zip(ids) {
             let mode = |m: &sb4_sdl::DisplayMode| {
                 let (width, height) = m.pixels();
                 Mode { width, height, refresh: m.hertz().unwrap_or(60) }
@@ -527,14 +560,14 @@ mod platform {
             if !modes.contains(&current) {
                 modes.push(current);
             }
-            let name = if screen.name.trim().is_empty() { "Monitor".to_string() } else { screen.name.trim().to_string() };
+            let name = name_of(screen).to_string();
             let mut device = name.clone();
             let mut n = 1;
             while known.iter().any(|(_, m)| m.device == device) {
                 n += 1;
                 device = format!("{name} ({n})");
             }
-            known.push((screen.id, Monitor { device, id: String::new(), label: name, primary: screen.primary, current, modes }));
+            known.push((screen.id, Monitor { device, id, label: name, primary: screen.primary, current, modes }));
         }
         *KNOWN.lock().unwrap_or_else(|e| e.into_inner()) = known;
         Ok(())
@@ -566,6 +599,18 @@ mod tests {
                 m(2560, 1440, 120),
             ],
         }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn monitors_of_the_same_name_are_told_apart_by_their_places() {
+        let ids = |screens: &[(&str, (i32, i32))]| platform::identities(screens);
+        assert_eq!(ids(&[("Dell", (1920, 0)), ("Dell", (0, 0)), ("LG", (3840, 0))]), ["Dell #2", "Dell #1", "LG #1"]);
+        // On whichever plug it is.
+        assert_eq!(ids(&[("F27 0x01 (DP-1)", (0, 0))]), ids(&[("F27 0x01 (HDMI-A-2)", (0, 0))]));
+        assert_eq!(ids(&[("TV (Living room)", (0, 0))]), ["TV (Living room) #1"]);
+        // Whichever of them is the primary one, which SDL lists first.
+        assert_eq!(ids(&[("Dell", (0, 0)), ("LG", (3840, 0)), ("Dell", (1920, 0))]), ["Dell #1", "LG #1", "Dell #2"]);
     }
 
     #[test]

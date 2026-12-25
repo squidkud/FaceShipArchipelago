@@ -6,10 +6,10 @@
 
 use crate::ui::theme::{Face, Pic};
 use crate::ui::widgets::{self, Kind, ROW, Rows, TEXT};
-use crate::ui::{Cx, NavInput, Sfx, color, fade};
+use crate::ui::{Cx, NavInput, Sfx, by_finger, color, fade, phone};
 use egui::scroll_area::ScrollBarVisibility;
 use egui::{self, Align2, Color32, Id, Order, Rect, Sense, Ui, pos2, vec2};
-use sb4_settings::{EYE_RESOLUTIONS, EyeResolution, ScreenCurve, VR_SCREEN_DISTANCE, VR_SCREEN_WIDTH, VrSettings, VrTheme};
+use sb4_settings::{BEND_SAME, EYE_RESOLUTIONS, EyeResolution, ScreenCurve, VR_CURVE_BEND, VR_PANEL_DISTANCE, VR_PANEL_WIDTH, VR_SCREEN_DISTANCE, VR_SCREEN_WIDTH, VR_SNAP_ANGLES, VR_TURN_SPEED, VR_WORLD_SIZE, VrServer, VrSettings, VrTheme, VrView};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// How long a short message stays up, in seconds.
@@ -21,7 +21,8 @@ pub fn key_choice(keys: Option<NavInput>, current: Option<usize>, count: usize) 
     if count == 0 {
         return None;
     }
-    let at = current.unwrap_or(0);
+    // (With none lit, whichever key it is lights the first.)
+    let Some(at) = current else { return (keys.left || keys.right || keys.select).then_some(0) };
     let next = if keys.left {
         at.checked_sub(1)?
     } else if keys.right {
@@ -77,7 +78,11 @@ pub fn choice_row(
     current: Option<usize>,
     enabled: bool,
 ) -> Option<usize> {
-    let control = rows.labeled(ui, cx, label, enabled);
+    let mut control = rows.labeled(ui, cx, label, enabled);
+    // On a phone's narrow screen the choices get a line of their own where they need one.
+    if phone() && !widgets::segments_fit(cx, control, labels) {
+        control = rows.strip(ROW);
+    }
     let keyed = if enabled {
         key_choice(rows.keys(), current, labels.len())
     } else {
@@ -193,8 +198,9 @@ pub fn dropdown(
         Some(k) if k.left || k.right => key_choice(Some(k), selected, items.len()),
         _ => None,
     };
-    let pressed = keys.is_some_and(|k| k.select);
-    if widgets::dropdown_button(ui, cx, rect, id, current, open, enabled) || scripted || pressed
+    // (A list with nothing in it, drawn as not to be used, opens by no means.)
+    let pressed = enabled && keys.is_some_and(|k| k.select);
+    if widgets::dropdown_button(ui, cx, rect, id, current, open, enabled) || (enabled && scripted) || pressed
     {
         if pressed {
             cx.sfx(Sfx::Select);
@@ -291,8 +297,10 @@ pub fn draw_popup(
         keyed_close = nav.back || nav.left;
     }
     let screen = ctx.screen_rect();
-    let row = 38.0 * s;
-    let visible = open.items.len().clamp(1, 9) as f32;
+    // (Taller for a finger, and no more of them than a phone's screen has room for.)
+    let row = if phone() { 46.0 } else { 38.0 } * s;
+    let room = ((screen.height() - 44.0 * s) / row).max(1.0) as usize;
+    let visible = open.items.len().clamp(1, room.min(9)) as f32;
     // Room inside the window's ring above and below the rows, and at the right for the
     // scroll marker.
     let inset = vec2(12.0 * s, 14.0 * s);
@@ -311,10 +319,11 @@ pub fn draw_popup(
     let needed = widest + row * 0.4 * 3.2 + inset.x * 2.0 + if more { 30.0 * s } else { 0.0 } + 4.0 * s;
     let width = open.anchor.width().max(needed).min(below.width() - 12.0 * s);
     let left = open.anchor.left().min(below.right() - 6.0 * s - width).max(below.left() + 6.0 * s);
-    let list = Rect::from_min_size(pos2(left, top.max(screen.top() + 6.0 * s)), vec2(width, height));
+    let list = Rect::from_min_size(pos2(left, top.min(screen.bottom() - 6.0 * s - height).max(screen.top() + 6.0 * s)), vec2(width, height));
     let id = open.id;
     let selected = open.selected;
     let cursor = open.cursor;
+    let just_opened = open.opened_at == cx.time;
     let items = open.items.clone();
     let mut chosen = None;
     let missed = overlay(ctx, cx, "popup", below, 0.0, |ui| {
@@ -332,8 +341,8 @@ pub fn draw_popup(
                 .id_salt(("popup_list", id))
                 .auto_shrink([false, false])
                 // Dragging is the scroll bar's job; dragging the list itself would pull it
-                // the other way.
-                .drag_to_scroll(false)
+                // the other way. (Not a finger's, which has no scroll bar.)
+                .drag_to_scroll(phone())
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     let top_left = ui.cursor().min;
@@ -343,7 +352,10 @@ pub fn draw_popup(
                             pos2(top_left.x, top_left.y + row * i as f32),
                             vec2(width, row),
                         );
-                        if i == cursor && cx.nav.any() {
+                        // (Opened at the line that is chosen, by the mouse too.)
+                        if i == cursor && just_opened {
+                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                        } else if i == cursor && cx.nav.any() {
                             ui.scroll_to_rect(rect, None);
                         }
                         if widgets::list_item(
@@ -518,8 +530,8 @@ pub fn set_shot_scroll(points: f32) {
 }
 
 /// A scrolling area inside `rect` whose rows the keys can move through: `focus` is the row the
-/// keys are on (`None` while they are elsewhere), `scroll_to` brings it into view. Returns how
-/// many rows `draw` laid out.
+/// keys are on (`None` while they are elsewhere; not marked while a finger works the page),
+/// `scroll_to` brings it into view. Returns how many rows `draw` laid out.
 #[allow(clippy::too_many_arguments)]
 pub fn scrolled_rows(
     ui: &mut Ui,
@@ -532,6 +544,7 @@ pub fn scrolled_rows(
     draw: impl FnOnce(&mut Ui, &mut Rows),
 ) -> Option<usize> {
     let s = cx.s;
+    let focus = focus.filter(|_| !by_finger());
     let mut count = None;
     // The label column fits the widest label the page drew the frame before (up to half the
     // width): the labels are words of the game's language, and some are longer than English's.
@@ -543,8 +556,8 @@ pub fn scrolled_rows(
             .id_salt(salt)
             .auto_shrink([false, false])
             // Dragging is the scroll bar's job; dragging the page itself would pull it
-            // the other way.
-            .drag_to_scroll(false)
+            // the other way. (Not a finger's, which has no scroll bar.)
+            .drag_to_scroll(phone())
             // The scroll position is shown with the game's own pieces instead.
             .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
         let shot = f32::from_bits(SHOT_SCROLL.load(Ordering::Relaxed));
@@ -605,18 +618,130 @@ pub fn vr_page(ui: &Ui, cx: &Cx, rows: &mut Rows, page: VrPage) {
         rows.note(ui, cx, "VR is not available on macOS.", color::FAINT);
         return;
     }
-    rows.heading(ui, cx, "VR theater");
+    rows.heading(ui, cx, "VR");
     switch_row(ui, cx, rows, "VR mode", "vr_enabled", &mut vr.enabled);
     rows.note(
         ui,
         cx,
-        "Plays in your headset (SteamVR or Meta Link) on a big screen, in the game's own 16:9.",
+        "Plays in your headset, as the VR view below shows it.",
         color::FAINT,
     );
     if let Some(note) = mode_note {
         rows.note(ui, cx, note, color::WARN);
     }
 
+    let servers = VrServer::offered();
+    let control = rows.labeled(ui, cx, "VR server", true);
+    let keys = rows.keys();
+    let items: Vec<String> = servers.iter().map(|v| v.label().to_string()).collect();
+    let current = servers.iter().position(|v| *v == vr.server);
+    if let Some(i) = dropdown(popup, picked, ui, cx, control, Id::new("vr_server"), vr.server.label(), items, current, keys) {
+        vr.server = servers[i];
+    }
+    rows.note(
+        ui,
+        cx,
+        if cfg!(windows) {
+            "Auto: the system's active VR runtime, then Virtual Desktop, Meta Link and SteamVR, whichever runs. One chosen here goes first. From the next start."
+        } else {
+            "Auto: WiVRn, Monado and SteamVR (ALVR too), whichever runs, then the system's active VR runtime. One chosen here goes first. From the next start."
+        },
+        color::FAINT,
+    );
+
+    let views = VrView::ALL;
+    let labels: Vec<&str> = views.iter().map(|v| v.label()).collect();
+    let current = views.iter().position(|v| *v == vr.view);
+    if let Some(i) = choice_row(ui, cx, rows, "VR view", "vr_view", &labels, current, true) {
+        vr.view = views[i];
+    }
+    rows.note(
+        ui,
+        cx,
+        "Theater: the game on a big screen in a room of its own. Immersive: the game's world all round you, from its own camera, which your head looks round in. First person: from Mario's own eyes.",
+        color::FAINT,
+    );
+    rows.note(ui, cx, "In the headset the game is drawn without path tracing and without an upscaler: those are for the window.", color::FAINT);
+
+    rows.space(8.0);
+    rows.heading(ui, cx, "Immersive and First person");
+    let turns = ["Snap", "Smooth"];
+    if let Some(i) = choice_row(ui, cx, rows, "Turning", "vr_snap_turn", &turns, Some(usize::from(!vr.snap_turn)), true) {
+        vr.snap_turn = i == 0;
+    }
+    let angles: Vec<String> = VR_SNAP_ANGLES.iter().map(|a| format!("{a:.0}°")).collect();
+    let labels: Vec<&str> = angles.iter().map(String::as_str).collect();
+    let current = VR_SNAP_ANGLES.iter().position(|a| *a == vr.snap_angle);
+    if let Some(i) = choice_row(ui, cx, rows, "Snap angle", "vr_snap_angle", &labels, current, vr.snap_turn) {
+        vr.snap_angle = VR_SNAP_ANGLES[i];
+    }
+    slider_row(
+        ui,
+        cx,
+        rows,
+        "Turn speed",
+        "vr_turn_speed",
+        &mut vr.turn_speed,
+        (VR_TURN_SPEED.0, VR_TURN_SPEED.1, 5.0, 15.0),
+        |v| format!("{v:.0}° a second"),
+        !vr.snap_turn,
+    );
+    rows.note(ui, cx, "First person: the right stick turns you, a step at a time or smoothly.", color::FAINT);
+    slider_row(
+        ui,
+        cx,
+        rows,
+        "World size",
+        "vr_world_size",
+        &mut vr.world_size,
+        (VR_WORLD_SIZE.0, VR_WORLD_SIZE.1, 0.05, 0.05),
+        |v| if v >= 0.995 { "Life size".to_string() } else { format!("{:.0}% of life size", v * 100.0) },
+        true,
+    );
+    rows.note(ui, cx, "First person: how big the world is around you. Smaller is easier to get around in; at life size Mario is as tall as you.", color::FAINT);
+    slider_row(
+        ui,
+        cx,
+        rows,
+        "Comfort vignette",
+        "vr_vignette",
+        &mut vr.vignette,
+        (0.0, 1.0, 0.01, 0.05),
+        |v| if v <= 0.0 { "Off".to_string() } else { format!("{:.0}%", v * 100.0) },
+        true,
+    );
+    rows.note(ui, cx, "First person, in play: the edges of your view darken while you turn or move, which eases motion sickness.", color::FAINT);
+    slider_row(
+        ui,
+        cx,
+        rows,
+        "Panel width",
+        "vr_panel_width",
+        &mut vr.panel_width,
+        (VR_PANEL_WIDTH.0, VR_PANEL_WIDTH.1, 0.1, 0.1),
+        |v| format!("{v:.1} m"),
+        true,
+    );
+    slider_row(
+        ui,
+        cx,
+        rows,
+        "Panel distance",
+        "vr_panel_distance",
+        &mut vr.panel_distance,
+        (VR_PANEL_DISTANCE.0, VR_PANEL_DISTANCE.1, 0.05, 0.1),
+        |v| format!("{v:.2} m away"),
+        true,
+    );
+    rows.note(ui, cx, "The panel the game's HUD and menus are on, in front of you.", color::FAINT);
+    let players = ["1P", "2P"];
+    if let Some(i) = choice_row(ui, cx, rows, "Player Count", "vr_player_count", &players, Some(usize::from(vr.two_players)), true) {
+        vr.two_players = i == 1;
+    }
+    rows.note(ui, cx, "First person: with 2P, the window shows the game in third person, for a second player to play on.", color::FAINT);
+
+    rows.space(8.0);
+    rows.heading(ui, cx, "VR theater");
     let themes = VrTheme::ALL;
     let control = rows.labeled(ui, cx, "Place", true);
     let keys = rows.keys();
@@ -655,11 +780,36 @@ pub fn vr_page(ui: &Ui, cx: &Cx, rows: &mut Rows, page: VrPage) {
         |v| format!("{v:.2} m away"),
         true,
     );
+    let mut bend = vr.bend();
+    let shape = vr.clone();
+    slider_row(
+        ui,
+        cx,
+        rows,
+        "Curve",
+        "vr_curve_bend",
+        &mut bend,
+        (VR_CURVE_BEND.0, VR_CURVE_BEND.1, 0.01, 0.05),
+        |v| {
+            let mut curved = shape.clone();
+            curved.set_bend(v);
+            let fills = curved.degrees_wide();
+            match ScreenCurve::of_bend(v) {
+                Some(preset) => format!("{:.0}%  {}, {fills:.0}°", v * 100.0, preset.label()),
+                None => format!("{:.0}%  {fills:.0}°", v * 100.0),
+            }
+        },
+        true,
+    );
+    if (bend - vr.bend()).abs() >= BEND_SAME / 2.0 {
+        vr.set_bend(bend);
+    }
     let curves = ScreenCurve::ALL;
     let labels: Vec<&str> = curves.iter().map(|c| c.label()).collect();
-    let current = curves.iter().position(|c| *c == vr.curve);
-    if let Some(i) = choice_row(ui, cx, rows, "Curve", "vr_curve", &labels, current, true) {
-        vr.curve = curves[i];
+    // (lit only while the slider is exactly on it)
+    let current = ScreenCurve::of_bend(vr.bend()).and_then(|on| curves.iter().position(|c| *c == on));
+    if let Some(i) = choice_row(ui, cx, rows, "Curve (Presets)", "vr_curve", &labels, current, true) {
+        vr.set_curve(curves[i]);
     }
     let control = rows.labeled(ui, cx, "Position", true);
     let button = Rect::from_min_size(control.min, vec2((200.0 * s).min(control.width()), control.height()));
@@ -677,6 +827,7 @@ pub fn vr_page(ui: &Ui, cx: &Cx, rows: &mut Rows, page: VrPage) {
         "Puts the screen in front of where you are looking. In the game, hold both grips for a second.",
         color::FAINT,
     );
+
 
     rows.space(8.0);
     rows.heading(ui, cx, "Headset");

@@ -29,7 +29,7 @@ use crate::pairer::Pairer;
 use crate::renderer::Renderer;
 #[cfg(not(target_os = "macos"))]
 use crate::vr::Vr;
-use crate::settings_menu::{Effect, LookFiles, Pointer, Running, Script, SettingsMenu, Shape, World, frame_interval};
+use crate::settings_menu::{Effect, LookFiles, Pointer, Room, Running, Script, SettingsMenu, Shape, World, frame_interval};
 use crate::{Options, QUEUE};
 use sb4_gx::frame::Blocks;
 use sb4_gx::{Command, Frame, FrameSink};
@@ -53,6 +53,7 @@ mod mac;
 use mac as platform;
 #[cfg(not(any(windows, target_os = "macos")))]
 mod sdl;
+mod touch;
 #[cfg(not(any(windows, target_os = "macos")))]
 use sdl as platform;
 
@@ -147,6 +148,10 @@ struct App {
     in_vr: bool,
     /// Development aid: the theater room drawn without a headset, see [`Preview`].
     preview: Option<Preview>,
+    /// Development aid: the game's frames as an eye sees them all round, without a headset,
+    /// see [`EyePreview`].
+    #[cfg(not(target_os = "macos"))]
+    eye_preview: Option<EyePreview>,
     /// The settings menu inside the game.
     menu: Menu,
     /// The window covers a monitor without a frame or a display mode of its own (borderless):
@@ -307,6 +312,80 @@ impl Preview {
     }
 }
 
+/// Development aid, `SB4_VR_EYE=<immersive|first_person>` with `--dump-frames`: with no headset,
+/// the game is told it is played in that view, and each of its frames the dumps take is drawn
+/// once more as a headset's left eye would see it, written out as `eye-NNNNNN.png` beside the
+/// frame dumps. The head is where `SB4_VR_PREVIEW_STEP` and `SB4_VR_PREVIEW_AT` put the room
+/// preview's eye: turned a step further each picture (a step of 0 keeps it still), looking up or
+/// down, with half the view's width across and up alike (50° unless given: the picture is
+/// square, as a headset's nearly is). `SB4_VR_EYE_FOV=<left>,<right>,<up>,<down>` gives the eye a
+/// lens off centre instead, as a headset's is (degrees from straight ahead, all four positive).
+/// `SB4_VR_EYE_FADE=<0 to 1>` shows that much of the picture, as it is on its way to black.
+/// The settings are the settings file's VR ones.
+#[cfg(not(target_os = "macos"))]
+struct EyePreview {
+    dive: bool,
+    settings: sb4_settings::VrSettings,
+    turns: u32,
+    step: PreviewStep,
+    at: [f32; 3],
+    /// The left eye's lens, where one was given: left, right, up and down, in radians.
+    fov: Option<[f32; 4]>,
+    /// How much of the picture is shown.
+    fade: f32,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl EyePreview {
+    const SIZE: (u32, u32) = (1280, 1280);
+
+    fn from_env(options: &Options, renderer: &mut Renderer) -> Option<EyePreview> {
+        let asked = std::env::var("SB4_VR_EYE").ok()?;
+        let view = match asked.trim() {
+            "immersive" => sb4_settings::VrView::Immersive,
+            "first_person" | "full_dive" => sb4_settings::VrView::FullDive,
+            other => {
+                eprintln!("[vr-eye] SB4_VR_EYE is immersive or first_person, not {other:?}");
+                return None;
+            }
+        };
+        let settings = sb4_settings::VrSettings { view, ..options.vr.clone().unwrap_or_default() };
+        // As a headset's session sets the renderer and the game up (`Vr::start`).
+        if let Err(e) = renderer.set_game_eyes(Some(Self::SIZE)) {
+            eprintln!("[vr-eye] {e}");
+            return None;
+        }
+        renderer.set_picture_size(Some(crate::vr::picture_size(&settings, Self::SIZE)));
+        sb4_input::set_vr_view(crate::vr::view_code(view));
+        sb4_input::set_vr_units_per_metre(settings.units_per_metre());
+        eprintln!("[vr-eye] drawing the left eye of the {} view", view.label().to_lowercase());
+        let step = std::env::var("SB4_VR_PREVIEW_STEP").map_or(PreviewStep { turn_degrees: 0.0, pitch_degrees: 0.0, ..PreviewStep::DEFAULT }, |text| PreviewStep::parse(&text));
+        let at = std::env::var("SB4_VR_PREVIEW_AT").map_or([0.0; 3], |text| Preview::place(&text));
+        let fov = std::env::var("SB4_VR_EYE_FOV").ok().and_then(|text| {
+            let sides: Vec<f32> = text.split(',').filter_map(|p| p.trim().parse::<f32>().ok()).filter(|v| (1.0..=85.0).contains(v)).collect();
+            <[f32; 4]>::try_from(sides).ok().map(|sides| sides.map(f32::to_radians))
+        });
+        let fade = std::env::var("SB4_VR_EYE_FADE").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(0.0, 1.0));
+        Some(EyePreview { dive: view == sb4_settings::VrView::FullDive, settings, turns: 0, step, at, fov, fade })
+    }
+
+    /// The two eyes of the head as it is for the next picture: the left one as the room
+    /// preview's, the right one 64 mm beside it.
+    fn views(&self) -> [sb4_xr::View; 2] {
+        let mut left = Preview::view(self.turns, &self.step, self.at);
+        let half = self.step.half_wide_degrees.to_radians();
+        let [to_left, to_right, up, down] = self.fov.unwrap_or([half; 4]);
+        left.fov = sb4_xr::Fovf { angle_left: -to_left, angle_right: to_right, angle_up: up, angle_down: -down };
+        let o = left.pose.orientation;
+        // (The head's own right: its x axis, turned as the head is.)
+        let right_of = [1.0 - 2.0 * (o.y * o.y + o.z * o.z), 2.0 * (o.x * o.y + o.z * o.w), 2.0 * (o.x * o.z - o.y * o.w)];
+        let mut right = left;
+        let p = &mut right.pose.position;
+        (p.x, p.y, p.z) = (p.x + 0.064 * right_of[0], p.y + 0.064 * right_of[1], p.z + 0.064 * right_of[2]);
+        [left, right]
+    }
+}
+
 /// The settings menu inside the game (see [`crate::settings_menu`]), opened with F2 or by
 /// holding both sticks pressed: what changes is in effect at once where the running game can
 /// change it, and saved to the settings file (the rest is for the next start, and the menu
@@ -339,12 +418,16 @@ struct Menu {
     paced: (sb4_settings::FramerateCap, u32, sb4_settings::Vsync),
     in_vr: bool,
     dumping: bool,
+    /// The shares of the way to a game frame its dump is also written at (see `Dump::steps`).
+    dump_steps: Vec<f32>,
     /// A change not yet written to the file: the settings before it and after it. Changes
     /// that follow each other closely (a slider being dragged) are written together.
     unsaved: Option<(Settings, Settings)>,
     /// When the file is next written, if there is something to write; and whether the last
     /// try failed (it is tried again, and said once).
     next_save: Instant,
+    /// When the first of the changes not yet written was made.
+    unsaved_since: Option<Instant>,
     save_failed: bool,
     /// Development aid, `SB4_MENU_KEYS`: presses to make, each so long after the menu first
     /// opened; and when that was.
@@ -415,9 +498,11 @@ fn tone_settings(d: &sb4_settings::DisplaySettings) -> (u32, u32, u32, u32, u32,
 
 /// How often the settings menu reads the controls.
 const MENU_POLL: Duration = Duration::from_millis(5);
-/// Changes made in the menu are written to the settings file at most this often while they
-/// keep coming, and when the menu closes.
-const MENU_SAVE: Duration = Duration::from_millis(100);
+/// Changes made in the menu are written to the settings file when none has come for this long,
+/// and when the menu closes.
+const MENU_SAVE_AFTER: Duration = Duration::from_millis(300);
+/// The longest a change waits to be written while others keep coming.
+const MENU_SAVE_AT_LAST: Duration = Duration::from_secs(2);
 /// A write that failed (the launcher was writing the file just then) is tried again after this.
 const MENU_SAVE_AGAIN: Duration = Duration::from_secs(1);
 /// How often the menu asks how the sound is doing while it is open.
@@ -462,7 +547,12 @@ impl Menu {
             screen: None,
             gpus,
             kits: Default::default(),
+            // The files the game plays from say which version it is (it takes no others).
+            region: sb4_look::gamefiles::GameDir::locate(&options.game_files).and_then(|game| game.region()).unwrap_or_default(),
         };
+        if phone_asked_for().is_some() {
+            sb4_look::ui::set_phone(true);
+        }
         let menu = SettingsMenu::new(running, Some(look), max_texture_side);
         let now = Instant::now();
         let mut menu = Menu {
@@ -480,8 +570,10 @@ impl Menu {
             paced: (options.settings.frame_cap, options.settings.frame_cap_custom, options.settings.vsync),
             in_vr,
             dumping: options.settings.dump.is_some(),
+            dump_steps: options.settings.dump.as_ref().map(|d| d.steps.clone()).unwrap_or_default(),
             unsaved: None,
             next_save: now,
+            unsaved_since: None,
             save_failed: false,
             script: std::env::var("SB4_MENU_KEYS").map(|text| Script::new(&text)).unwrap_or_default(),
             script_said: None,
@@ -522,6 +614,12 @@ impl Menu {
     fn refresh(&mut self, vr: Option<&Vr>, renderer: &Renderer) {
         if let Some(read) = self.file.as_deref().and_then(|f| Settings::load_from(f).ok()) {
             self.settings = read;
+            // (With what is changed here and not written yet, a write that failed or waits its
+            // turn, laid over the file's: the menu opened on the file's alone showed the old
+            // value of a setting already in effect, and the next change dropped it for good.)
+            if let Some((before, after)) = &self.unsaved {
+                let _ = self.settings.apply_changes(before, after);
+            }
         }
         if let Some(vr) = vr {
             self.settings.vr = vr.settings.clone();
@@ -578,7 +676,7 @@ impl Menu {
             match (held.still, self.still_since.take()) {
                 (true, since) => {
                     self.still_since = since.or_else(|| Some(Instant::now()));
-                    eprintln!("[hold] the game holds still ({})", if self.hold.menu { "the settings menu is open" } else { "its window is in the background" });
+                    eprintln!("[hold] the game holds still ({})", if self.hold.suspended { "it is off the screen" } else if self.hold.menu { "the settings menu is open" } else { "its window is in the background" });
                 }
                 (false, Some(since)) => eprintln!("[hold] the game goes on after {:.2} s", since.elapsed().as_secs_f64()),
                 (false, None) => {}
@@ -587,6 +685,17 @@ impl Menu {
                 eprintln!("[hold] the game's sound is {}", if held.hushed { "off while its window is in the background" } else { "on" });
             }
         }
+    }
+
+    /// Android: the app left the screen (`suspended`), and the game holds still, or it is back.
+    #[cfg(target_os = "android")]
+    fn suspend(&mut self, suspended: bool) {
+        self.hold.suspended = suspended;
+        if suspended {
+            // (A save being finished let the game go on, menu or not: it is asked again.)
+            self.hold.forget();
+        }
+        self.settle(true);
     }
 
     /// A window opened only for the HDR calibration has nothing left to show: it closes.
@@ -627,17 +736,23 @@ impl Menu {
             self.next_status = now + MENU_STATUS;
             self.audio_status = host.audio_status();
         }
+        if let Some(points) = phone_asked_for() {
+            let (w, h) = renderer.window();
+            on_a_phone(Screen { pixels: (w, h), scale: h.max(1) as f32 / points, clear: [0, 0, w as i32, h as i32] });
+        }
+        let touch = touch::show(&self.settings.input, was_open || self.quiet);
         // Laid out for the sharpest place it is drawn: the window or the headset's screen.
         let aspect = PICTURE_ASPECT.get().copied().unwrap_or(16.0 / 9.0) as f32;
         let pixels_per_point = renderer.menu_pixels_per_point().unwrap_or(1.0);
         let world = World {
             current: &self.settings,
-            shape: Shape { aspect, pixels_per_point },
+            shape: Shape { aspect, pixels_per_point, room: ROOM.with(|r| r.get()) },
             held: &held,
             pad,
             audio_devices: &self.audio_devices,
             audio_status: (self.audio_status.0, &self.audio_status.1),
             sounds: &MenuSounds(self.host.as_deref()),
+            touch,
         };
         let update = self.menu.update(nav, now, &world);
         if scripted != Nav::default() && self.script_said != Some(scripted) {
@@ -647,7 +762,13 @@ impl Menu {
         sb4_input::menu_read();
         if let Some(frame) = update.frame {
             renderer.set_menu(frame);
-            self.stale = true;
+            // (The touch controls alone wait for the game's next frame: they change with every
+            // move of a thumb, and a frame drawn again for each would come out of the game's.)
+            self.stale |= was_open || self.menu.is_open() || self.quiet || self.still_since.is_some();
+        }
+        // One the renderer cannot draw closes, and lets go of the game.
+        if self.menu.is_open() && renderer.menu_failed() {
+            self.menu.cannot_show();
         }
         // Opened by itself (both sticks held long enough, or its look was read at last): it
         // works on the settings as they are now, before anything in it is changed.
@@ -663,6 +784,11 @@ impl Menu {
                     let from = self.unsaved.take().map_or(*before, |(first, _)| first);
                     self.settings = *after;
                     self.unsaved = Some((from, self.settings.clone()));
+                    // Once they have stopped, or every so often in a long row of them: the write
+                    // waits for the disk, on the thread that draws, and a slider held in the
+                    // headset would lose a picture to each.
+                    let since = *self.unsaved_since.get_or_insert(now);
+                    self.next_save = self.next_save.max((now + MENU_SAVE_AFTER).min(since + MENU_SAVE_AT_LAST));
                 }
                 Effect::Recenter => {
                     if let Some(vr) = vr.as_deref_mut() {
@@ -697,7 +823,7 @@ impl Menu {
         }
         // Closing it, or holding both sticks to open or close it: the game hears none of that
         // hold, nor the buttons let go after it.
-        if (was_open && !self.menu.is_open()) || nav.both_sticks {
+        if (was_open && !self.menu.is_open()) || nav.both_sticks || nav.menu {
             self.quiet = true;
         }
         if self.quiet && nav == Nav::default() && MOUSE_HELD.with(|m| m.get()) == 0 {
@@ -789,8 +915,8 @@ impl Menu {
         if now.reflex != was.reflex {
             renderer.set_reflex(now.reflex);
         }
-        if now.upscale_quality != was.upscale_quality {
-            renderer.set_upscale_quality(now.upscale_quality);
+        if (now.upscale_quality, now.upscale_scale) != (was.upscale_quality, was.upscale_scale) {
+            renderer.set_upscale_quality(now.upscale_quality, now.upscale_scale);
         }
         if now.sharpening != was.sharpening {
             renderer.set_sharpening(now.sharpening as f32 / 100.0);
@@ -825,7 +951,7 @@ impl Menu {
     /// again a little later.
     fn save(&mut self, vr: Option<&mut Vr>) {
         let Some((before, after)) = self.unsaved.take() else { return };
-        self.next_save = Instant::now() + MENU_SAVE;
+        self.unsaved_since = None;
         let Some(file) = &self.file else { return };
         let written = match Settings::load_from(file) {
             Ok(settings) => Ok(settings),
@@ -898,12 +1024,24 @@ struct Pace {
     /// are (`Renderer::traces_some`): one for each of the screen's refreshes. More, which the screen
     /// would not show, took the card from the next traced one, and the game waited for that.
     /// Where every picture shown is traced (`Renderer::traces_every`), half the time between game
-    /// frames: one between each two.
+    /// frames: one between each two. With no upscaler, the time between game frames shared out
+    /// among as many pictures as the renderer counts (`traced_shown`).
     between_traced: Option<Duration>,
+    /// With no upscaler while the scene is path traced: how many of a game frame's pictures the
+    /// card has time for, as the renderer counts them (`Renderer::shown_of_traced`). It decides
+    /// whether frames go between the game's own, see [`Pace::keep_up`].
+    traced_shown: Option<u32>,
+    /// Another of the game's frames was waiting when the last was taken: drawing holds the game up.
+    held_up: bool,
+    /// That count decided the last time (see [`Pace::keep_up`]).
+    counted: bool,
     /// How many pictures' cost must fit between game frames for frames between to come back (see
     /// [`Pace::keep_up`]): four, where a picture between costs less than one drawn as it came,
-    /// and [`TRACED_BACK`] where each is traced, which costs as much.
+    /// [`TRACED_BACK`] where each is traced, which costs as much, and [`TRACED_SOME_BACK`]
+    /// where one of them is.
     back_pictures: f64,
+    /// The time between the latest game frames, for [`Pace::steady_period`].
+    periods: std::collections::VecDeque<f64>,
     /// The game frame before the one being shown, the one being shown, and how their draws pair.
     before: Option<Arc<Frame>>,
     current: Option<Arc<Frame>>,
@@ -953,6 +1091,12 @@ struct Pace {
     /// and the blocks of the picture shown before the one being drawn.
     shown_at: Option<f32>,
     shown_frame: Option<Arc<Frame>>,
+    /// How the camera moved up to `shown_frame`, drawn as it came (see [`camera_before`]).
+    came_camera: Option<Motion>,
+    /// Where the picture the upscaler made last was, when `shown_frame` was the one being blended towards
+    /// and the next game frame is shown as it comes: a share of the way from that frame to the
+    /// next, below 0.
+    shown_back: Option<f32>,
     /// `shown_frame` came whole and was drawn as it came: it is the one drawn again under the
     /// settings menu, `whole` being empty then (see [`App::draw_again`]).
     shown_whole: bool,
@@ -965,14 +1109,23 @@ struct Pace {
     turning: u32,
     since_turn: u32,
     again_after: u32,
+    /// Frames between are tried again after a while behind whatever a picture has cost, and
+    /// judged under the load they make (see [`PROBE_SETTLE`]): on a Mac, and on Linux.
+    probes: bool,
+    /// With `probes`: the share of the latest game frames that were drawn again as the game made
+    /// them before the next (see `exact::needed`), a running average.
+    redrawn: f64,
     /// Behind, when the console would have shown the last game frame drawn as it came.
     behind_due: Option<Instant>,
 }
 
 /// How the camera moved between the two game frames `pairing` is of, which carries over to the next
-/// for things with no partner there.
+/// for things with no partner there, and tells a camera that goes on as it went from a cut. (That
+/// of a cut too: a flight that starts at full speed looks like one, and without its movement every
+/// frame of it did, drawn with none between and its upscaler started over. What a true cut makes
+/// of it, no small movement after it goes on from.)
 fn camera_before(pairing: &Option<Pairing>) -> Option<Motion> {
-    pairing.as_ref().filter(|p| !p.cut).and_then(|p| p.camera)
+    pairing.as_ref().and_then(|p| p.camera)
 }
 
 /// The draws' register blocks of `current` as the game made them.
@@ -1004,6 +1157,9 @@ impl Pace {
             left_to_generation: false,
             min_interval,
             between_traced: None,
+            traced_shown: None,
+            held_up: false,
+            counted: false,
             before: None,
             current: None,
             pairing: None,
@@ -1025,14 +1181,19 @@ impl Pace {
             whole: None,
             shown_at: None,
             shown_frame: None,
+            came_camera: None,
+            shown_back: None,
             shown_whole: false,
             motion_blocks: Vec::new(),
             behind: false,
             turning: 0,
             since_turn: u32::MAX,
             again_after: KEEPS_UP_AGAIN_AFTER,
+            probes: false,
+            redrawn: 1.0,
             behind_due: None,
             back_pictures: 4.0,
+            periods: Default::default(),
         }
     }
 
@@ -1050,27 +1211,84 @@ impl Pace {
         }
     }
 
+    /// The game's own pace: the shortest of the latest times between its frames. (A game held up
+    /// by the drawing has a frame a field late now and then, whose longer time made what did not
+    /// fit seem to, and nothing was ever given up for ten frames in a row: the game went on at 51
+    /// frames a second.) The count of the pictures that fit while the scene is path traced with
+    /// no upscaler goes by it too: by the latest time alone, a game it had slowed had room for
+    /// more.
+    fn steady_period(&self) -> f64 {
+        self.periods.iter().copied().fold(self.period, f64::min)
+    }
+
     /// Whether drawing keeps up with the game for frames between its own, from what a picture
     /// has cost lately (`cost`, in milliseconds, see [`Renderer::picture_cost`]; `None` where it
-    /// is not measured, as without path tracing). A game frame that comes while a picture
+    /// is not measured, the card having no timestamps). A game frame that comes while a picture
     /// between is drawn waits for it; then the one before is drawn as the game made it (for the
     /// copies of its picture the next may read) and one between is shown: where three pictures
     /// take near the whole time between game frames, the game waits for its frames to be taken,
     /// and slows down (to 49 frames a second with path tracing at 1920x1080, a picture taking
     /// 6.2 ms of the card). Its frames are then drawn as they come, once each, until four
-    /// pictures fit; some game frames in a row decide either way, and each time frames between
+    /// pictures fit; some game frames in a row decide either way (10 where three take the whole time
+    /// between game frames, 120 where they take less, but over [`KEEPS_UP`] of it), and each time frames between
     /// do not keep up soon after coming back (a picture drawn as it came costs less than one
     /// between two), they wait twice as long to come back, up to a minute. Says when it changes.
+    ///
+    /// With no upscaler while the scene is path traced, the renderer has counted how many of a
+    /// game frame's pictures fit (`traced_shown`), by what a traced one and one lit again cost:
+    /// fewer than two, and the game's frames are shown as they come, each traced and nothing
+    /// drawn besides. That count has its own margins and its own wait before more are tried, and
+    /// nothing here is added to them: two rules never agreed on when frames between come back.
     fn keep_up(&mut self, cost: Option<f32>) -> Option<bool> {
+        // (The game's latest paces, for `steady_period`: whichever rule decides.)
+        self.periods.push_back(self.period);
+        if self.periods.len() > PERIODS {
+            self.periods.pop_front();
+        }
+        if let Some(shown) = self.traced_shown.filter(|_| self.interpolate && self.fixed.is_none()) {
+            (self.turning, self.counted) = (0, true);
+            let behind = shown < 2;
+            return (std::mem::replace(&mut self.behind, behind) != behind).then_some(behind);
+        }
+        // (The count decides no longer, an upscaler chosen, say: the rule below starts as new,
+        // and finds within some game frames whether its own pictures between fit. Left as the
+        // count had it, behind, it waited for as long as its last wait had grown to.)
+        if std::mem::take(&mut self.counted) {
+            (self.behind, self.turning, self.again_after) = (false, 0, KEEPS_UP_AGAIN_AFTER);
+        }
         let Some(cost) = cost.filter(|_| self.interpolate && self.fixed.is_none()) else {
             self.turning = 0;
             return std::mem::take(&mut self.behind).then_some(false);
         };
         self.since_turn = self.since_turn.saturating_add(1);
-        let share = f64::from(cost) / 1000.0 / self.period;
-        let turn = if self.behind { self.back_pictures * share < KEEPS_UP } else { 3.0 * share > KEEPS_UP };
+        let share = f64::from(cost) / 1000.0 / self.steady_period();
+        // (Three pictures: the one between, the frame before drawn again as the game made it, and
+        // the next. With `probes`, the frame before as often as it was lately: a game frame's
+        // pictures are two where no copy is read across frames, as in most scenes. Mokumoku
+        // Valley at 1080p, 4.5 ms a picture, kept the game at 60 frames a second and showed 136
+        // pictures a second with frames between, and was given up at three.)
+        let pictures = if self.probes { 2.0 + self.redrawn } else { 3.0 };
+        let load = pictures * share;
+        // (Where a picture's cost, as measured behind, says little of what it costs drawing frames
+        // between, frames between are tried again after the wait whatever it says, and are not
+        // given up in the first game frames of the try: see `PROBE_SETTLE`. Not while traced,
+        // whose figures have their own margins.)
+        let probing = self.probes && self.back_pictures == 4.0 && load <= PROBE_MOST;
+        let settling = probing && !self.behind && self.since_turn < PROBE_SETTLE;
+        let turn = !settling && if self.behind { probing || self.back_pictures * share < KEEPS_UP } else { load > KEEPS_UP };
         self.turning = if turn { self.turning + 1 } else { 0 };
-        if self.turning < if self.behind { self.again_after } else { FALLS_BEHIND_AFTER } {
+        // (Three pictures that take the whole time between game frames hold the game up at once;
+        // that they take most of it, as in Cosmic Cove's pool, 12.9 ms of 16.7, only if it stays so:
+        // diving in, the figure went over the line and back four times, 175 pictures a second
+        // and 60 by turns.)
+        let wait = if self.behind {
+            self.again_after
+        } else if load > OVERLOADED {
+            FALLS_BEHIND_AFTER
+        } else {
+            FALLS_BEHIND_SLOWLY
+        };
+        if self.turning < wait {
             return None;
         }
         if !self.behind {
@@ -1100,7 +1318,12 @@ impl Pace {
     /// A frame of the game is there to draw again: the one being blended towards, or the last
     /// drawn as it came (kept as `whole`, or, with an upscaler, as `shown_frame`).
     fn has_picture(&self) -> bool {
-        self.current.is_some() || self.whole.is_some() || (self.shown_whole && self.shown_frame.is_some())
+        self.latest().is_some()
+    }
+
+    /// The frame of the game there to draw again (see [`Pace::has_picture`]).
+    fn latest(&self) -> Option<&Arc<Frame>> {
+        self.current.as_ref().or(self.whole.as_ref()).or(self.shown_frame.as_ref().filter(|_| self.shown_whole))
     }
 
     /// When to start drawing towards `frame`, which came at `received`: as long before the
@@ -1169,21 +1392,74 @@ const GAME_PERIOD: f64 = 1.0 / 60.0;
 
 /// Frame interpolation is left (see [`Pace::keep_up`]) where three pictures take more than this
 /// share of the time between game frames for this many game frames in a row, and taken up again
-/// where four take less for this many.
+/// where four take less for this many ([`TRACED_BACK`], [`TRACED_SOME_BACK`] while path tracing).
 const KEEPS_UP: f64 = 0.85;
 const FALLS_BEHIND_AFTER: u32 = 10;
+/// Where three pictures take this share of the time between game frames, or more, it is given
+/// up after [`FALLS_BEHIND_AFTER`] game frames; between that and [`KEEPS_UP`], after this many.
+const OVERLOADED: f64 = 1.0;
+const FALLS_BEHIND_SLOWLY: u32 = 120;
+/// How many game frames back [`Pace::keep_up`] looks for the game's own pace.
+const PERIODS: usize = 20;
 /// Where every picture shown is traced, frames between come back where three fit in this much
 /// less than they are left at: a picture drawn as it came costs as much as one between, and four
 /// never fit again (path tracing with no upscaler, or Ray Reconstruction as it was, every picture
 /// traced, 5.2 ms a picture, left them for good).
 const TRACED_BACK: f64 = 3.4;
+/// And where one of the three is traced and two are moved on from it: those are taken for a fifth
+/// of the traced one while none is made, and cost half that, so there is room in the figure
+/// itself. (Four never fitted at 3424x1346 with four bounces, 8 to 9 ms for one traced: a few
+/// seconds of a heavier view, at 12 ms, left the game at 60 pictures a second for minutes.)
+const TRACED_SOME_BACK: f64 = 3.2;
 const KEEPS_UP_AGAIN_AFTER: u32 = 120;
 const KEEPS_UP_AGAIN_MOST: u32 = 3600;
+/// On a Mac, frames between are tried again after [`KEEPS_UP_AGAIN_AFTER`] game frames behind (as
+/// many again after each try that fails soon, up to [`KEEPS_UP_AGAIN_MOST`]) whatever a picture
+/// has cost, and not given up in this many game frames of the try. Apple's graphics card lowers its
+/// clock while it has little to do, so a picture drawn behind, at 60 a second, costs two or three
+/// times what it does while frames go between, and the cost measured behind never let them back:
+/// 10.5 ms a picture behind against 3.9 ms with frames between, the game at 60 frames a second
+/// either way and 146 pictures a second shown (an Apple M5 Pro, Abekobe at 1080p), and
+/// interpolation was left at the start's first heavy frames for good. On Linux too: the Radeon
+/// 890M's clock is at 700 MHz idle and some 1200 as the game starts, against 2000 busy, and
+/// nearly every run left frames between in its first seconds (6 to 8 ms a picture as the title
+/// came, game frames 90 to 240) and never took them up again, 4.6 ms a picture later on (4x MSAA
+/// at 1080p, at 120 Hz two pictures a game frame) at 60 pictures a second. (The clock is up within a
+/// few game frames: a try that fails, as on the title screen at 3024x1896 with HDR, where the
+/// interface alone is 10 ms a picture, judders for a third of a second, not over a second.)
+const PROBE_SETTLE: u32 = 20;
+/// Nor where three pictures cost more than this many times the time between game frames: more
+/// than a lowered clock makes of them (FSR at 3024x1896 on that card, 20 to 33 ms a picture, held
+/// the game back to 36 frames a second while each try lasted).
+const PROBE_MOST: f64 = 2.5;
+
+/// Android: `SB4_PACE_PROBES=1` turns [`Pace::probes`] on, `0` off, to compare runs on a device
+/// without rebuilding (the app passes it as `--android-env SB4_PACE_PROBES=1`).
+const PACE_PROBES_ENV: &str = "SB4_PACE_PROBES";
+
+/// Whether frames between are probed for (see [`PROBE_SETTLE`]): on a Mac and on Linux; on
+/// Android only where `switch` (from [`PACE_PROBES_ENV`]) says so, off until measured there.
+fn pace_probes(switch: Option<&str>) -> bool {
+    if cfg!(target_os = "android") { probes_switch(switch).unwrap_or(false) } else { cfg!(any(target_os = "macos", target_os = "linux")) }
+}
+
+/// What [`PACE_PROBES_ENV`] says: on, off, or nothing it knows.
+fn probes_switch(switch: Option<&str>) -> Option<bool> {
+    match switch?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
 
 /// The window's messages are looked at, input first, at least this often: game frames that come
 /// as fast as they are drawn would otherwise keep it from them (and Windows, after five seconds,
 /// takes the game for hung and closes it), and from the settings menu's steps between them.
 const MESSAGES_EVERY: Duration = Duration::from_millis(50);
+/// In VR the headset has its frame at least this often: fast-forwarded, a card that cannot draw the
+/// game's frames as fast as they come always has another waiting, and the headset stood still for as
+/// long as that went on, with the stick that ends it unread.
+const VR_MESSAGES_EVERY: Duration = Duration::from_millis(8);
 
 /// Game frames start this share of the latest ones later than they came (see
 /// [`Pace::start_time`]), counting this many.
@@ -1235,6 +1511,7 @@ fn shutdown(code: i32) -> ! {
         if let Some(host) = HOST.get() {
             host.before_exit();
         }
+        sb4_input::steam::give_back();
         std::process::exit(code);
     }
     sb4_perf::closing("the window is closing");
@@ -1250,6 +1527,10 @@ fn shutdown(code: i32) -> ! {
         // done is (see `Renderer::settle_for_exit`), beside the wait for a save the game is
         // writing, and the system takes the rest with the process.
         Some(mut app) if app.vr.is_none() && app.renderer.can_leave_to_exit() => {
+            // (A setting changed in the menu and not written yet, in the tenth of a second
+            // before its write or after one that failed, is written now: the menu's own end
+            // would have done it, and this way out never comes to it.)
+            app.menu.save(None);
             // The end the game sends its frames to goes, so the game does not wait for a frame to
             // be taken while it finishes what must not be cut off.
             app.frames = sync_channel(1).1;
@@ -1267,7 +1548,11 @@ fn shutdown(code: i32) -> ! {
         app => {
             // With it goes the end the game sends its frames to, so the game does not wait for a
             // frame to be taken while it finishes what must not be cut off. (Where drawing
-            // failed, the app is in use further up and stays.)
+            // failed, the app is in use further up and stays.) Its window is gone from the screen
+            // at once here too: pipelines half made are waited for.
+            if let Some(app) = &app {
+                app.platform.hide();
+            }
             drop(app);
             sb4_perf::closing("the renderer is let go");
             if let Some(host) = host {
@@ -1276,15 +1561,17 @@ fn shutdown(code: i32) -> ! {
         }
     }
     sb4_perf::closing("the save is whole on disk");
+    // (Started again, the game goes on with Steam's controls as they are.)
+    if restart {
+        sb4_input::steam::leave_alone();
+    }
+    sb4_input::steam::give_back();
     let code = host.filter(|_| restart).map_or(code, |host| host.restart());
-    // Everything is on disk, so on Windows and macOS the libraries are not told that the program
-    // ends (the graphics driver's took a tenth of a second): the process is over at once.
-    #[cfg(any(windows, target_os = "macos"))]
+    // Everything is on disk, so the libraries are not told that the program ends (the graphics
+    // driver's took a tenth of a second): the process is over at once.
     if fast {
         platform::end_now(code);
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = fast;
     std::process::exit(code);
 }
 
@@ -1344,16 +1631,28 @@ impl App {
         let began = Instant::now();
         let refresh = f64::from(self.menu.refresh_rate.unwrap_or(60).clamp(60, 1000));
         let every = self.renderer.traces_every();
-        self.pace.between_traced = if self.renderer.traces_some() {
+        // (With no upscaler while the scene is path traced: as many of a game frame's pictures as
+        // the card has time for, no more often than the screen shows them.)
+        // (No more than the screen shows of a game frame: one, where it shows sixty a second. A
+        // fiftieth of a picture is given away: the time between game frames is measured, and a
+        // hair more than one of the screen's pictures is not two.)
+        let steady = self.pace.steady_period();
+        let most = (steady * refresh - 0.02).ceil().clamp(1.0, 32.0) as u32;
+        let fitting = self.renderer.shown_of_traced((steady * 1000.0) as f32, most, self.pace.held_up);
+        self.pace.traced_shown = fitting;
+        self.pace.between_traced = if let Some(shown) = fitting {
+            Some(Duration::from_secs_f64((self.pace.period / f64::from(shown.max(1))).max(1.0 / refresh)))
+        } else if self.renderer.traces_some() {
             Some(Duration::from_secs_f64(1.0 / refresh))
         } else if every {
             Some(Duration::from_secs_f64(self.pace.period / 2.0))
         } else {
             None
         };
-        self.pace.back_pictures = if every { TRACED_BACK } else { 4.0 };
+        self.show_evenly();
+        self.pace.back_pictures = if every { TRACED_BACK } else if self.pace.between_traced.is_some() { TRACED_SOME_BACK } else { 4.0 };
         // Pictures between the game's frames were left to frame generation: while it makes none
-        // (it failed, and says why) they are Starship's own again, and its again once it does (a
+        // (it failed, and says why) they are FaceShip's own again, and its again once it does (a
         // swapchain made again). A minimised window, which has no swapchain, says nothing.
         if self.pace.left_to_generation
             && let Some(generating) = self.renderer.frames_generated_now()
@@ -1373,7 +1672,7 @@ impl App {
             // waiting for room, posted no other, and nothing drew them; the game stood still
             // for good, its frames waiting (seen at a level's start with path tracing and the
             // driver's shader cache cold, a pipeline taking half a second).
-            if began.elapsed() >= MESSAGES_EVERY {
+            if began.elapsed() >= if self.in_vr { VR_MESSAGES_EVERY } else { MESSAGES_EVERY } {
                 if waiting() > 0 {
                     wake(Wake::Frames);
                 }
@@ -1384,6 +1683,7 @@ impl App {
                 None => match self.frames.try_recv() {
                     Ok(frame) => {
                         took_one();
+                        self.pace.held_up = waiting() > 0;
                         let received = Instant::now();
                         let start = self.pace.start_time(&frame, received);
                         (Arc::new(frame), start, received)
@@ -1404,9 +1704,13 @@ impl App {
             let as_it_comes = (!pace.interpolate || pace.behind) && !self.in_vr;
             let blending = pace.interpolate && pace.current.is_some();
             if (blending || as_it_comes) && !pace.fast && !pace.split && !modal && !minimised && shows(&frame) && start > Instant::now() {
+                let for_motion = self.renderer.wants_motion();
                 let pace = &mut self.pace;
                 if let Some(current) = &pace.current {
                     pace.pairer.ask(current, &frame, camera_before(&pace.pairing));
+                } else if for_motion && let Some(shown) = &pace.shown_frame {
+                    // (Drawn as it comes, it is matched with the one shown before it.)
+                    pace.pairer.ask(shown, &frame, pace.came_camera);
                 }
                 pace.held = Some((frame, start, received));
                 break;
@@ -1414,17 +1718,26 @@ impl App {
             // The frame before is drawn as the game made it before the next, shown or not: the
             // next may read its framebuffer copies, unless it cannot (see `exact::needed`).
             let needed = || !self.pace.drawn || self.pace.current.as_ref().is_some_and(|current| crate::exact::needed(current, &frame));
-            if !self.pace.exact && needed() {
+            let redraw = !self.pace.exact && needed();
+            if redraw {
                 self.draw_current(false);
             }
+            self.pace.redrawn = 0.95 * self.pace.redrawn + 0.05 * f64::from(u8::from(redraw));
             if shows(&frame) && !self.pace.split && !self.pace.fast && !self.in_vr {
                 let cost = self.renderer.picture_cost();
                 match self.pace.keep_up(cost) {
+                    Some(true) if self.pace.traced_shown.is_some() && most < 2 => {
+                        eprintln!("[pace] path traced, and the screen shows one picture of a game frame: its frames are shown as they come")
+                    }
+                    Some(true) if self.pace.traced_shown.is_some() => {
+                        eprintln!("[pace] one picture of a game frame is all the card has time for: its frames are shown as they come, with none between them")
+                    }
                     Some(true) => eprintln!(
-                        "[pace] drawing falls behind the game ({:.1} ms a picture): its frames are shown as they come, with none between them",
-                        cost.unwrap_or(0.0)
+                        "[pace] drawing falls behind the game ({:.1} ms a picture): its frames are shown as they come, with none between them (game frame {})",
+                        cost.unwrap_or(0.0),
+                        frame.number
                     ),
-                    Some(false) => eprintln!("[pace] drawing keeps up with the game again: frames are drawn between its own"),
+                    Some(false) => eprintln!("[pace] drawing keeps up with the game again: frames are drawn between its own (game frame {})", frame.number),
                     None => {}
                 }
             }
@@ -1440,6 +1753,16 @@ impl App {
                     pace.behind_due = None;
                 }
                 pace.split = !shows(&frame) && !frame.commands.is_empty();
+                // (What the upscaler and the tracer gathered goes on: the picture shown last was on its
+                // way to `current`. Forgotten here, each change between frames between and none was
+                // a picture of bare noise and stairs.)
+                if let Some(last) = pace.current.take().filter(|_| pace.behind && whole) {
+                    (pace.shown_frame, pace.shown_whole) = (Some(last), true);
+                    pace.shown_back = pace.shown_at.map(|t| t - 1.0);
+                    // (With how the camera moved up to it: without, a launch star's flight was taken
+                    // for a cut here, and all that had been gathered was forgotten after all.)
+                    pace.came_camera = camera_before(&pace.pairing);
+                }
                 (pace.before, pace.current, pace.pairing) = (None, None, None);
                 pace.current_due = None;
                 // In VR each game frame is shown as it comes: the headset's frames show the last.
@@ -1461,6 +1784,18 @@ impl App {
             }
             pace.whole = None;
             pace.fast_unshown = false;
+            pace.shown_back = None;
+            // (And from game frames shown as they came: the last is the one before this, with how the
+            // camera moved up to it, which holds for no other.)
+            let came_camera = pace.came_camera.take();
+            let mut handed_back = false;
+            if pace.current.is_none()
+                && std::mem::take(&mut pace.shown_whole)
+                && let Some(last) = pace.shown_frame.take().filter(|last| last.number + 1 == frame.number)
+            {
+                (pace.current, pace.shown_at) = (Some(last), Some(1.0));
+                handed_back = true;
+            }
             pace.before = pace.current.take();
             if pace.before.is_some() {
                 let shown_apart = match (frame.due, pace.current_due) {
@@ -1481,7 +1816,7 @@ impl App {
                 }
             }
             pace.current_due = frame.due;
-            let camera = camera_before(&pace.pairing.take());
+            let camera = camera_before(&pace.pairing.take()).or(came_camera.filter(|_| handed_back));
             // The picture shown last is a game frame further back now.
             pace.shown_at = pace.shown_at.map(|t| t - 1.0);
             pace.shown_frame = None;
@@ -1489,6 +1824,9 @@ impl App {
             let pairing = Instant::now();
             // (Made while the frame waited for its turn, if it had to.)
             pace.pairing = pace.before.as_ref().map(|before| pace.pairer.take(before, &frame).unwrap_or_else(|| Pairing::new(before, &frame, camera.as_ref())));
+            if pace.pairing.as_ref().is_some_and(|p| p.cut || p.elsewhere()) {
+                self.renderer.pace_scene_anew();
+            }
             self.renderer.log_arrival(&frame, received, pairing.elapsed());
             let pace = &mut self.pace;
             pace.current = Some(frame);
@@ -1503,6 +1841,14 @@ impl App {
         self.update_title();
     }
 
+    /// Has the pictures of a game frame shown at even times where one of them is traced and others go
+    /// between (see `crate::presenter`), and each as it is done anywhere else.
+    fn show_evenly(&mut self) {
+        let pace = &self.pace;
+        let evenly = pace.traced_shown.is_some_and(|shown| shown > 1) && pace.interpolate && !pace.behind && !pace.fast && !pace.split && !self.in_vr;
+        self.renderer.show_apart(pace.interval().filter(|_| evenly));
+    }
+
     /// How long until the frame-rate cap lets the next frame be shown, if it does not yet.
     fn due(&self) -> Option<Duration> {
         // In VR frames are shown when the headset asks for them, not as they come.
@@ -1513,11 +1859,19 @@ impl App {
         self.pace.next_show.checked_duration_since(Instant::now()).filter(|wait| !wait.is_zero())
     }
 
+    /// Nothing of the window shows, or something does again: the last picture is then drawn anew,
+    /// as a game held still draws no other.
+    #[cfg(target_os = "macos")]
+    fn see(&mut self, unseen: bool) {
+        self.renderer.set_unseen(unseen);
+        self.menu.stale |= !unseen;
+    }
+
     /// Draws the game frame being shown, as far towards it from the one before as the time
     /// says, and shows it if `show`; if not, it is drawn as it is (only so that it is drawn).
     fn draw_current(&mut self, show: bool) {
         // The picture shows the moment it can be begun, not the one it began to wait at.
-        if show {
+        if show && self.pace.current.is_some() {
             self.renderer.wait_for_place();
         }
         self.draw_current_at(show, Instant::now());
@@ -1594,10 +1948,11 @@ impl App {
         self.menu.stale = false;
         self.count_shown();
         // Development aid: the same frame dumped again at other shares of the way to it.
-        if self.pace.fixed.is_some()
-            && let Ok(steps) = std::env::var("SB4_DUMP_STEPS")
-        {
-            for step in steps.split(',').filter_map(|s| s.trim().parse::<f32>().ok()) {
+        if self.pace.fixed.is_some() {
+            let from_env = std::env::var("SB4_DUMP_STEPS").ok();
+            let from_env = from_env.iter().flat_map(|steps| steps.split(',')).filter_map(|s| s.trim().parse::<f32>().ok());
+            let steps: Vec<f32> = self.menu.dump_steps.iter().copied().chain(from_env).collect();
+            for step in steps {
                 let pace = &mut self.pace;
                 let (Some(current), Some(before), Some(pairing)) = (pace.current.as_ref(), &pace.before, &pace.pairing) else { return };
                 self.renderer.dump_as = Some(format!("-{step:.2}"));
@@ -1631,8 +1986,36 @@ impl App {
             self.count_shown();
             self.pace.shown_now();
             self.draw_preview();
+            self.draw_eye_preview(frame);
         }
     }
+
+    /// Development aid ([`EyePreview`]): `frame`, just drawn for the window, once more as an
+    /// eye would see it in a headset.
+    #[cfg(not(target_os = "macos"))]
+    fn draw_eye_preview(&mut self, frame: &Frame) {
+        let Some(preview) = &mut self.eye_preview else { return };
+        let views = preview.views();
+        // First person: the game turns its camera with the head, as it is handed it (`Vr::see_head`).
+        if preview.dive {
+            sb4_input::set_vr_head(Some(crate::vr::head_of(&views)));
+        }
+        if !self.renderer.dumps_frame(frame.picture) {
+            return;
+        }
+        preview.turns += 1;
+        let (width, distance) = (preview.settings.panel_width, preview.settings.panel_distance);
+        let panel = sb4_xr::Screen { width, height: width * 9.0 / 16.0, distance, radius: None, lift: 0.0 };
+        let head = frame.vr_head.filter(|_| preview.dive);
+        let lens = crate::renderer::world_lens(frame);
+        let words = crate::vr::immersive_eye(&views[0], preview.dive, crate::vr::between_eyes(&views), &panel, head, lens, None, None, preview.settings.units_per_metre());
+        if let Err(e) = self.renderer.render_immersive_preview(frame, words, preview.fade) {
+            eprintln!("[vr-eye] {e}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn draw_eye_preview(&mut self, _frame: &Frame) {}
 
     fn draw_preview(&mut self) {
         let Some(preview) = &mut self.preview else { return };
@@ -1662,11 +2045,17 @@ impl App {
         let moving = show && shows(&frame) && self.renderer.wants_motion();
         if moving {
             let pace = &mut self.pace;
-            let pairing = pace.shown_frame.as_ref().map(|before| Pairing::new(before, &frame, None));
+            let camera = pace.came_camera.take();
+            let pairing = pace.shown_frame.as_ref().map(|before| pace.pairer.take(before, &frame).unwrap_or_else(|| Pairing::new(before, &frame, camera.as_ref())));
+            pace.came_camera = camera_before(&pairing);
+            let shown_at = pace.shown_back.take().unwrap_or(0.0);
+            if pairing.as_ref().is_some_and(|p| p.cut || p.elsewhere()) {
+                self.renderer.pace_scene_anew();
+            }
             let result = match (pace.shown_frame.as_ref(), pairing.as_ref()) {
                 (Some(before), Some(pairing)) => {
                     let mut between = Between { pairing, before, current: &frame, t: None, shown: None };
-                    let reset = motion_from(&mut between, Some(0.0), &mut pace.motion_blocks);
+                    let reset = motion_from(&mut between, Some(shown_at), &mut pace.motion_blocks);
                     self.renderer.set_motion(Some(&mut pace.motion_blocks), reset);
                     self.renderer.render_blended(&frame, Some(&between), show)
                 }
@@ -1682,6 +2071,7 @@ impl App {
             self.count_shown();
             self.pace.shown_now();
             self.draw_preview();
+            self.draw_eye_preview(&frame);
         } else {
             self.draw(&frame, show);
         }
@@ -1719,6 +2109,9 @@ impl App {
     /// the one after, or `None` if there is nothing to draw until the next game frame.
     fn tick(&mut self) -> Option<Duration> {
         self.menu.step(&mut self.renderer, self.vr.as_mut(), Nav::default(), &mut self.pace);
+        if self.renderer.lacks_fsr4() {
+            self.menu.menu.fsr4_falls_back();
+        }
         if self.platform.is_minimised() {
             return None;
         }
@@ -1780,6 +2173,10 @@ impl App {
         let Some(mut vr) = self.vr.take() else { return VrStep::Idle };
         let step = self.vr_step(&mut vr);
         self.vr = Some(vr);
+        if step.is_err() {
+            // The game ends on a failed headset: the gamepads go by the window again meanwhile.
+            sb4_input::headset(false);
+        }
         step.unwrap_or_else(VrStep::Failed)
     }
 
@@ -1787,10 +2184,20 @@ impl App {
     fn vr_step(&mut self, vr: &mut Vr) -> Result<VrStep, String> {
         let status = vr.session.poll()?;
         // In the headset's own menu, or with the headset off, the game is in the background.
-        self.menu.hold.headset = Some(status == sb4_xr::Status::Running { focused: true });
+        let in_headset = status == sb4_xr::Status::Running { focused: true };
+        self.menu.hold.headset = Some(in_headset);
+        // The gamepads play while the player is in the headset, whatever window is in front.
+        sb4_input::headset(in_headset);
         match status {
             sb4_xr::Status::Exit => {
                 sb4_input::vr(None);
+                sb4_input::set_vr_view(sb4_input::VR_THEATER);
+                sb4_input::vr_turn(0.0);
+                sb4_input::set_vr_hands([None, None]);
+                self.renderer.cursor_in_world = false;
+                self.renderer.third_person_window = false;
+                sb4_input::set_vr_third_person(false);
+                sb4_input::set_vr_aim(None);
                 self.menu.vr_fast_forward = false;
                 return Ok(VrStep::Exit);
             }
@@ -1804,26 +2211,81 @@ impl App {
             }
             sb4_xr::Status::Running { .. } => {}
         }
-        vr.follow_settings(&mut self.renderer);
+        // (Not while a change made here is still to be written: the file has it as it was.)
+        if self.menu.unsaved.is_none() {
+            vr.follow_settings(&mut self.renderer);
+        }
+        vr.see_world_map(sb4_input::vr_world_map());
+        // (What the headset shows goes to black before it is changed for another view, and comes
+        // back once there is a picture of that.)
+        let ready = self.pace.has_picture() && (vr.immersive || vr.room.settled());
+        vr.fade_on(&mut self.renderer, ready, self.pace.latest().map_or(0, |f| f.number));
+        self.renderer.third_person_window = sb4_input::vr_third_person();
         let frame = vr.session.wait()?;
         // Game frames that came while waiting.
         self.draw_pending();
         if !frame.draw {
+            // (The headset taken off, say: the game is held in the background if the player asked.)
             sb4_input::vr(None);
             self.menu.vr_fast_forward = false;
+            let picture = self.pace.has_picture();
+            self.menu.settle(picture);
             vr.session.end(&frame, None, None)?;
             return Ok(VrStep::Drew);
         }
         if vr.recenter_asked() {
             vr.session.recenter();
+            vr.blink();
         }
         let views = vr.session.views(&frame)?;
-        let reading = vr.session.controls(&frame, &vr.screen, sb4_input::rumbling());
+        // Full dive: the game's camera turns with the head (so Mario moves the way the head faces),
+        // and the pointer meets the panel as the head was when the picture was made.
+        vr.see_head(views.as_ref());
+        // (The game's frame the eyes see: the one drawn towards, or, with no pictures drawn between
+        // the game's frames or while it is fast-forwarded, the last that came.)
+        let head = self.pace.latest().and_then(|f| f.vr_head).filter(|_| vr.dive);
+        let panel = vr.pointer_screen();
+        // (The settings menu, while open, is on the panel straight ahead of the seat.)
+        let menu_open = self.menu.menu.is_open();
+        let pointed = panel;
+        // (In full dive the interface's panel is ahead of the head, wherever that is.)
+        let from = views.as_ref().filter(|_| vr.dive && !menu_open).map_or([0.0; 3], crate::vr::between_eyes);
+        vr.session.set_pointer_from(from, head.filter(|_| !menu_open));
+        let mut reading = vr.session.controls(&frame, &pointed, sb4_input::rumbling());
+        // While the game's pointer aims at the world, the right hand points through the game's
+        // camera, and the first player's cursor is drawn where it points (not in the window).
+        let lens = self.pace.latest().and_then(|frame| crate::renderer::world_lens(frame));
+        let aiming = vr.immersive && !menu_open && sb4_input::vr_aiming();
+        self.renderer.cursor_in_world = aiming && lens.is_some();
+        let mut cursor_at = None;
+        let mut pointer_place = None;
+        let mut aim_ray = None;
+        if let (true, Some(lens), Some(views), Some(remote)) = (aiming, lens, views.as_ref(), reading.remote.as_mut()) {
+            let middle = crate::vr::between_eyes(views);
+            aim_ray = reading.aim.map(|aim| vr.aim_in_camera(aim, middle, head));
+            let aimed = reading.aim.and_then(|aim| vr.world_pointer(aim, middle, head, lens, sb4_input::vr_aim_reach().unwrap_or(crate::vr::AIM_REACH)));
+            remote.pointer = aimed.map(|(place, _)| place);
+            pointer_place = remote.pointer;
+            cursor_at = aimed.map(|(_, depth)| depth);
+        }
+        // (The game finds where the ray meets its world, for the next picture.)
+        sb4_input::set_vr_aim(aim_ray);
+        vr.see_hands(views.as_ref(), reading.hands);
+        // Full dive: the right stick turns; the comfort vignette follows turning and moving.
+        vr.turn(reading.turn);
+        let stick = reading.remote.as_ref().map_or([0.0; 2], |r| r.stick);
+        let vignette = vr.vignette(reading.turn, stick, head.is_some());
         sb4_input::vr(reading.remote.map(|remote| (remote, reading.kind)));
         self.menu.vr_fast_forward = reading.fast_forward;
         if reading.recenter {
             vr.session.recenter();
+            vr.blink();
         }
+        // (A cut of the game's camera, the camera passing to or from Mario's own, the headset
+        // having the game back: covered by the picture coming back from black.)
+        let cut = self.pace.pairing.as_ref().is_some_and(|p| p.cut);
+        vr.see_frame(self.pace.latest().map_or(0, |f| f.number), cut, head.is_some(), status == sb4_xr::Status::Running { focused: true });
+        let fade = vr.fade();
         self.menu.step(&mut self.renderer, Some(vr), reading.nav, &mut self.pace);
         // The game's picture, as far towards the next game frame as when this one is seen.
         if self.pace.current.is_some() && !self.pace.settled {
@@ -1836,6 +2298,10 @@ impl App {
             self.renderer.wait_idle()?;
         }
         let mut drawn = None;
+        // All round, the screen's layer is shown only while the settings menu is open, on the
+        // panel: the menu in front of the game.
+        let menu_open = self.menu.menu.is_open();
+        let shown = vr.pointer_screen();
         if let Some(views) = &views {
             let screen_image = match screen {
                 Some(size) => Some(vr.session.screen_image(size)?),
@@ -1845,11 +2311,20 @@ impl App {
             let mut both = true;
             for (eye, view) in views.iter().enumerate() {
                 let image = vr.session.eye_image(eye, vr.eye_size)?;
+                // The immersive view: the game's own frame, seen from this eye.
+                if vr.immersive {
+                    let screen_image = if eye == 0 && menu_open { screen_image } else { None };
+                    match self.pace.latest() {
+                        Some(latest) => self.renderer.render_immersive_eye(latest, eye, image, crate::vr::immersive_eye(view, vr.dive, crate::vr::between_eyes(views), &panel, head, lens, cursor_at, pointer_place, vr.units_per_metre), screen_image, Some((vignette, crate::vr::lens_middle(view))), fade)?,
+                        None => both = false,
+                    }
+                    continue;
+                }
                 let building = sb4_perf::timing();
                 let room = vr.room.frame(view, units, frame.shown_at);
                 sb4_perf::slow_over("room frame built", building, Duration::ZERO);
                 match room {
-                    Some(room) => self.renderer.render_eye(&room, eye, image, if eye == 0 { screen_image } else { None })?,
+                    Some(room) => self.renderer.render_eye(&room, eye, image, if eye == 0 { screen_image } else { None }, fade)?,
                     None => both = false,
                 }
             }
@@ -1857,7 +2332,7 @@ impl App {
                 drawn = Some(*views);
             }
         }
-        vr.session.end(&frame, drawn.as_ref(), screen.map(|_| &vr.screen))?;
+        vr.session.end(&frame, drawn.as_ref(), screen.filter(|_| !vr.immersive || menu_open).map(|_| &shown))?;
         Ok(VrStep::Drew)
     }
 
@@ -2029,6 +2504,10 @@ thread_local! {
     static MODAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The mouse, for the settings menu, since it last read it.
     static MENU_POINTER: RefCell<Vec<Pointer>> = const { RefCell::new(Vec::new()) };
+    /// The phone's screen, and the room it leaves the settings menu; `None` on a computer. On
+    /// Android set by the back end, elsewhere from `SB4_PHONE`.
+    static SCREEN: std::cell::Cell<Option<Screen>> = const { std::cell::Cell::new(None) };
+    static ROOM: std::cell::Cell<Room> = const { std::cell::Cell::new(Room { height: crate::settings_menu::PAGE_HEIGHT, insets: [0.0; 4] }) };
     /// The settings menu is open (the window shows its own cursor for it).
     static MENU_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The window is the one in use (it has the keyboard focus).
@@ -2037,13 +2516,56 @@ thread_local! {
     static RESTART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// A phone's screen, which the window covers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Screen {
+    pixels: (u32, u32),
+    /// Pixels to a point.
+    scale: f32,
+    /// The part its rounded corners and camera leave free: left, top, right, bottom, in pixels.
+    clear: [i32; 4],
+}
+
+impl Screen {
+    /// Its size in points.
+    fn size(&self) -> [f32; 2] {
+        [self.pixels.0 as f32 / self.scale, self.pixels.1 as f32 / self.scale]
+    }
+
+    /// How far its corners and camera reach into it from the left, top, right and bottom, in
+    /// points.
+    fn insets(&self) -> [f32; 4] {
+        let [left, top, right, bottom] = self.clear;
+        [left, top, self.pixels.0 as i32 - right, self.pixels.1 as i32 - bottom].map(|inset| inset.max(0) as f32 / self.scale)
+    }
+
+    /// The room for the settings menu, which covers the picture.
+    fn room(&self, aspect: f64) -> Room {
+        let (x0, y0, x1, y1) = crate::renderer::letterbox(self.pixels.0, self.pixels.1, aspect);
+        let [left, top, right, bottom] = self.clear;
+        Room::on_a_phone((y1 - y0) as f32, self.scale, [left - x0, top - y0, x1 - right, y1 - bottom].map(|inset| inset as f32))
+    }
+}
+
+/// The window covers this phone's screen now.
+fn on_a_phone(screen: Screen) {
+    SCREEN.with(|s| s.set(Some(screen)));
+    ROOM.with(|room| room.set(screen.room(PICTURE_ASPECT.get().copied().unwrap_or(16.0 / 9.0))));
+}
+
+/// Development aid, `SB4_PHONE=<points>`: the settings menu and the touch screen's controls as on a
+/// phone whose screen is that many points tall, to look at them on a computer.
+fn phone_asked_for() -> Option<f32> {
+    static POINTS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *POINTS.get_or_init(|| std::env::var("SB4_PHONE").ok()?.trim().parse().ok().filter(|points| *points > 0.0))
+}
+
 /// Client-area pixel → the settings menu's screen, in points: it fills the picture, which has
-/// its shape, [`crate::settings_menu::PAGE_HEIGHT`] points tall. `client` is the client area's
-/// size in pixels.
+/// its shape, as tall as its [`Room`]. `client` is the client area's size in pixels.
 fn page_point((w, h): (u32, u32), x: i32, y: i32) -> [f32; 2] {
     let aspect = PICTURE_ASPECT.get().copied().unwrap_or(16.0 / 9.0);
     let (x0, y0, _, y1) = crate::renderer::letterbox(w, h, aspect);
-    let scale = (y1 - y0).max(1) as f32 / crate::settings_menu::PAGE_HEIGHT;
+    let scale = (y1 - y0).max(1) as f32 / ROOM.with(|r| r.get()).height;
     [(x as f32 + 0.5 - x0 as f32) / scale, (y as f32 + 0.5 - y0 as f32) / scale]
 }
 
@@ -2097,7 +2619,7 @@ fn key_event(key: sb4_settings::Key, down: bool, repeat: bool) {
     sb4_input::key(key, down);
     // F2 opens and closes the settings menu (not when it repeats).
     if down && !repeat && key == sb4_settings::Key::F2 {
-        with_app(|app| app.menu.toggle(app.vr.as_mut(), &app.renderer));
+        toggle_menu();
     }
     // F9 opens the warp board (development aid; only when `warp_menu` is on).
     if down && !repeat && key == sb4_settings::Key::F9 {
@@ -2113,19 +2635,40 @@ fn key_event(key: sb4_settings::Key, down: bool, repeat: bool) {
     }
 }
 
+/// Opens the settings menu, or closes it.
+fn toggle_menu() {
+    with_app(|app| app.menu.toggle(app.vr.as_mut(), &app.renderer));
+}
+
 /// A mouse button went down or up with the cursor at `at`, in pixels of the client area, which
 /// is `client` pixels across and high. Returns whether any button is still held, for the back end
 /// to keep receiving the mouse (the release may happen outside the window) while one is.
 fn mouse_button(button: sb4_settings::MouseButton, down: bool, at: (i32, i32), client: (u32, u32)) -> bool {
-    use sb4_settings::MouseButton;
     sb4_input::mouse_button(button, down);
-    let bit = 1u8 << MouseButton::ALL.iter().position(|&b| b == button).unwrap_or(0);
+    let bit = mouse_bit(button);
     let held = MOUSE_HELD.with(|m| {
         let v = if down { m.get() | bit } else { m.get() & !bit };
         m.set(v);
         v
     });
-    // In the settings menu a right click clears a binding.
+    menu_button(button, down, at, client);
+    held != 0
+}
+
+/// A mouse button's place in [`MOUSE_HELD`].
+fn mouse_bit(button: sb4_settings::MouseButton) -> u8 {
+    1 << sb4_settings::MouseButton::ALL.iter().position(|&b| b == button).unwrap_or(0)
+}
+
+/// Whether [`mouse_button`] was told that this one went down, and not yet that it went up.
+#[cfg(target_os = "android")]
+fn mouse_held(button: sb4_settings::MouseButton) -> bool {
+    MOUSE_HELD.with(|m| m.get()) & mouse_bit(button) != 0
+}
+
+/// The settings menu's share of [`mouse_button`]: in it a right click clears a binding.
+fn menu_button(button: sb4_settings::MouseButton, down: bool, at: (i32, i32), client: (u32, u32)) {
+    use sb4_settings::MouseButton;
     let menu = match button {
         MouseButton::Left => Some(egui::PointerButton::Primary),
         MouseButton::Right => Some(egui::PointerButton::Secondary),
@@ -2134,7 +2677,6 @@ fn mouse_button(button: sb4_settings::MouseButton, down: bool, at: (i32, i32), c
     if let Some(button) = menu {
         menu_pointer(Pointer::Button { at: page_point(client, at.0, at.1), button, down });
     }
-    held != 0
 }
 
 /// The cursor moved to `at`, in pixels of the client area, which is `client` pixels across and high.
@@ -2163,6 +2705,7 @@ fn focus(focused: bool) {
     sb4_input::focus(focused);
     if !focused {
         MOUSE_HELD.with(|m| m.set(0));
+        touch::clear();
         menu_pointer(Pointer::Lost);
     }
     focus_changed(focused);
@@ -2203,6 +2746,13 @@ fn finish_create(
 ) -> Result<Made, String> {
     let display = &options.display;
     let size = platform.client_size();
+    // The picture's shape, from what a borderless or fullscreen window covers on Linux, which a
+    // tiling desktop may not have given it yet (Windows and macOS size such a window to its
+    // monitor as it is made).
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let shape = platform.shape_size();
+    #[cfg(any(windows, target_os = "macos"))]
+    let shape = size;
     let mut settings = options.settings.clone();
     settings.covers_monitor = !framed;
     settings.refresh_rate = refresh_rate;
@@ -2219,9 +2769,9 @@ fn finish_create(
     }
     settings.ten_bit = display.color_depth == sb4_settings::ColorDepth::Ten;
     (settings.tone, settings.glow) = tone_of(display, screen);
-    if options.aspect_from_window && size.0 > 0 && size.1 > 0 {
+    if options.aspect_from_window && shape.0 > 0 && shape.1 > 0 {
         // Never narrower than 4:3: a narrower window shows that with bars above and below.
-        settings.aspect = (f64::from(size.0) / f64::from(size.1)).max(f64::from(sb4_settings::NARROWEST_ASPECT));
+        settings.aspect = (f64::from(shape.0) / f64::from(shape.1)).max(f64::from(sb4_settings::NARROWEST_ASPECT));
     }
     let mut aspect = settings.aspect;
     // The game starts now, beside the renderer's making, where nothing about the picture
@@ -2233,7 +2783,7 @@ fn finish_create(
     let intervals = std::env::var_os("SB4_GX_TIMING").map(|_| (Instant::now(), Vec::new()));
     let pace = Pace::new(
         // Dumped frames are the game's own, unless asked to be blended.
-        settings.dump.as_ref().map_or(settings.interpolate, |d| d.blend.is_some()),
+        settings.dump.as_ref().map_or(settings.interpolate, |d| d.blend.is_some() || (crate::renderer::shows_all() && settings.interpolate)),
         frame_interval(settings.frame_cap, settings.frame_cap_custom, settings.vsync, refresh_rate, VSYNC_MARGIN),
         settings.dump.as_ref().and_then(|d| d.blend),
     );
@@ -2241,7 +2791,7 @@ fn finish_create(
     // GPU cannot drive the window, the game is played on the monitor as the settings say.
     let mut xr = match &options.vr {
         #[cfg(not(target_os = "macos"))]
-        Some(_) => sb4_xr::Xr::new().map_err(|e| eprintln!("VR: {e}; playing on the monitor")).ok(),
+        Some(vr) => sb4_xr::Xr::new(vr.server).map_err(|e| eprintln!("VR: {e}; playing on the monitor")).ok(),
         #[cfg(target_os = "macos")]
         Some(_) => {
             eprintln!("VR: there is no headset runtime on this system; playing on the monitor");
@@ -2249,6 +2799,8 @@ fn finish_create(
         }
         None => None,
     };
+    // (Which of the game's lights go with the camera, for the path tracer: see `told_lights`.)
+    crate::renderer::read_lights_with_camera(&options.game_files);
     let new_renderer = |host: Option<&dyn crate::gpu::VulkanHost>| {
         let overlay = Overlay::new(options.game_files.clone(), options.overlay, refresh_rate);
         Renderer::new(platform.native_window(), size, options.validation, settings.clone(), overlay, host)
@@ -2298,9 +2850,21 @@ fn finish_create(
     let _ = PICTURE_ASPECT.set(aspect);
     sb4_input::picture_shape(aspect as f32);
     let preview = if in_vr { None } else { Preview::from_env(&options, &mut renderer) };
+    #[cfg(not(target_os = "macos"))]
+    let eye_preview = if in_vr || preview.is_some() { None } else { EyePreview::from_env(&options, &mut renderer) };
     // With frame generation the swapchain makes the pictures between the game's: not
-    // Starship's own interpolation too.
+    // FaceShip's own interpolation too.
     let mut pace = pace;
+    pace.probes = pace_probes(std::env::var(PACE_PROBES_ENV).ok().as_deref());
+    #[cfg(target_os = "android")]
+    eprintln!(
+        "[render] pacing: {} Hz, cap {:?}, vsync {:?}, interpolation {}, probes {} ({PACE_PROBES_ENV})",
+        refresh_rate.map_or("unknown".to_string(), |hz| hz.to_string()),
+        settings.frame_cap,
+        settings.vsync,
+        pace.interpolate,
+        pace.probes,
+    );
     if renderer.generates_frames() {
         pace.left_to_generation = pace.interpolate;
         pace.interpolate = false;
@@ -2309,16 +2873,32 @@ fn finish_create(
     let upscalers = crate::kits::offered(options.settings.kits.as_deref());
     let generations = crate::kits::frame_generation_offered(options.settings.kits.as_deref());
     let fetched = |u| upscalers.contains(&u);
+    let fsr_kit = options.settings.kits.as_deref().and_then(crate::kits::fsr_program).is_some() && std::env::var_os("SB4_FSR_OWN").is_none();
     menu.menu.set_kits(sb4_look::settings::Kits {
         reflex: renderer.has_reflex(),
-        fsr: fetched(sb4_settings::Upscaler::Fsr),
+        own_low_latency: renderer.has_own_low_latency(),
+        // (Offered with AMD's program, or where the card runs the game's own passes of it.)
+        fsr: fetched(sb4_settings::Upscaler::Fsr) && (fsr_kit || renderer.runs_own_fsr()),
+        fsr_kit,
+        fsr4: fsr_kit && fetched(sb4_settings::Upscaler::Fsr4) && renderer.gpu_names().iter().any(|g| sb4_look::settings::may_run_fsr4(g)),
+        // (Offered where any card may run it; said not to run where the one that draws cannot.)
+        fsr4_falls_back: !sb4_look::settings::may_run_fsr4(renderer.gpu_name()),
         xess: fetched(sb4_settings::Upscaler::Xess),
         dlss: fetched(sb4_settings::Upscaler::Dlss) && renderer.gpu_names().iter().any(|g| g.contains("NVIDIA") || g.contains("GeForce")),
+        metalfx: renderer.runs_metalfx(),
         fsr_frame_generation: generations.contains(&sb4_settings::FrameGeneration::Fsr),
         dlss_frame_generation: generations.contains(&sb4_settings::FrameGeneration::Dlss)
             && renderer.gpu_names().iter().any(|g| g.contains("NVIDIA") || g.contains("GeForce")),
         ray_tracing: renderer.has_ray_tracing(),
     });
+    // Low latency the graphics card cannot do (no Reflex, no AMD Anti-Lag, no present wait on a
+    // Mac) is turned off, in effect and in the settings file.
+    if !renderer.has_reflex() && menu.settings.graphics.reflex != sb4_settings::Reflex::Off {
+        let before = menu.settings.clone();
+        renderer.set_reflex(sb4_settings::Reflex::Off);
+        menu.settings.graphics.reflex = sb4_settings::Reflex::Off;
+        menu.unsaved = Some((before, menu.settings.clone()));
+    }
     menu.screen = screen;
     menu.menu.set_screen(screen);
     let (tx, rx) = sync_channel::<Frame>(QUEUE);
@@ -2335,6 +2915,8 @@ fn finish_create(
         vr,
         in_vr,
         preview,
+        #[cfg(not(target_os = "macos"))]
+        eye_preview,
         menu,
         covers: (!framed && !exclusive_fullscreen).then(|| options.display.clone()),
         screen_watch: None,
@@ -2439,7 +3021,8 @@ mod tests {
             pace.came_behind(Some(start + Duration::from_millis(100) * n / 3));
         }
         assert!((pace.period - 1.0 / 30.0).abs() < 0.001);
-        for _ in 1..pace.again_after {
+        // (Once its last frames at 60 a second are far enough back.)
+        for _ in 1..pace.again_after + PERIODS as u32 - 1 {
             assert_eq!(pace.keep_up(Some(6.0)), None);
         }
         assert_eq!(pace.keep_up(Some(6.0)), Some(false));
@@ -2448,10 +3031,14 @@ mod tests {
         pace.came_behind(Some(start + Duration::from_secs(4)));
         assert!((pace.period - 1.0 / 30.0).abs() < 0.001);
         pace.period = GAME_PERIOD;
-        for _ in 0..FALLS_BEHIND_AFTER {
-            pace.keep_up(Some(9.0));
+        // A game held up by the drawing has a frame a field late every few: that is not its pace,
+        // and what does not fit is given up all the same.
+        for n in 0..FALLS_BEHIND_SLOWLY {
+            pace.period = if n % 5 == 4 { 2.0 * GAME_PERIOD } else { GAME_PERIOD };
+            pace.keep_up(Some(5.1));
         }
         assert!(pace.behind);
+        pace.period = GAME_PERIOD;
         // Nothing measured any more (path tracing turned off): frames between at once.
         assert_eq!(pace.keep_up(None), Some(false));
         // Every picture traced: they come back where three fit with a little to spare (two traced
@@ -2470,11 +3057,86 @@ mod tests {
             assert_eq!(pace.keep_up(Some(3.9)), None);
         }
         assert_eq!(pace.keep_up(None), None);
+        // One picture of three traced: they are left where it takes 12.2 ms and those between 1.05
+        // (a third of 14.3 ms each), and come back once it takes 9 again (with those between
+        // taken for a fifth of that while none is made), not before.
+        pace.back_pictures = TRACED_SOME_BACK;
+        for _ in 0..FALLS_BEHIND_SLOWLY {
+            pace.keep_up(Some(14.3 / 3.0));
+        }
+        assert!(pace.behind);
+        for _ in 0..200 {
+            assert_eq!(pace.keep_up(Some(1.4 * 9.6 / 3.0)), None);
+        }
+        for _ in 1..pace.again_after {
+            assert_eq!(pace.keep_up(Some(1.4 * 9.0 / 3.0)), None);
+        }
+        assert_eq!(pace.keep_up(Some(1.4 * 9.0 / 3.0)), Some(false));
+        // Where three pictures take most of the time (0.9 of it), not the whole, it is given up only
+        // if that stays so, a game frame in each of two seconds; the whole time, at once.
+        let mut pace = Pace::new(true, None, None);
+        for _ in 0..FALLS_BEHIND_SLOWLY - 1 {
+            assert_eq!(pace.keep_up(Some(5.0)), None);
+        }
+        // (A moment of a lighter view starts the count again.)
+        assert_eq!(pace.keep_up(Some(3.0)), None);
+        for _ in 0..FALLS_BEHIND_SLOWLY - 1 {
+            assert_eq!(pace.keep_up(Some(5.0)), None);
+        }
+        assert_eq!(pace.keep_up(Some(5.0)), Some(true));
+        let mut pace = Pace::new(true, None, None);
+        for _ in 0..FALLS_BEHIND_AFTER - 1 {
+            assert_eq!(pace.keep_up(Some(6.1)), None);
+        }
+        assert_eq!(pace.keep_up(Some(6.1)), Some(true));
         // Without frame interpolation, or at a fixed share, never behind.
         for mut pace in [Pace::new(false, None, None), Pace::new(true, None, Some(0.5))] {
             for _ in 0..50 {
                 assert_eq!(pace.keep_up(Some(30.0)), None);
             }
+            assert!(!pace.behind);
+        }
+    }
+
+    /// With no upscaler while the scene is path traced, the renderer's count of the pictures
+    /// that fit decides, at once and whatever a picture is said to cost.
+    #[test]
+    fn the_count_of_traced_pictures_that_fit_decides_whether_frames_go_between() {
+        let mut pace = Pace::new(true, None, None);
+        pace.traced_shown = Some(1);
+        assert_eq!(pace.keep_up(Some(2.0)), Some(true));
+        assert_eq!(pace.keep_up(Some(2.0)), None);
+        assert!(pace.behind);
+        pace.traced_shown = Some(2);
+        assert_eq!(pace.keep_up(Some(20.0)), Some(false));
+        assert_eq!(pace.keep_up(None), None);
+        assert!(!pace.behind);
+        // No count any more (an upscaler was chosen) while one picture was all that fitted: the
+        // rule by what a picture costs starts as new, not behind, and says nothing of it.
+        pace.traced_shown = Some(1);
+        assert_eq!(pace.keep_up(Some(2.0)), Some(true));
+        pace.again_after = KEEPS_UP_AGAIN_MOST;
+        pace.traced_shown = None;
+        assert_eq!(pace.keep_up(Some(2.0)), None);
+        assert!(!pace.behind && pace.again_after == KEEPS_UP_AGAIN_AFTER);
+        for _ in 1..FALLS_BEHIND_AFTER {
+            assert_eq!(pace.keep_up(Some(9.0)), None);
+        }
+        assert_eq!(pace.keep_up(Some(9.0)), Some(true));
+        // And with nothing measured any more (path tracing off): not behind, and no word of it.
+        pace.traced_shown = Some(1);
+        assert_eq!(pace.keep_up(None), None);
+        pace.traced_shown = None;
+        assert_eq!(pace.keep_up(None), None);
+        assert!(!pace.behind);
+        for _ in 1..FALLS_BEHIND_AFTER {
+            assert_eq!(pace.keep_up(Some(9.0)), None);
+        }
+        assert_eq!(pace.keep_up(Some(9.0)), Some(true));
+        // Never without frame interpolation, or at a fixed share.
+        for mut pace in [Pace::new(false, None, None), Pace::new(true, None, Some(0.5))] {
+            pace.traced_shown = Some(1);
+            assert_eq!(pace.keep_up(Some(2.0)), None);
             assert!(!pace.behind);
         }
     }
@@ -2565,6 +3227,7 @@ mod tests {
         // Without an upscaler: kept as `whole`.
         pace.keep_drawn(Arc::default(), true, false);
         assert!(pace.has_picture() && pace.whole.is_some() && !pace.shown_whole);
+        assert!(pace.latest().is_some_and(|latest| Arc::ptr_eq(latest, pace.whole.as_ref().unwrap())));
         // With one: kept for the next frame's motion, and drawn again from there.
         pace.keep_drawn(Arc::default(), true, true);
         assert!(pace.has_picture() && pace.whole.is_none() && pace.shown_whole && pace.shown_frame.is_some());
@@ -2655,4 +3318,80 @@ mod tests {
         assert_eq!(PreviewStep::parse("3e38,40,-3e38").turn_degrees, 3600.0);
         assert_eq!(PreviewStep::parse("3e38,40,-3e38").first_degrees, -3600.0);
     }
+
+    #[test]
+    fn the_probes_switch_is_read_on_android_and_ignored_elsewhere() {
+        assert_eq!(probes_switch(Some("1")), Some(true));
+        assert_eq!(probes_switch(Some(" On ")), Some(true));
+        assert_eq!(probes_switch(Some("0")), Some(false));
+        assert_eq!(probes_switch(Some("off")), Some(false));
+        assert_eq!(probes_switch(Some("2")), None);
+        assert_eq!(probes_switch(None), None);
+        let desktop = cfg!(any(target_os = "macos", target_os = "linux"));
+        for switch in [None, Some("1"), Some("0"), Some("maybe")] {
+            let expected = if cfg!(target_os = "android") { switch == Some("1") } else { desktop };
+            assert_eq!(pace_probes(switch), expected, "{switch:?}");
+        }
+    }
+
+    /// On a Mac, frames between come back after the wait behind whatever a picture cost then (a
+    /// card that lowered its clock), are kept through the first game frames of the try, and are
+    /// left again, with a longer wait, where they still do not fit.
+    #[test]
+    fn on_a_mac_frames_between_are_tried_again_and_judged_under_their_own_load() {
+        let mut pace = Pace::new(true, None, None);
+        pace.probes = true;
+        // Behind at the start's heavy frames.
+        let heavy = Some(16.7 / 2.0);
+        let mut left = None;
+        for _ in 0..FALLS_BEHIND_AFTER {
+            left = left.or(pace.keep_up(heavy));
+        }
+        assert_eq!(left, Some(true));
+        // Behind, a picture seems to cost 10.5 ms: tried again after the wait all the same.
+        let seeming = Some(10.5);
+        for _ in 1..KEEPS_UP_AGAIN_AFTER {
+            assert_eq!(pace.keep_up(seeming), None);
+        }
+        assert_eq!(pace.keep_up(seeming), Some(false));
+        // The try's first game frames still measure the clock as it was: kept.
+        for _ in 0..PROBE_SETTLE {
+            assert_eq!(pace.keep_up(seeming), None);
+        }
+        // Then judged as ever: 3.9 ms a picture keeps them.
+        for _ in 0..1000 {
+            assert_eq!(pace.keep_up(Some(3.9)), None);
+        }
+        // Where they do not fit, left again, and the next try waits longer.
+        let mut left = None;
+        let mut pace = Pace::new(true, None, None);
+        pace.probes = true;
+        for _ in 0..FALLS_BEHIND_AFTER {
+            left = left.or(pace.keep_up(heavy));
+        }
+        assert_eq!(left, Some(true));
+        for _ in 0..KEEPS_UP_AGAIN_AFTER {
+            pace.keep_up(heavy);
+        }
+        assert!(!pace.behind);
+        let mut again = None;
+        for _ in 0..PROBE_SETTLE + FALLS_BEHIND_AFTER {
+            again = again.or(pace.keep_up(heavy));
+        }
+        assert_eq!(again, Some(true));
+        assert_eq!(pace.again_after, 2 * KEEPS_UP_AGAIN_AFTER);
+        // Pictures that cost more than a lowered clock explains are not tried again.
+        let mut pace = Pace::new(true, None, None);
+        pace.probes = true;
+        let much = Some(25.0);
+        let mut left = None;
+        for _ in 0..FALLS_BEHIND_AFTER {
+            left = left.or(pace.keep_up(much));
+        }
+        assert_eq!(left, Some(true));
+        for _ in 0..10 * KEEPS_UP_AGAIN_MOST {
+            assert_eq!(pace.keep_up(much), None);
+        }
+    }
+
 }

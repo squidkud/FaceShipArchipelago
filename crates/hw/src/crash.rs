@@ -11,7 +11,10 @@
 //!
 //! The report is put together on a thread of its own, started with the program and waiting:
 //! the failing thread may have no stack left to do it on. That thread only says what happened
-//! and waits for the file to be written.
+//! and waits for the file to be written. On a Unix system a fault arrives as a signal, in the
+//! middle of anything, so its handler takes no lock and no memory (see [`fault`]): a fault
+//! inside the memory allocator, or while another thread holds the error output, ends the
+//! program all the same, with its report if that can still be written.
 //!
 //! The last log lines are read back from where the log goes: the file the launcher (or a
 //! shell) sends the program's messages to, or the console's own screen buffer. Nothing stands
@@ -255,23 +258,29 @@ pub fn install(config: Config, mem: Option<Mem>) {
     if let Some(mem) = mem {
         let _ = reporter.mem.set(mem);
     }
+    #[cfg(unix)]
+    if !fault::prepare() {
+        return;
+    }
     if REPORTER.set(reporter).is_err() {
         return;
     }
     let spawned = std::thread::Builder::new().name(REPORTER_THREAD.into()).spawn(|| {
         let reporter = REPORTER.get().expect("set above");
-        let mut slot = reporter.slot.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(unix)]
+        fault::on_the_reporting_thread();
         loop {
-            if let Some(crash) = slot.0.take() {
-                // Written with the lock let go: if writing stalls (the failing thread may hold
-                // a lock the writing needs), the failing thread's wait still ends in time.
-                drop(slot);
-                let written = write_report(reporter, &crash);
-                slot = reporter.slot.lock().unwrap_or_else(|e| e.into_inner());
-                slot.1 = Some(written);
-                reporter.wake.notify_all();
-            }
-            slot = reporter.wake.wait(slot).unwrap_or_else(|e| e.into_inner());
+            // Written with the lock let go: if writing stalls (the failing thread may hold
+            // a lock the writing needs), the failing thread's wait still ends in time.
+            let crash = next_crash(reporter);
+            #[cfg(unix)]
+            fault::say_what_the_guest_did(&crash);
+            let written = write_report(reporter, &crash);
+            #[cfg(unix)]
+            fault::reported(&crash, written.as_deref());
+            let mut slot = reporter.slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.1 = Some(written);
+            reporter.wake.notify_all();
         }
     });
     if spawned.is_ok() {
@@ -284,6 +293,32 @@ pub fn install(config: Config, mem: Option<Mem>) {
                 print_panic(info);
                 report_panic(info);
             }));
+        }
+    }
+}
+
+/// Waits for a crash to report.
+#[cfg(not(unix))]
+fn next_crash(reporter: &Reporter) -> Crash {
+    let mut slot = reporter.slot.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(crash) = slot.0.take() {
+            return crash;
+        }
+        slot = reporter.wake.wait(slot).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Waits for a crash to report: one a signal's handler hands over, or one from [`report`].
+#[cfg(unix)]
+fn next_crash(reporter: &Reporter) -> Crash {
+    loop {
+        fault::wait_for_the_bell();
+        if let Some(crash) = fault::handed_over() {
+            return crash;
+        }
+        if let Some(crash) = reporter.slot.lock().unwrap_or_else(|e| e.into_inner()).0.take() {
+            return crash;
         }
     }
 }
@@ -302,7 +337,8 @@ pub fn report_error(message: &str) {
     announce(report(Kind::Error { message: message.to_string() }));
 }
 
-/// Hands a crash to the reporting thread and waits for its report. Only the first crash of a
+/// Hands a crash to the reporting thread and waits for its report (not from a signal's handler:
+/// that has a way of its own, see [`fault`]). Only the first crash of a
 /// run is reported: what follows it is the same failure going on. Returns the report's file.
 fn report(kind: Kind) -> Option<PathBuf> {
     let reporter = REPORTER.get()?;
@@ -321,7 +357,10 @@ fn report(kind: Kind) -> Option<PathBuf> {
     crate::sched::with_current_cpu(|c| cpu = Some(c as *const Cpu));
     let mut slot = reporter.slot.lock().unwrap_or_else(|e| e.into_inner());
     slot.0 = Some(Crash { kind, thread, cpu });
+    #[cfg(not(unix))]
     reporter.wake.notify_all();
+    #[cfg(unix)]
+    fault::ring_the_bell();
     let (slot, _) = reporter.wake.wait_timeout_while(slot, WAIT, |slot| slot.1.is_none()).unwrap_or_else(|e| e.into_inner());
     slot.1.clone().flatten()
 }
@@ -337,6 +376,8 @@ pub fn report_panic(info: &std::panic::PanicHookInfo) {
 
 fn announce(file: Option<PathBuf>) {
     if let Some(file) = file {
+        // The launcher knows this line by its start (`REPORT_WRITTEN` in `launcher/src/app.rs`),
+        // and leaves it out of what it shows: it gives the report's path itself.
         eprintln!("[crash] a report of this was written to {}", file.display());
     }
 }
@@ -418,12 +459,150 @@ fn describe(kind: &Kind, mem: Option<Mem>) -> String {
     }
 }
 
+/// The host code a fault happened in, where it was one.
+fn fault_address(kind: &Kind) -> Option<usize> {
+    match *kind {
+        Kind::Fault { at, .. } => Some(at),
+        #[cfg(unix)]
+        Kind::Signal { at, .. } => Some(at),
+        _ => None,
+    }
+}
+
+/// The program file that holds the host code at `at` (the game's own, a driver's, a library's),
+/// by its name alone (a full path can name the player), and how far into it the code is: on
+/// Windows from where the file was loaded, elsewhere into the file. A crash in a graphics
+/// driver, an upscaler's library or a program another one put into the game's (an overlay) is
+/// known by it: the address alone changes from run to run. Asked of the system as the report is
+/// written, on the reporting thread, by ways that take no lock the failing thread could hold.
+fn place_of(at: usize) -> Option<(String, usize)> {
+    place::of(at)
+}
+
+/// The game's own library on Android (`game/android`).
+const ANDROID_GAME_LIBRARY: &str = "libmain.so";
+
+/// What the report says of a fault's place.
+fn place_text((file, offset): &(String, usize)) -> String {
+    // (On Linux a program file replaced while it runs, by an update, is named with " (deleted)"
+    // after it, which the mappings' names are not.)
+    // (On Android the program is the system's app_process; the game is the library it loaded.)
+    let own = if cfg!(target_os = "android") {
+        file == ANDROID_GAME_LIBRARY
+    } else {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.file_name().map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").eq_ignore_ascii_case(file)))
+            .unwrap_or(false)
+    };
+    let whose = if own { "the game's own program" } else { "not the game's own program: a driver's, a library's or another program's" };
+    format!("in {file}, {offset:#x} into it ({whose})")
+}
+
+#[cfg(windows)]
+mod place {
+    use core::ffi::c_void;
+
+    /// `MEMORY_BASIC_INFORMATION` (x64).
+    #[repr(C)]
+    struct MemoryBasicInformation {
+        base: usize,
+        allocation_base: usize,
+        allocation_protect: u32,
+        partition_id: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+
+    /// `MEM_IMAGE`: a program file's mapping.
+    const MEM_IMAGE: u32 = 0x100_0000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualQuery(address: *const c_void, info: *mut MemoryBasicInformation, length: usize) -> usize;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetMappedFileNameW(process: *mut c_void, address: *const c_void, name: *mut u16, size: u32) -> u32;
+    }
+
+    /// The mapping's own name (not the loader's list of modules, whose lock the failing thread
+    /// may hold, a fault in a library's start being one).
+    pub fn of(at: usize) -> Option<(String, usize)> {
+        // SAFETY: plain queries of this process's memory, into buffers of the sizes given.
+        let mut info: MemoryBasicInformation = unsafe { core::mem::zeroed() };
+        let got = unsafe { VirtualQuery(at as *const c_void, &mut info, core::mem::size_of::<MemoryBasicInformation>()) };
+        if got == 0 || info.kind != MEM_IMAGE || info.allocation_base == 0 || at < info.allocation_base {
+            return None;
+        }
+        let mut name = [0u16; 1024];
+        let len = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), at as *const c_void, name.as_mut_ptr(), name.len() as u32) };
+        if len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&name[..(len as usize).min(name.len())]);
+        let file = path.rsplit(['\\', '/']).next().filter(|f| !f.is_empty())?;
+        Some((file.to_string(), at - info.allocation_base))
+    }
+}
+
+/// From the process's own list of its mappings (`/proc/self/maps`), which takes no lock.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod place {
+    pub fn of(at: usize) -> Option<(String, usize)> {
+        // (Read as bytes: one name that is not UTF-8 does not hide the others.)
+        let maps = std::fs::read("/proc/self/maps").ok()?;
+        maps.split(|&b| b == b'\n').find_map(|line| super::maps_line_place(&String::from_utf8_lossy(line), at))
+    }
+}
+
+/// `start-end perms offset device inode path`: the file and the place in it, where `at` is
+/// in this mapping of a file. (Built for every system's tests.)
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn maps_line_place(line: &str, at: usize) -> Option<(String, usize)> {
+    let mut parts = line.split_whitespace();
+    let (start, end) = parts.next()?.split_once('-')?;
+    let (start, end) = (usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?);
+    if !(start..end).contains(&at) {
+        return None;
+    }
+    let offset = usize::from_str_radix(parts.nth(1)?, 16).ok()?;
+    // The path is the rest of the line (it may have spaces), from its first slash.
+    let path = line.find('/').map(|i| &line[i..])?;
+    let path = path.strip_suffix(" (deleted)").unwrap_or(path);
+    let file = path.rsplit('/').next().filter(|f| !f.is_empty())?;
+    Some((file.to_string(), at - start + offset))
+}
+
+/// From the dynamic loader (on the reporting thread: a Mac's fault arrives as a signal, whose
+/// handler asks nothing of it).
+#[cfg(target_os = "macos")]
+mod place {
+    pub fn of(at: usize) -> Option<(String, usize)> {
+        // SAFETY: `dladdr` fills the structure given; its names live as long as the library.
+        let mut info: libc::Dl_info = unsafe { core::mem::zeroed() };
+        if unsafe { libc::dladdr(at as *const libc::c_void, &mut info) } == 0 || info.dli_fname.is_null() || info.dli_fbase.is_null() {
+            return None;
+        }
+        let path = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+        let file = path.rsplit('/').next().filter(|f| !f.is_empty())?;
+        Some((file.to_string(), at.checked_sub(info.dli_fbase as usize)?))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
+mod place {
+    pub fn of(_at: usize) -> Option<(String, usize)> {
+        None
+    }
+}
+
 /// The whole report as text, with the home folder hidden in each of its forms `homes` (see
 /// [`hide_home`]).
 #[allow(clippy::too_many_arguments)]
 fn compose(config: &Config, mem: Option<Mem>, crash: &Crash, when: &str, log: &[String], log_from: &str, notes: &[String], homes: &[String]) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "Starship crash report");
+    let _ = writeln!(out, "FaceShip crash report");
     let _ = writeln!(out, "When:     {when}");
     let _ = writeln!(out, "Version:  {}", config.version);
     let _ = writeln!(out, "Program:  {}", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
@@ -432,6 +611,9 @@ fn compose(config: &Config, mem: Option<Mem>, crash: &Crash, when: &str, log: &[
     let _ = writeln!(out);
     let _ = writeln!(out, "What happened");
     let _ = writeln!(out, "  {}", describe(&crash.kind, mem));
+    if let Some(place) = fault_address(&crash.kind).and_then(place_of) {
+        let _ = writeln!(out, "  {}", place_text(&place));
+    }
     let _ = writeln!(out, "  on the thread \"{}\"", crash.thread);
     let _ = writeln!(out);
     if !notes.is_empty() {
@@ -526,7 +708,7 @@ fn tail_lines(text: &str, count: usize) -> Vec<String> {
 
 /// The log's last lines, and where they were read from: on Linux the file the error output goes
 /// to.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn last_log_lines(count: usize) -> (Vec<String>, String) {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(path) = std::fs::read_link("/proc/self/fd/2") else { return (Vec::new(), "the program has no log output".into()) };
@@ -548,7 +730,7 @@ fn last_log_lines(count: usize) -> (Vec<String>, String) {
 }
 
 /// The log's last lines, and where they were read from.
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux", target_os = "android")))]
 fn last_log_lines(_count: usize) -> (Vec<String>, String) {
     (Vec::new(), "not read on this system".into())
 }
@@ -783,10 +965,195 @@ mod fault {
 /// Faults the host does not handle, on a Unix system: a handler for the signals that end the
 /// program, which hands the fault over to be reported, then puts the system's own action back
 /// and raises the signal again, so that the system sees the program end as it would have.
+///
+/// The signal may come anywhere, inside the memory allocator or with any lock held, so the
+/// handler calls only what POSIX lets it (`write`, `poll`, `clock_gettime`, `sigaction`,
+/// `raise` and the like), and what it hands over has its place made beforehand. Two pipes stand
+/// in for a lock and its waiting: a byte in the first wakes the reporting thread, one in the
+/// second, which is never read, says to everyone waiting that the report is done.
 #[cfg(unix)]
 mod fault {
-    use super::{Kind, announce, report};
+    use super::{Crash, Kind, REPORTED, WAIT};
     use core::ffi::c_void;
+    use sb4_runtime::Cpu;
+    use std::cell::UnsafeCell;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+
+    /// What the handler hands over: plain data, of a fixed size.
+    #[derive(Clone, Copy)]
+    struct Fault {
+        signal: i32,
+        at: usize,
+        access: Option<(Option<bool>, usize)>,
+        overflow: bool,
+        /// The failing thread's name, with a zero after it.
+        thread: [u8; 64],
+        cpu: *const Cpu,
+    }
+
+    /// The place for the one fault that is reported: written by the thread that set
+    /// [`REPORTED`], before [`HANDED`] says so; read by the reporting thread after.
+    struct Place(UnsafeCell<Fault>);
+    // SAFETY: the two never use it at the same time, as above.
+    unsafe impl Sync for Place {}
+    static PLACE: Place =
+        Place(UnsafeCell::new(Fault { signal: 0, at: 0, access: None, overflow: false, thread: [0; 64], cpu: std::ptr::null() }));
+    static HANDED: AtomicBool = AtomicBool::new(false);
+
+    /// A pipe's reading and writing end.
+    type Pipe = [AtomicI32; 2];
+    static BELL: Pipe = [AtomicI32::new(-1), AtomicI32::new(-1)];
+    static DONE: Pipe = [AtomicI32::new(-1), AtomicI32::new(-1)];
+    /// The reporting thread, which must not wait for itself.
+    static REPORTING: AtomicUsize = AtomicUsize::new(0);
+
+    /// Makes the pipes; false if the system gives none.
+    pub fn prepare() -> bool {
+        [&BELL, &DONE].into_iter().all(|pipe| {
+            let mut ends = [-1; 2];
+            // SAFETY: the array has room for the two descriptors, which are the program's own.
+            let made = unsafe { libc::pipe(ends.as_mut_ptr()) } == 0;
+            for (end, kept) in ends.into_iter().zip(pipe).filter(|_| made) {
+                // (Not for the programs this one starts.)
+                unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC) };
+                kept.store(end, Ordering::Release);
+            }
+            made
+        })
+    }
+
+    pub fn on_the_reporting_thread() {
+        // SAFETY: it has no preconditions.
+        REPORTING.store(unsafe { libc::pthread_self() } as usize, Ordering::Release);
+    }
+
+    /// Writes `text` to the descriptor `to`, with none of the locks of the standard library's
+    /// streams.
+    fn write(to: i32, mut text: &[u8]) {
+        while !text.is_empty() {
+            // SAFETY: the bytes are the slice's.
+            let wrote = unsafe { libc::write(to, text.as_ptr().cast(), text.len()) };
+            match wrote {
+                1.. => text = &text[wrote as usize..],
+                // SAFETY: the calling thread's own `errno`.
+                _ if wrote < 0 && interrupted() => {}
+                _ => return,
+            }
+        }
+    }
+
+    fn interrupted() -> bool {
+        // (Only reads `errno`.)
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+    }
+
+    /// Wakes the reporting thread.
+    pub fn ring_the_bell() {
+        write(BELL[1].load(Ordering::Acquire), &[1]);
+    }
+
+    /// The reporting thread waits here.
+    pub fn wait_for_the_bell() {
+        let mut byte = 0u8;
+        // SAFETY: one byte is read into the one there.
+        while unsafe { libc::read(BELL[0].load(Ordering::Acquire), (&raw mut byte).cast(), 1) } < 0 && interrupted() {}
+    }
+
+    /// The fault a handler has handed over, if one has.
+    pub fn handed_over() -> Option<Crash> {
+        if !HANDED.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: it was written before `HANDED` was set, and is not again.
+        let Fault { signal, at, access, overflow, thread, cpu } = unsafe { *PLACE.0.get() };
+        let kind = if signal == libc::SIGABRT { Kind::Abort } else { Kind::Signal { signal, at, access, overflow } };
+        let name = thread.split(|b| *b == 0).next().filter(|name| !name.is_empty()).unwrap_or(b"unnamed");
+        Some(Crash { kind, thread: String::from_utf8_lossy(name).into_owned(), cpu: (!cpu.is_null()).then_some(cpu) })
+    }
+
+    /// Says in the log, before its last lines are read for the report, that the fault was the
+    /// guest's, if it was.
+    pub fn say_what_the_guest_did(crash: &Crash) {
+        if let Kind::Signal { access: Some((write_, address)), .. } = crash.kind {
+            // SAFETY: the failing thread, whose state this is, waits until the report is written.
+            let cpu = crash.cpu.map(|cpu| unsafe { &*cpu });
+            if let Some(text) = crate::diag::guest_fault(address, write_, cpu) {
+                write(libc::STDERR_FILENO, text.as_bytes());
+            }
+        }
+    }
+
+    /// The report is written (to `file`), or could not be: lets the handlers that wait go on. The
+    /// handler says nothing itself, so a fault's report is announced here.
+    pub fn reported(crash: &Crash, file: Option<&Path>) {
+        if let (Kind::Signal { .. } | Kind::Abort, Some(file)) = (&crash.kind, file) {
+            write(libc::STDERR_FILENO, format!("[crash] a report of this was written to {}\n", file.display()).as_bytes());
+        }
+        write(DONE[1].load(Ordering::Acquire), &[1]);
+    }
+
+    /// Waits for the report to be done, for [`WAIT`] at most.
+    fn wait_for_the_report() {
+        // SAFETY: it has no preconditions.
+        if unsafe { libc::pthread_self() } as usize == REPORTING.load(Ordering::Acquire) {
+            return;
+        }
+        let now = || {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: the call fills in the structure.
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+            t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000
+        };
+        let until = now() + WAIT.as_millis() as i64;
+        loop {
+            let left = until - now();
+            let mut done = libc::pollfd { fd: DONE[0].load(Ordering::Acquire), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one structure is given, as said.
+            if left <= 0 || unsafe { libc::poll(&mut done, 1, left as i32) } >= 0 || !interrupted() {
+                return;
+            }
+        }
+    }
+
+    /// The calling thread's name as the system has it (Linux keeps 15 letters of it), asked for
+    /// without Rust's own record of the thread, which may have to be made.
+    fn thread_name() -> [u8; 64] {
+        let mut name = [0u8; 64];
+        // SAFETY: each call writes no more than the buffer holds, with a zero at the end.
+        unsafe {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let main = libc::syscall(libc::SYS_gettid) == libc::c_long::from(libc::getpid());
+            #[cfg(target_os = "macos")]
+            let main = libc::pthread_main_np() != 0;
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+            let main = false;
+            if main {
+                name[..4].copy_from_slice(b"main");
+                return name;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr());
+            #[cfg(target_os = "macos")]
+            libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr().cast(), name.len());
+        }
+        name
+    }
+
+    /// Hands a fault to the reporting thread and waits for its report. Only the first failure of
+    /// a run is reported (see [`super::report`]); the report of that one is given its time.
+    fn hand_over(signal: i32, at: usize, access: Option<(Option<bool>, usize)>, overflow: bool) {
+        if !REPORTED.swap(true, Ordering::AcqRel) {
+            let mut cpu = std::ptr::null();
+            crate::sched::with_current_cpu(|c| cpu = c as *const Cpu);
+            // SAFETY: this thread alone has set `REPORTED`, and the reporting thread does not look
+            // before `HANDED` is set.
+            unsafe { *PLACE.0.get() = Fault { signal, at, access, overflow, thread: thread_name(), cpu } };
+            HANDED.store(true, Ordering::Release);
+            ring_the_bell();
+        }
+        wait_for_the_report();
+    }
 
     /// The signals a fault or an `abort()` raises.
     const SIGNALS: [i32; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT];
@@ -864,16 +1231,49 @@ mod fault {
         (register(libc::REG_RIP), register(libc::REG_RSP), Some(register(libc::REG_ERR) & 2 != 0))
     }
 
-    #[cfg(not(any(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "linux", target_arch = "x86_64"))))]
+    /// Android on arm64: from the thread's saved registers; a data abort's syndrome, which says
+    /// in bit 6 whether it wrote, is a record (`ESR_MAGIC`) in the context's reserved area.
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    unsafe fn registers(context: *mut c_void) -> (usize, usize, Option<bool>) {
+        const RESERVED_AT: usize = 288;
+        const RESERVED_SIZE: usize = 4096;
+        const ESR_MAGIC: u32 = 0x4553_5201;
+        if context.is_null() {
+            return (0, 0, None);
+        }
+        let state = unsafe { &(*(context as *const libc::ucontext_t)).uc_mcontext };
+        let reserved = (state as *const libc::mcontext_t).cast::<u8>().wrapping_add(RESERVED_AT);
+        let mut at = 0;
+        let mut write = None;
+        while at + 16 <= RESERVED_SIZE {
+            let (magic, size) = unsafe { (reserved.add(at).cast::<u32>().read(), reserved.add(at + 4).cast::<u32>().read() as usize) };
+            if magic == 0 || size < 8 {
+                break;
+            }
+            if magic == ESR_MAGIC {
+                let syndrome = unsafe { reserved.add(at + 8).cast::<u64>().read() };
+                write = matches!(syndrome >> 26 & 0x3f, 0x24 | 0x25).then_some(syndrome & 0x40 != 0);
+                break;
+            }
+            at += size;
+        }
+        (state.pc as usize, state.sp as usize, write)
+    }
+
+    #[cfg(not(any(
+        all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "android", target_arch = "aarch64")
+    )))]
     unsafe fn registers(_context: *mut c_void) -> (usize, usize, Option<bool>) {
         (0, 0, None)
     }
 
     /// The address a fault touched.
     unsafe fn fault_address(info: *mut libc::siginfo_t) -> usize {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         return unsafe { (*info).si_addr() } as usize;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         return unsafe { (*info).si_addr } as usize;
     }
 
@@ -881,23 +1281,20 @@ mod fault {
     /// zero or less. It is passed on unreported.
     fn sent(info: *mut libc::siginfo_t) -> bool {
         // SAFETY: the system hands the handler a valid record for the signal.
-        cfg!(target_os = "linux") && unsafe { (*info).si_code } <= 0
+        cfg!(any(target_os = "linux", target_os = "android")) && unsafe { (*info).si_code } <= 0
     }
 
     /// Hands the fault over to be reported, then lets the system end the program as it would.
     /// Kept small: after a stack overflow there is little stack to run on.
     extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *mut c_void) {
         if signal == libc::SIGABRT {
-            announce(report(Kind::Abort));
+            hand_over(signal, 0, None, false);
         } else if !sent(info) {
             // SAFETY: the system hands the handler a valid record and context for the signal.
             let ((at, sp, write), address) = unsafe { (registers(context), fault_address(info)) };
             let access = matches!(signal, libc::SIGSEGV | libc::SIGBUS).then_some((write, address));
-            if let Some((write, address)) = access {
-                crate::diag::guest_fault(address, write);
-            }
             let overflow = access.is_some() && sp != 0 && address.abs_diff(sp) < NEAR_STACK;
-            announce(report(Kind::Signal { signal, at, access, overflow }));
+            hand_over(signal, at, access, overflow);
         }
         // SAFETY: the system's own action is put back, the signal let through the mask, and
         // raised again: the program ends by it.
@@ -983,7 +1380,7 @@ mod tests {
         let log = vec!["sound on Speakers".to_string(), "error: something".to_string()];
         let text = compose(&config(Path::new("x")), None, &panic_on("guest-main"), "2026-12-14 10:15:00", &log, "from game.log", &[], &[]);
         for part in [
-            "Starship crash report",
+            "FaceShip crash report",
             "When:     2026-12-14 10:15:00",
             "Version:  0.1.0 (abc1234)",
             "  panic at src/lib.rs:10:5: index out of bounds",
@@ -1093,6 +1490,42 @@ mod tests {
     }
 
     #[test]
+    fn a_faults_place_is_named_by_its_program_file() {
+        // Code of this test program: found, in its own file.
+        let here = a_faults_place_is_named_by_its_program_file as fn() as usize;
+        let (file, offset) = place_of(here).expect("this program's own code has a place");
+        let exe = std::env::current_exe().unwrap();
+        assert!(exe.file_name().unwrap().to_string_lossy().eq_ignore_ascii_case(&file), "{file}");
+        assert!(offset > 0 && offset < here, "{offset:#x}");
+        assert!(place_text(&(file.clone(), offset)).contains("the game's own program"));
+        assert!(place_text(&("nvoglv64.dll".into(), 0x5080c1)).starts_with("in nvoglv64.dll, 0x5080c1 into it (not the game's own program"));
+        // Memory that holds no program file has none.
+        let heap = Box::new(0u64);
+        assert_eq!(place_of(&*heap as *const u64 as usize), None);
+        assert_eq!(place_of(0), None);
+        // A report of a fault says it.
+        let crash = Crash { kind: Kind::Fault { code: 0xC000_0005, at: here, access: Some((false, 0)) }, thread: "main".into(), cpu: None };
+        let text = compose(&config(Path::new("x")), None, &crash, "now", &[], "none", &[], &[]);
+        assert!(text.contains(&format!("  in {file}, ")), "{text}");
+    }
+
+    #[test]
+    fn a_line_of_the_mappings_gives_the_file_and_the_place_in_it() {
+        let line = "7f12a0000000-7f12a0200000 r-xp 00011000 08:01 1234   /usr/lib/x86_64-linux-gnu/libvulkan_radeon.so";
+        assert_eq!(maps_line_place(line, 0x7f12_a000_1000), Some(("libvulkan_radeon.so".into(), 0x12000)));
+        assert_eq!(maps_line_place(line, 0x7f12_a020_0000), None);
+        assert_eq!(maps_line_place("7f12a0000000-7f12a0200000 rw-p 00000000 00:00 0   [heap]", 0x7f12_a000_1000), None);
+        assert_eq!(maps_line_place("7f12a0000000-7f12a0200000 rw-p 00000000 00:00 0", 0x7f12_a000_1000), None);
+        let spaced = "7f12a0000000-7f12a0200000 r-xp 00000000 08:01 99   /home/a b/My Games/sb4-game (deleted)";
+        assert_eq!(maps_line_place(spaced, 0x7f12_a000_0010), Some(("sb4-game".into(), 0x10)));
+        // Android: the game's library in the app's files, and the vendor's GPU driver.
+        let game = "7a1c400000-7a1d800000 r-xp 00200000 fd:2f 81234   /data/user/0/org.example.game/files/game/libmain.so";
+        assert_eq!(maps_line_place(game, 0x7a_1c40_0100), Some(("libmain.so".into(), 0x20_0100)));
+        let driver = "7b00000000-7b00400000 r-xp 00010000 fe:0f 2001   /vendor/lib64/hw/vulkan.adreno.so";
+        assert_eq!(maps_line_place(driver, 0x7b_0000_0020), Some(("vulkan.adreno.so".into(), 0x1_0020)));
+    }
+
+    #[test]
     fn the_guest_state_of_the_failing_thread_is_in_the_report() {
         let mem = Mem::new();
         let mut cpu = Cpu::new(mem);
@@ -1124,7 +1557,7 @@ mod tests {
         let path = write_report(&reporter, &panic_on("t")).expect("written");
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(is_report(&name), "{name}");
-        assert!(std::fs::read_to_string(&path).unwrap().starts_with("Starship crash report"));
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("FaceShip crash report"));
         let names = |dir: &Path| -> Vec<String> { std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect() };
         let now = names(&dir);
         assert_eq!(now.iter().filter(|n| is_report(n)).count(), KEPT);
@@ -1189,6 +1622,23 @@ mod tests {
         if how == "abort" {
             std::process::abort();
         }
+        if how == "locked" {
+            // Another thread has the error output to itself and does not give it back.
+            let (has_it, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _output = std::io::stderr().lock();
+                has_it.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(60));
+            });
+            wait.recv().unwrap();
+            std::thread::Builder::new()
+                .name("holds-nothing".into())
+                // SAFETY: none: this is the fault asked for.
+                .spawn(|| unsafe { std::ptr::null_mut::<u32>().write_volatile(1) })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
         // A byte in the gap between MEM1 and MEM2, which is reserved and not backed.
         let gap = mem.bytes(0x8000_0000, 1).unwrap().as_ptr() as usize + 0x0200_0000;
         // SAFETY: none: this is the fault asked for.
@@ -1206,15 +1656,22 @@ mod tests {
         let (status, text) = fail_in_a_child("guest");
         // Which of the two a read of reserved memory is depends on the system.
         assert!(matches!(status.signal(), Some(libc::SIGSEGV | libc::SIGBUS)), "{status:?}");
-        assert!(text.starts_with("Starship crash report"), "{text}");
+        assert!(text.starts_with("FaceShip crash report"), "{text}");
         assert!(text.contains("guest physical address 0x02000000, outside the console's memory"), "{text}");
         assert!(text.contains("reading"), "{text}");
         // The log the child's messages went to is read back, on the systems that can.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
         assert!(text.contains("  [crash] guest read of physical 0x02000000"), "{text}");
         let (status, text) = fail_in_a_child("abort");
         assert_eq!(status.signal(), Some(libc::SIGABRT), "{status:?}");
         assert!(text.contains("abort() was called"), "{text}");
+        assert!(text.contains("on the thread \"crash::tests::a"), "named as the system has it: {text}");
+        // A fault while the error output is another thread's neither waits for it nor is lost.
+        let began = std::time::Instant::now();
+        let (status, text) = fail_in_a_child("locked");
+        assert!(began.elapsed() < WAIT, "the report was waited for in vain");
+        assert_eq!(status.signal(), Some(libc::SIGSEGV), "{status:?}");
+        assert!(text.contains("writing host address 0x0") && text.contains("on the thread \"holds-nothing\""), "{text}");
     }
 
     #[test]

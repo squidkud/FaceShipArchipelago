@@ -1,10 +1,13 @@
 //! Finding and checking the player's game files: the disc image, the key file, and an extracted
 //! game folder.
 
-use sb4_settings::{GAME_ID, GameSettings};
+use sb4_settings::{GameSettings, Region, unknown_version};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+/// The disc's files the mods turned on replace, for every reader of the game's files.
+pub use sb4_disc::{replaced, replaced_in};
 
 /// The result of checking one path, with the sentence shown next to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +51,12 @@ const WII_MAGIC: u32 = 0x5D1C_9EA3;
 /// Reads the game ID from a disc image. The inner disc header starts at byte 0 of a plain ISO
 /// and after the container's own header otherwise (byte 512 in a standard WBFS file).
 pub fn read_disc_header(path: &Path) -> Result<DiscHeader, String> {
-    let mut file = File::open(path).map_err(|e| format!("Can't open the file: {e}"))?;
+    read_open_disc_header(File::open(path).map_err(|e| format!("Can't open the file: {e}"))?)
+}
+
+/// The same for an image that is open already.
+fn read_open_disc_header(mut file: File) -> Result<DiscHeader, String> {
+    file.seek(SeekFrom::Start(0)).map_err(|e| format!("Can't read the file: {e}"))?;
     let mut start = [0u8; 16];
     file.read_exact(&mut start)
         .map_err(|_| "The file is too small to be a disc image".to_string())?;
@@ -89,6 +97,22 @@ pub fn read_disc_header(path: &Path) -> Result<DiscHeader, String> {
     })
 }
 
+/// The version of the game that a disc or folder with this game ID is, or what to say of why it is not
+/// one that can be used: another game, or a version that is recognised and not supported yet.
+fn version_of_id(id: &str, what: &str) -> Result<Region, String> {
+    if let Some(region) = Region::from_game_id(id) {
+        return Ok(region);
+    }
+    Err(match unknown_version(id) {
+        Some("Korea") => format!("The Korean version is not supported yet ({id})"),
+        Some(_) => format!("This version of the game is not supported yet ({id})"),
+        None => {
+            let known: Vec<&str> = Region::ALL.iter().map(|region| region.game_id()).collect();
+            format!("Wrong game: this {what} is {id}, expected Super Mario Galaxy 2 ({})", known.join(", "))
+        }
+    })
+}
+
 pub fn check_disc_image(path: Option<&Path>) -> Check {
     let Some(path) = path else {
         return Check::Empty;
@@ -96,18 +120,28 @@ pub fn check_disc_image(path: Option<&Path>) -> Check {
     if !path.is_file() {
         return Check::Bad("File not found".into());
     }
-    match read_disc_header(path) {
+    check_disc_header(read_disc_header(path))
+}
+
+/// [`check_disc_image`], for an image that is open already.
+pub fn check_open_disc_image(file: File) -> Check {
+    check_disc_header(read_open_disc_header(file))
+}
+
+fn check_disc_header(header: Result<DiscHeader, String>) -> Check {
+    match header {
         Err(why) => Check::Bad(why),
-        Ok(h) if h.id != GAME_ID => Check::Bad(format!(
-            "Wrong game: this disc is {}, expected {GAME_ID}",
-            h.id
-        )),
-        Ok(h) if !h.is_wii => Check::Warn(format!(
-            "{GAME_ID} found, but the disc header is unusual: {}",
-            h.container
-        )),
-        Ok(h) => Check::Good(format!("Game found: {GAME_ID} ({} image)", h.container)),
+        Ok(h) => match version_of_id(&h.id, "disc") {
+            Err(why) => Check::Bad(why),
+            Ok(region) if !h.is_wii => Check::Warn(format!("{}, {} found, but the disc header is unusual: {}", h.id, region.name(), h.container)),
+            Ok(region) => Check::Good(format!("Game found: {}, {} ({} image)", h.id, region.name(), h.container)),
+        },
     }
+}
+
+/// The version of the game that a disc image is, where it can be read and is one that is known.
+pub fn disc_image_version(path: &Path) -> Option<Region> {
+    read_disc_header(path).ok().and_then(|header| Region::from_game_id(&header.id))
 }
 
 pub fn check_common_key(path: Option<&Path>) -> Check {
@@ -180,6 +214,11 @@ impl GameDir {
             .then(|| String::from_utf8_lossy(&id).into_owned())
     }
 
+    /// The version of the game the folder holds, by its game ID, when it is one that is known.
+    pub fn region(&self) -> Option<Region> {
+        self.game_id().as_deref().and_then(Region::from_game_id)
+    }
+
     /// The folder that holds `sys` (and `files`, and the partition's `tmd.bin` and `ticket.bin`).
     pub fn root(&self) -> Option<&Path> {
         self.sys.as_deref().and_then(Path::parent)
@@ -191,12 +230,9 @@ impl GameDir {
             .is_some_and(|s| s.join("main.dol").is_file())
     }
 
+    /// Where `rel` is read from: under `files`, or the file of a mod turned on that replaces it.
     pub fn path(&self, rel: &str) -> PathBuf {
-        let mut p = self.files.clone();
-        for part in rel.split('/').filter(|s| !s.is_empty()) {
-            p.push(part);
-        }
-        p
+        replaced_in(&self.files, rel)
     }
 
     pub fn read(&self, rel: &str) -> Option<Vec<u8>> {
@@ -254,14 +290,12 @@ pub fn check_extracted_dir(path: Option<&Path>) -> Check {
             "No game files here: pick the folder that holds 'files' and 'sys'".into(),
         );
     };
-    match game.game_id() {
-        Some(id) if id != GAME_ID => {
-            return Check::Bad(format!(
-                "Wrong game: this folder is {id}, expected {GAME_ID}"
-            ));
-        }
-        _ => {}
-    }
+    let id = game.game_id();
+    let region = match id.as_deref().map(|id| version_of_id(id, "folder")) {
+        Some(Err(why)) => return Check::Bad(why),
+        Some(Ok(region)) => Some(region),
+        None => None,
+    };
     if !game.has_executable() {
         return Check::Warn("Game data found, but sys/main.dol is missing".into());
     }
@@ -276,7 +310,10 @@ pub fn check_extracted_dir(path: Option<&Path>) -> Check {
             missing.join(", ")
         ));
     }
-    Check::Good(format!("Extracted game found: {GAME_ID}"))
+    match (id, region) {
+        (Some(id), Some(region)) => Check::Good(format!("Extracted game found: {id}, {}", region.name())),
+        _ => Check::Good("Extracted game found".into()),
+    }
 }
 
 /// The files beside `files` the game reads as it starts, as Dolphin's "Extract Entire Disc" and
@@ -318,6 +355,16 @@ pub fn missing_files(game: &GameDir) -> Option<String> {
         1 => format!("1 of the disc's {all} files is missing or cut short, such as {first}. Extract the game again."),
         n => format!("{n} of the disc's {all} files are missing or cut short, such as {first}. Extract the game again."),
     })
+}
+
+/// The version of the game the player's files are, as the game would take them: the extracted folder's
+/// where there is one that is a known version (the game reads its files from a folder), else the
+/// disc image's.
+pub fn chosen_version(game: &GameSettings) -> Option<Region> {
+    match game.extracted_dir.as_deref().and_then(GameDir::locate) {
+        Some(folder) => folder.region(),
+        None => game.disc_image.as_deref().filter(|image| image.is_file()).and_then(disc_image_version),
+    }
 }
 
 /// The three checks of the game-files page, and whether together they are enough to play.
@@ -387,6 +434,17 @@ impl GameChecks {
     }
 }
 
+/// The game folders the tests that read the game's files may use: the checkout's `extracted`
+/// folder, and the folders of the game's other versions (or of another copy) named by the
+/// environment variable `FACESHIP_TEST_GAMES`, separated as the system's `PATH` is. A test with
+/// none of them found has nothing to check and passes.
+#[cfg(test)]
+pub(crate) fn test_games() -> Vec<std::path::PathBuf> {
+    let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extracted")];
+    folders.extend(std::env::var_os("FACESHIP_TEST_GAMES").iter().flat_map(std::env::split_paths));
+    folders.into_iter().filter_map(|folder| GameDir::locate(&folder).map(|_| folder)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,7 +493,7 @@ mod tests {
         );
         assert_eq!(
             check_disc_image(Some(&path)),
-            Check::Good("Game found: SB4E01 (WBFS image)".into())
+            Check::Good("Game found: SB4E01, North America (WBFS image)".into())
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -469,7 +527,7 @@ mod tests {
         write(&other, &[&disc_header(b"RMGE01", true)]);
         assert_eq!(
             check_disc_image(Some(&other)),
-            Check::Bad("Wrong game: this disc is RMGE01, expected SB4E01".into())
+            Check::Bad("Wrong game: this disc is RMGE01, expected Super Mario Galaxy 2 (SB4E01, SB4P01, SB4J01, SB4W01)".into())
         );
         let junk = dir.join("junk.iso");
         write(&junk, &[&[0xFFu8; 0x60]]);
@@ -613,7 +671,7 @@ mod tests {
         make_extracted(&dir.join("nodol"), b"SB4E01", false);
         assert_eq!(
             check_extracted_dir(Some(&dir.join("other"))),
-            Check::Bad("Wrong game: this folder is RMGE01, expected SB4E01".into())
+            Check::Bad("Wrong game: this folder is RMGE01, expected Super Mario Galaxy 2 (SB4E01, SB4P01, SB4J01, SB4W01)".into())
         );
         assert!(matches!(
             check_extracted_dir(Some(&dir.join("nodol"))),
@@ -732,6 +790,56 @@ mod tests {
         // With no list there is nothing to go by.
         std::fs::remove_file(root.join("sys/fst.bin")).unwrap();
         assert_eq!(missing_files(&game), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_disc_of_each_version_is_good_and_says_which_it_is() {
+        let dir = scratch("each-disc");
+        for (id, name) in [(b"SB4E01", "North America"), (b"SB4P01", "Europe"), (b"SB4J01", "Japan"), (b"SB4W01", "Asia")] {
+            let path = dir.join(format!("{}.iso", String::from_utf8_lossy(id)));
+            write(&path, &[&disc_header(id, true)]);
+            assert_eq!(check_disc_image(Some(&path)), Check::Good(format!("Game found: {}, {name} (ISO image)", String::from_utf8_lossy(id))));
+            assert_eq!(disc_image_version(&path).map(Region::name), Some(name));
+            let settings = GameSettings { disc_image: Some(path), ..GameSettings::default() };
+            assert_eq!(chosen_version(&settings).map(Region::name), Some(name));
+        }
+        // A disc of the version that has no support yet is refused with its own words, and is no version.
+        let korea = dir.join("korea.iso");
+        write(&korea, &[&disc_header(b"SB4K01", true)]);
+        assert_eq!(check_disc_image(Some(&korea)), Check::Bad("The Korean version is not supported yet (SB4K01)".into()));
+        assert_eq!(disc_image_version(&korea), None);
+        let odd = dir.join("sb4x.iso");
+        write(&odd, &[&disc_header(b"SB4X01", true)]);
+        assert!(matches!(check_disc_image(Some(&odd)), Check::Bad(why) if why.contains("not supported")));
+        let unusual = dir.join("unusual.iso");
+        write(&unusual, &[&disc_header(b"SB4P01", false)]);
+        assert_eq!(check_disc_image(Some(&unusual)), Check::Warn("SB4P01, Europe found, but the disc header is unusual: ISO".into()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_of_each_version_is_good_and_says_which_it_is() {
+        let dir = scratch("each-folder");
+        for (id, name) in [(b"SB4E01", "North America"), (b"SB4P01", "Europe"), (b"SB4J01", "Japan"), (b"SB4W01", "Asia")] {
+            let root = dir.join(name);
+            make_extracted(&root, id, true);
+            assert_eq!(check_extracted_dir(Some(&root)), Check::Good(format!("Extracted game found: {}, {name}", String::from_utf8_lossy(id))));
+            let settings = GameSettings { extracted_dir: Some(root.clone()), ..GameSettings::default() };
+            assert_eq!(chosen_version(&settings).map(Region::name), Some(name));
+            assert_eq!(GameDir::locate(&root).unwrap().region().map(Region::name), Some(name));
+        }
+        make_extracted(&dir.join("korea"), b"SB4K01", true);
+        assert_eq!(check_extracted_dir(Some(&dir.join("korea"))), Check::Bad("The Korean version is not supported yet (SB4K01)".into()));
+        assert_eq!(chosen_version(&GameSettings { extracted_dir: Some(dir.join("korea")), ..GameSettings::default() }), None);
+        // The folder is what the game reads, so it decides over a disc image of another version.
+        let image = dir.join("europe.iso");
+        write(&image, &[&disc_header(b"SB4P01", true)]);
+        let both = GameSettings { extracted_dir: Some(dir.join("Japan")), disc_image: Some(image.clone()), ..GameSettings::default() };
+        assert_eq!(chosen_version(&both), Some(Region::Japan));
+        let image_only = GameSettings { disc_image: Some(image), ..GameSettings::default() };
+        assert_eq!(chosen_version(&image_only), Some(Region::Europe));
+        assert_eq!(chosen_version(&GameSettings::default()), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

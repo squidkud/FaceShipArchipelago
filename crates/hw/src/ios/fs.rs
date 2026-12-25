@@ -26,8 +26,18 @@ use sb4_runtime::Mem;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Where the title's save folder (`/title/…/data`, in lower case) is kept instead, while a mod
+/// that keeps a save of its own is on (Riivolution's `<savegame>`).
+static SAVE_FOLDER: OnceLock<(String, PathBuf)> = OnceLock::new();
+
+/// Keeps the storage's folder `title_data` (`/title/00010000/xxxxxxxx/data`) in `dir` from now
+/// on; once, before the game starts.
+pub fn keep_save_in(title_data: &str, dir: PathBuf) -> bool {
+    SAVE_FOLDER.set((title_data.trim_end_matches('/').to_lowercase(), dir)).is_ok()
+}
 
 /// What the copy a file is written through is called: the file's own name and this.
 pub const WRITING_SUFFIX: &str = ".writing";
@@ -42,9 +52,21 @@ fn writing_path(host: &Path) -> PathBuf {
     host.with_file_name(name)
 }
 
+/// The file `host` is: where a link leads, else itself.
+fn link_target(host: &Path) -> PathBuf {
+    let link = fs::symlink_metadata(host).is_ok_and(|meta| meta.file_type().is_symlink());
+    link.then(|| fs::canonicalize(host).ok()).flatten().unwrap_or_else(|| host.to_path_buf())
+}
+
 /// Whether a host file name is one of those copies, which the game never sees.
 fn is_writing_copy(name: &str) -> bool {
     name.ends_with(WRITING_SUFFIX)
+}
+
+/// Whether a host file name is one of those copies, of the file called `file`.
+fn is_writing_copy_of(name: &str, file: &str) -> bool {
+    let number = name.strip_suffix(WRITING_SUFFIX).and_then(|name| name.strip_prefix(file)?.strip_prefix('.'));
+    number.is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The files open for writing now (once for each time one is open), by host path.
@@ -73,6 +95,21 @@ fn in_use(host: &Path) -> bool {
     open_for_writing().iter().any(|open| open.starts_with(host))
 }
 
+/// Copies the file `from` to `to`: by reading and writing it where the system's own way of copying
+/// refuses, as some do on some drives, or when they are short of memory for it.
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::copy(from, to) {
+        Ok(_) => Ok(()),
+        Err(e) if is_disk_full(&e) => Err(e),
+        Err(_) => {
+            fs::write(to, fs::read(from)?)?;
+            // (What a copy has too; not worth failing for.)
+            let _ = fs::metadata(from).and_then(|meta| fs::set_permissions(to, meta.permissions()));
+            Ok(())
+        }
+    }
+}
+
 /// Puts the file `from` in the place of `to` in one step, whether or not `to` exists. Another
 /// program reading `to` at that moment (a virus scanner, a backup tool) can make this fail for
 /// an instant, so it is tried for a quarter of a second.
@@ -81,11 +118,49 @@ fn replace(from: &Path, to: &Path) -> io::Result<()> {
     if to.is_dir() && !from.is_dir() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "a folder is in the way"));
     }
+    match replace_on_one_drive(from, to) {
+        // A mod's own save folder can be on another drive than the storage, where the game makes
+        // the save's picture file and moves it from: it is copied beside its place first.
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices && from.is_file() => {
+            let copy = writing_path(to);
+            let copied = copy_file(from, &copy).and_then(|()| OpenOptions::new().write(true).open(&copy)?.sync_all()).and_then(|()| replace_on_one_drive(&copy, to));
+            if copied.is_err() {
+                let _ = fs::remove_file(&copy);
+                return copied;
+            }
+            // (The file is in its place, whether the one it was made from goes or not.)
+            if let Err(e) = fs::remove_file(from) {
+                log_at!(1, "[fs] {} was moved, but could not be taken away: {e}", from.display());
+            }
+            Ok(())
+        }
+        moved => moved,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests have this folder be another drive, on their own thread.
+    static OTHER_DRIVE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if OTHER_DRIVE.with_borrow(|other| other.as_ref().is_some_and(|other| from.starts_with(other) != to.starts_with(other))) {
+        return Err(io::ErrorKind::CrossesDevices.into());
+    }
+    fs::rename(from, to)
+}
+
+fn replace_on_one_drive(from: &Path, to: &Path) -> io::Result<()> {
+    // (Windows' words for a file another program has open, or has locked a part of, have no kind
+    // of their own.)
+    let held = |e: &io::Error| matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ResourceBusy) || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)));
     let mut tries = 0;
     loop {
-        match fs::rename(from, to) {
+        match rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if tries < 12 && matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ResourceBusy) => {
+            Err(e) if tries < 12 && held(&e) => {
                 // A file marked read-only cannot be replaced on Windows: the mark comes off.
                 // (It always could be: the old way deleted it first, mark or not.)
                 if tries == 0
@@ -157,12 +232,26 @@ fn remove_unfinished_writes_older_than(root: &Path, age: Duration) {
         if path.is_dir() {
             remove_unfinished_writes_older_than(&path, age);
         } else if is_writing_copy(&entry.file_name().to_string_lossy()) {
-            let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|written| written.elapsed().is_ok_and(|since| since >= age));
-            if old {
-                log_at!(1, "[fs] a write under {} was never finished ({}); the file is as it was before", root.display(), entry.file_name().to_string_lossy());
-                let _ = fs::remove_file(&path);
+            remove_unfinished(&entry, age);
+        } else if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            // The copy of a file that is a link is made where the link leads, in a folder of the
+            // player's own: only that file's copies are taken from there.
+            let target = link_target(&path);
+            let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else { continue };
+            let Ok(beside) = fs::read_dir(folder) else { continue };
+            for copy in beside.flatten().filter(|copy| target != path && is_writing_copy_of(&copy.file_name().to_string_lossy(), &name.to_string_lossy())) {
+                remove_unfinished(&copy, age);
             }
         }
+    }
+}
+
+/// Removes the unfinished copy `entry`, if it is as old as that.
+fn remove_unfinished(entry: &fs::DirEntry, age: Duration) {
+    let path = entry.path();
+    let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|written| written.elapsed().is_ok_and(|since| since >= age));
+    if old && fs::remove_file(&path).is_ok() {
+        log_at!(1, "[fs] a write was never finished ({}); the file is as it was before", path.display());
     }
 }
 
@@ -192,14 +281,25 @@ mod ioctl {
 /// Maps a storage path like `/title/00010000/…/data/save.bin` into the host folder. Returns
 /// `None` for anything that would escape it.
 pub fn host_path(root: &Path, path: &str) -> Option<PathBuf> {
-    let mut out = root.to_path_buf();
-    for part in path.split('/').filter(|p| !p.is_empty()) {
-        let safe = part != "." && part != ".." && !part.contains(['\\', ':']);
-        if !safe {
-            return None;
-        }
-        out.push(part);
+    host_path_in(root, path, SAVE_FOLDER.get())
+}
+
+/// [`host_path`], with the title's save folder kept elsewhere where `save` says.
+fn host_path_in(root: &Path, path: &str, save: Option<&(String, PathBuf)>) -> Option<PathBuf> {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.iter().any(|part| *part == "." || *part == ".." || part.contains(['\\', ':'])) {
+        return None;
     }
+    if let Some((folder, dir)) = save {
+        let folder: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() >= folder.len() && parts.iter().zip(&folder).all(|(a, b)| a.eq_ignore_ascii_case(b)) {
+            let mut out = dir.clone();
+            out.extend(&parts[folder.len()..]);
+            return Some(out);
+        }
+    }
+    let mut out = root.to_path_buf();
+    out.extend(&parts);
     Some(out)
 }
 
@@ -287,7 +387,14 @@ impl Device for FileSystem {
                     note_change();
                     let created =
                         if request == ioctl::CREATE_DIR { fs::create_dir(&host) } else { File::create(&host).map(drop) };
-                    created.map(|_| err::OK).map_err(|_| fs_err::EINVAL)
+                    created.map(|_| err::OK).map_err(|e| {
+                        // (Said, and kept for a crash report: the game only hears that it failed,
+                        // and tells the player its save could not be made.)
+                        let line = format!("[fs] {path} could not be made in {}: {e}", host.parent().unwrap_or(&host).display());
+                        eprintln!("{line}");
+                        crate::crash::note(line);
+                        fs_err::EINVAL
+                    })
                 }
                 ioctl::SET_ATTR => {
                     let (_, host) = self.resolve(mem, input.addr + 6)?;
@@ -417,6 +524,9 @@ struct Writing {
     path: String,
     host: PathBuf,
     copy: PathBuf,
+    /// The file that is replaced: `host`, or what it leads to where the player made it a link (to
+    /// a synced folder, say), which stays one.
+    target: PathBuf,
     /// Something was written.
     changed: bool,
     /// A write failed (or the copy could not be made): every write after it fails too, and
@@ -429,7 +539,8 @@ struct Writing {
 impl Writing {
     fn new(path: &str, host: PathBuf, copy: PathBuf, backups: Option<Arc<SaveBackups>>) -> Writing {
         open_for_writing().push(host.clone());
-        Writing { path: path.to_string(), host, copy, changed: false, failed: false, backups }
+        let target = link_target(&host);
+        Writing { path: path.to_string(), host, copy, target, changed: false, failed: false, backups }
     }
 
     /// What was written cannot be kept (`e`): says so, once, in the log, and for a full disk in
@@ -480,8 +591,8 @@ impl StorageFile {
         }
         // Written through a copy, which starts as the file is (the game may write only part).
         let backups = backups.filter(|b| b.covers(path)).cloned();
-        let copy = writing_path(&host);
-        let opened = full_disk_in_tests().and_then(|_| fs::copy(&host, &copy)).and_then(|_| OpenOptions::new().read(true).write(true).open(&copy));
+        let copy = writing_path(&link_target(&host));
+        let opened = full_disk_in_tests().and_then(|()| copy_file(&host, &copy)).and_then(|()| OpenOptions::new().read(true).write(true).open(&copy));
         let readable = mode & 1 != 0;
         match opened {
             Ok(file) => Ok(StorageFile { file: Some(file), readable, writing: Some(Writing::new(path, host, copy, backups)) }),
@@ -527,12 +638,12 @@ impl StorageFile {
             drop(file);
             if let Some(backups) = &writing.backups {
                 // Never in the save's way: what cannot be read is not backed up.
-                if let (Ok(old), Ok(new)) = (fs::read(&writing.host), fs::read(&writing.copy)) {
+                if let (Ok(old), Ok(new)) = (fs::read(&writing.target), fs::read(&writing.copy)) {
                     backups.before_overwrite(&old, &new);
                 }
                 die_in_save();
             }
-            match replace(&writing.copy, &writing.host) {
+            match replace(&writing.copy, &writing.target) {
                 Ok(()) => Ok(()),
                 // The file cannot be replaced (something holds it open and will not let go):
                 // written into it as it is, as before, rather than losing what was saved.
@@ -541,7 +652,7 @@ impl StorageFile {
                     // Over what is there, then cut to length: emptying it first would leave
                     // nothing if the writing then failed.
                     let bytes = fs::read(&writing.copy)?;
-                    let mut into = OpenOptions::new().write(true).open(&writing.host)?;
+                    let mut into = OpenOptions::new().write(true).open(&writing.target)?;
                     touched = true;
                     into.write_all(&bytes)?;
                     into.set_len(bytes.len() as u64)?;
@@ -795,6 +906,87 @@ mod tests {
     }
 
     #[test]
+    fn a_file_moved_to_a_mods_folder_on_another_drive_arrives_whole() {
+        let root = storage("drives");
+        let other = root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let (from, to) = (root.join("banner.bin"), other.join("banner.bin"));
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+        OTHER_DRIVE.set(Some(other.clone()));
+        let moved = replace(&from, &to);
+        // A folder does not go from one drive to another in one step, and is left as it is.
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let refused = replace(&folder, &other.join("folder"));
+        OTHER_DRIVE.set(None);
+        moved.unwrap();
+        assert_eq!((fs::read(&to).unwrap().as_slice(), from.exists()), (&b"new"[..], false));
+        assert_eq!(copies(&other), Vec::<PathBuf>::new(), "and its copy is gone");
+        assert!(refused.is_err() && folder.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_has_open_for_a_moment_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = storage("held");
+        let (from, to) = (root.join("a.bin"), root.join("b.bin"));
+        fs::write(&from, b"new").unwrap();
+        // Open to read, and to nobody who would move it: Windows' sharing violation.
+        let held = OpenOptions::new().read(true).share_mode(1).open(&from).unwrap();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(held);
+        });
+        replace(&from, &to).unwrap();
+        letting_go.join().unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_save_that_is_a_link_stays_one_and_what_it_leads_to_is_written() {
+        let root = storage("link");
+        let elsewhere = root.with_file_name(format!("{}-synced", root.file_name().unwrap().to_string_lossy()));
+        let _ = fs::remove_dir_all(&elsewhere);
+        fs::create_dir_all(&elsewhere).unwrap();
+        let synced = elsewhere.join("synced.bin");
+        fs::write(&synced, b"old").unwrap();
+        let link = root.join("save.bin");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&synced, &link).unwrap();
+        // (Windows lets not every account make one.)
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&synced, &link).is_err() {
+            return;
+        }
+        #[cfg(any(unix, windows))]
+        {
+            let mut file = StorageFile::open(&root, "/save.bin", 2, None).unwrap();
+            assert!(in_use(&link), "by the name the game knows it");
+            write(&mut file, Mem::new(), b"new");
+            assert_eq!(file.close(), err::OK);
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read(&synced).unwrap(), b"new");
+            // What a crash leaves beside the file is found there, and nothing else is touched.
+            let left = elsewhere.join(format!("synced.bin.12{WRITING_SUFFIX}"));
+            let theirs = [elsewhere.join(format!("other.bin.12{WRITING_SUFFIX}")), elsewhere.join(format!("synced.bin.mine{WRITING_SUFFIX}"))];
+            for file in theirs.iter().chain([&left]) {
+                fs::write(file, b"half").unwrap();
+            }
+            remove_unfinished_writes(&root);
+            assert!(left.is_file(), "too new to be a crash's");
+            remove_unfinished_writes_older_than(&root, Duration::ZERO);
+            assert!(!left.exists() && theirs.iter().all(|file| file.is_file()));
+            assert_eq!(fs::read(&synced).unwrap(), b"new");
+        }
+        let _ = fs::remove_dir_all(&elsewhere);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_copies_files_are_written_through_are_not_the_games_to_see() {
         let (root, mem) = (storage("hidden"), Mem::new());
         let mut device = FileSystem { root: root.clone(), group_id: 0x3031 };
@@ -976,5 +1168,18 @@ mod tests {
         assert_eq!(host_path(root, "/title/0001/data"), Some(root.join("title").join("0001").join("data")));
         assert_eq!(host_path(root, "/../secret"), None);
         assert_eq!(host_path(root, "/a/c:evil"), None);
+    }
+
+    #[test]
+    fn a_mods_own_save_folder_is_used_for_the_titles_and_nothing_else() {
+        let root = Path::new("nand");
+        let save = ("/title/00010000/53423445/data".to_string(), PathBuf::from("mod").join("save"));
+        let at = |path: &str| host_path_in(root, path, Some(&save));
+        assert_eq!(at("/title/00010000/53423445/data/GameData.bin"), Some(PathBuf::from("mod").join("save").join("GameData.bin")));
+        assert_eq!(at("/title/00010000/53423445/DATA"), Some(PathBuf::from("mod").join("save")));
+        assert_eq!(at("/title/00010000/53423445/content/title.tmd"), Some(root.join("title").join("00010000").join("53423445").join("content").join("title.tmd")));
+        assert_eq!(at("/title/00010000/53423445/data2"), Some(root.join("title").join("00010000").join("53423445").join("data2")));
+        assert_eq!(at("/shared2/sys/SYSCONF"), Some(root.join("shared2").join("sys").join("SYSCONF")));
+        assert_eq!(at("/title/00010000/53423445/data/../../x"), None);
     }
 }

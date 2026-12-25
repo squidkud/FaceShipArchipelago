@@ -51,6 +51,12 @@ impl Tracker {
         self.pad.as_ref().map_or(PadKind::default(), |(kind, _)| *kind)
     }
 
+    /// When the device in use was last touched, on the clock [`Tracker::update`] is given; `None`
+    /// while nothing has been touched yet.
+    pub fn touched(&self) -> Option<f64> {
+        (!self.guessed).then_some(self.touched)
+    }
+
     pub fn pad_name(&self) -> Option<&str> {
         self.pad.as_ref().map(|(_, name)| name.as_str())
     }
@@ -112,6 +118,14 @@ impl Tracker {
         self.device != before
     }
 
+    /// A finger is on a touch screen at `now`: it takes over from a gamepad as any device does,
+    /// and counts as the mouse, which it moves.
+    pub fn finger(&mut self, now: f64) {
+        if self.device == Device::KeyboardMouse || self.guessed || now - self.touched >= HANDOVER {
+            (self.device, self.touched, self.guessed) = (Device::KeyboardMouse, now, false);
+        }
+    }
+
     /// Takes in a headset's hand controllers at `now`: their kind and whether one is being
     /// touched (a button, a trigger, a stick pushed half way, a swing), or `None` while there
     /// are none (no headset, or the controllers are asleep). They take over as any device
@@ -149,6 +163,22 @@ mod tests {
 
     const XBOX: Device = Device::Gamepad(PadKind::Xbox);
     const PLAYSTATION: Device = Device::Gamepad(PadKind::PlayStation);
+
+    #[test]
+    fn a_finger_takes_over_from_a_gamepad_left_alone() {
+        let mut tracker = Tracker::default();
+        tracker.update(1.0, false, &[pad(PadKind::Xbox, true)]);
+        assert!(tracker.on_gamepad());
+        tracker.finger(1.2);
+        assert!(tracker.on_gamepad(), "still in the hands");
+        tracker.finger(1.0 + HANDOVER);
+        assert!(!tracker.on_gamepad());
+        // Touched again a moment later, it is played on again.
+        tracker.update(1.1 + HANDOVER, false, &[pad(PadKind::Xbox, true)]);
+        assert!(!tracker.on_gamepad());
+        tracker.update(1.0 + 2.0 * HANDOVER, false, &[pad(PadKind::Xbox, true)]);
+        assert!(tracker.on_gamepad());
+    }
 
     #[test]
     fn a_headsets_controllers_are_the_first_guess_and_hand_over_like_any_device() {

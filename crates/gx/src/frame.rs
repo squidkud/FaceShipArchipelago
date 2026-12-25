@@ -51,7 +51,8 @@ pub struct Blocks {
     pub native_lod: u32,
     pub native_x: u32,
     pub native_y: u32,
-    /// Samples a pixel of the render target.
+    /// Samples a pixel of the render target, in the low eight bits; above them the renderer's
+    /// own bits (see uber.wgsl's `samples`).
     pub samples: u32,
     /// A console pixel's width in framebuffer pixels across (an `f32`'s bits): 1, or less where
     /// the picture is wider than the console's and the framebuffer is stretched over it. Lines
@@ -79,6 +80,15 @@ pub struct Blocks {
     pub jitter: u32,
     pub view_x: u32,
     pub view_y: u32,
+    /// VR's immersive view: where this eye's words start in [`Frame::consts`] (the low 31 bits;
+    /// 0: none). Twelve words of a 3×4 matrix by rows, from the game's view to the eye's (in the
+    /// game's units), the first four projection parameters of the eye's own lens, then the
+    /// interface's panel: half its width and height and how far in front it is; then the eye's
+    /// near plane, in the game's units (0: the game's own); then more for the interface's panel
+    /// (`EYE_WORDS` in the renderer has them all). A draw with a
+    /// perspective projection is seen through them; with bit 31, a draw of the game's interface
+    /// is put on the panel; any other flat draw is left as it is.
+    pub eye: u32,
 }
 
 /// Layout of the "extra" block.
@@ -386,6 +396,10 @@ pub struct TextureUpload {
     /// The larger copy to show in its place once it is loaded. `rgba` is shown until then, and
     /// if it cannot be loaded.
     pub hd: Option<HdCopy>,
+    /// The key the HD pack knows the texture by (`sb4_hd::texture_key`), where that was worked
+    /// out: what the pack says the texture's surface is made of goes by it (see
+    /// `sb4_hd::materials`), whether or not the pack's copy is shown.
+    pub content: Option<u64>,
 }
 
 /// A larger copy of a texture, and where it is read from.
@@ -412,6 +426,35 @@ pub struct GeometryUpload {
     pub vertices: Vec<u8>,
     /// Indices into `vertices`.
     pub indices: Vec<u32>,
+}
+
+static VR_HEAD: std::sync::Mutex<Option<[f32; 4]>> = std::sync::Mutex::new(None);
+
+/// VR's full dive: the head's turn the game's camera is turned by now, kept with each frame the
+/// game finishes from now on, so the headset turns its pictures only by the head's turn since.
+pub fn set_vr_head(head: Option<[f32; 4]>) {
+    *VR_HEAD.lock().unwrap() = head;
+}
+
+pub(crate) fn vr_head() -> Option<[f32; 4]> {
+    *VR_HEAD.lock().unwrap()
+}
+
+/// VR's full dive, the window in third person: from the game's camera as full dive puts it (at
+/// Mario's eyes) to the game's own camera (3×4 by rows), and the game's own field of view up and
+/// down, in degrees.
+pub type VrThirdPerson = ([f32; 12], f32);
+
+static VR_THIRD: std::sync::Mutex<Option<VrThirdPerson>> = std::sync::Mutex::new(None);
+
+/// VR's full dive, the window in third person: the game's own camera now (see
+/// [`VrThirdPerson`]), kept with each frame the game finishes from now on.
+pub fn set_vr_third_person(third: Option<VrThirdPerson>) {
+    *VR_THIRD.lock().unwrap() = third;
+}
+
+pub(crate) fn vr_third_person() -> Option<VrThirdPerson> {
+    *VR_THIRD.lock().unwrap()
 }
 
 /// Everything the renderer needs for one frame, in submission order.
@@ -448,6 +491,12 @@ pub struct Frame {
     /// where the renderer hands them back (see [`crate::peek`]).
     pub peeks: Vec<crate::peek::Peek>,
     pub peek_answers: Option<std::sync::Arc<crate::peek::Answers>>,
+    /// VR's full dive: the head's turn the game's camera was turned by for this frame (see
+    /// [`set_vr_head`]), as a quaternion (x, y, z, w) in the seat's space.
+    pub vr_head: Option<[f32; 4]>,
+    /// VR's full dive, the window in third person: the game's own camera for this frame (see
+    /// [`set_vr_third_person`]).
+    pub vr_third_person: Option<VrThirdPerson>,
     /// Where the buffers go when the frame has been drawn, to be used for a later frame.
     pool: Option<std::sync::Arc<FramePool>>,
 }
@@ -476,6 +525,8 @@ impl Drop for Frame {
                 picture: 0,
                 due: None,
                 texture_pack: None,
+                vr_head: None,
+                vr_third_person: None,
                 pool: None,
             });
         }

@@ -75,6 +75,15 @@ impl Encoder {
             left[i] = l.round().clamp(-32768.0, 32767.0) as i16;
             right[i] = r.round().clamp(-32768.0, 32767.0) as i16;
         }
+        // With nothing coming in, what the chains hold dies away for ever, into numbers so small
+        // that some processors take a hundred times as long over each. Nobody hears them.
+        for chain in &mut self.chains {
+            for held in chain.x.iter_mut().chain(&mut chain.y).flatten().chain([&mut chain.held]) {
+                if held.abs() < 1e-20 {
+                    *held = 0.0;
+                }
+            }
+        }
     }
 }
 
@@ -121,6 +130,17 @@ mod tests {
             assert!(correlation(a, b).abs() < 0.03, "{hz} Hz: {}", correlation(a, b));
             assert!((rms(a) / rms(b) - 1.0).abs() < 0.01, "{hz} Hz");
         }
+    }
+
+    #[test]
+    fn after_a_while_of_silence_nothing_is_left_in_the_chains() {
+        let mut encoder = Encoder::default();
+        let sound = tone(700.0, 0x50, 9000.0);
+        encoder.encode(&mut sound.clone(), &mut sound.clone(), &sound, &sound);
+        for _ in 0..32_000 * 40 / 0x50 {
+            encoder.encode(&mut [0; 0x50], &mut [0; 0x50], &[0; 0x50], &[0; 0x50]);
+        }
+        assert!(encoder.chains.iter().all(|chain| chain.x.iter().chain(&chain.y).flatten().chain([&chain.held]).all(|held| *held == 0.0)));
     }
 
     #[test]

@@ -1,3 +1,8 @@
 *.spv binary
 # Shell scripts run on Linux as they are: never with Windows line ends.
 *.sh text eol=lf
+/android/gradlew text eol=lf
+*.bat text eol=crlf
+*.jar binary
+*.rar binary
+*.ttf binary

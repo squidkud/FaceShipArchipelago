@@ -212,8 +212,10 @@ pub struct Kit {
 }
 
 impl Kit {
-    pub fn pieces(&self) -> [&Option<Image>; 25] {
+    pub fn pieces(&self) -> [&Option<Image>; 27] {
         [
+            &self.ship,
+            &self.square,
             &self.button,
             &self.panel,
             &self.pointer,
@@ -243,7 +245,7 @@ impl Kit {
     }
 
     pub fn count(&self) -> usize {
-        self.pieces().iter().filter(|p| p.is_some()).count() + self.square.is_some() as usize
+        self.pieces().iter().filter(|p| p.is_some()).count()
     }
 }
 
@@ -1294,11 +1296,21 @@ pub fn load(game: &GameDir, overrides: &ThemeOverrides) -> ThemeAssets {
     load_with_music(game, overrides, "")
 }
 
-/// [`load`], starting with the music stream `track` (a path under `files/`) when it can be
-/// read. An override in the theme file still wins.
+/// Every font as the game has it, to choose from: with the HD texture pack's copies of them all
+/// (each language has its own of each) some 300 MB of pictures were read, three fonts' of which
+/// are used.
+fn plain_fonts(game: &GameDir) -> Vec<FontEntry> {
+    crate::formats::hd::with_pack(None, || find_fonts(game))
+}
+
+/// The font chosen, with the HD texture pack's copy of it if one is in use.
+fn in_use(game: &GameDir, chosen: &FontEntry) -> BitmapFont {
+    load_font(game, &chosen.reference).unwrap_or_else(|| chosen.font.clone())
+}
+
 /// The fonts the launcher letters with: its text, its titles, and the game's button pictures.
 fn load_fonts(game: &GameDir, overrides: &ThemeOverrides, assets: &mut ThemeAssets) {
-    let fonts = find_fonts(game);
+    let fonts = plain_fonts(game);
     assets.number_font = fonts.iter().find(|f| f.font.name.to_ascii_lowercase().contains("numberfont")).map(|f| f.font.clone());
     assets.hud_star = load_image(game, "LayoutData/StarCounter.arc:timg/ImIconStar.tpl");
     assets.hud_cross = load_image(game, "LayoutData/StarCounter.arc:timg/ImIconX.tpl");
@@ -1307,7 +1319,7 @@ fn load_fonts(game: &GameDir, overrides: &ThemeOverrides, assets: &mut ThemeAsse
         .find(|f| f.font.name.to_ascii_lowercase().contains("picture"))
         .map(|f| {
             assets.notes.push(format!("Button pictures: {}", f.reference));
-            f.font.clone()
+            in_use(game, f)
         });
     let body = overrides.body_font.as_deref().and_then(|r| {
         load_font(game, r).map(|font| FontEntry {
@@ -1315,14 +1327,15 @@ fn load_fonts(game: &GameDir, overrides: &ThemeOverrides, assets: &mut ThemeAsse
             font,
         })
     });
-    let body = body.or_else(|| pick_font(&fonts, false).cloned());
+    let picked = |title: bool| pick_font(&fonts, title).map(|f| FontEntry { reference: f.reference.clone(), font: in_use(game, f) });
+    let body = body.or_else(|| picked(false));
     let title = overrides.title_font.as_deref().and_then(|r| {
         load_font(game, r).map(|font| FontEntry {
             reference: r.to_string(),
             font,
         })
     });
-    let title = title.or_else(|| pick_font(&fonts, true).cloned());
+    let title = title.or_else(|| picked(true));
     match &body {
         Some(f) => assets.notes.push(format!("Text font: {}", f.reference)),
         None => assets.notes.push(format!(
@@ -1340,10 +1353,10 @@ fn load_fonts(game: &GameDir, overrides: &ThemeOverrides, assets: &mut ThemeAsse
 /// The two fonts the button prompts are built from (see [`crate::prompts`]): the game's
 /// picture font, and the font its text is lettered with.
 pub fn prompt_fonts(game: &GameDir) -> Option<(BitmapFont, BitmapFont)> {
-    let fonts = find_fonts(game);
+    let fonts = plain_fonts(game);
     let pictures = fonts.iter().find(|f| f.font.name.to_ascii_lowercase().contains("picture"))?;
     let text = pick_font(&fonts, false)?;
-    Some((pictures.font.clone(), text.font.clone()))
+    Some((in_use(game, pictures), in_use(game, text)))
 }
 
 /// Writes every button prompt picture as one sheet (see [`crate::prompts::sheet`]) under the
@@ -1532,7 +1545,7 @@ pub fn load_with_music(game: &GameDir, overrides: &ThemeOverrides, track: &str) 
     assets.notes.push(format!(
         "Interface pieces found: {} of {}",
         assets.kit.count(),
-        assets.kit.pieces().len() + 1
+        assets.kit.pieces().len()
     ));
     assets.game_title = find_game_title(game);
     assets.tracks = crate::jukebox::find_tracks(game);

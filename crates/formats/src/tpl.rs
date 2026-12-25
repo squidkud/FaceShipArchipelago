@@ -142,6 +142,29 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_file_with_hostile_numbers_in_it_is_read_without_a_huge_allocation_or_a_stop() {
+        use crate::{bti, encode::{bti_build, model_build}};
+        let px = checker(8, 8, [1, 2, 3, 255], [4, 5, 6, 255]);
+        let spec = || TextureSpec { name: "a", width: 8, height: 8, format: gxtex::RGBA8, rgba: &px };
+        let started = std::time::Instant::now();
+        for file in [tpl_build(&[spec()]), bti_build(&spec()), model_build(&[spec()])] {
+            // Every number of the first 0x100 bytes, one at a time, as the largest a file can hold,
+            // as nothing, and as a size that a picture's side cannot be.
+            for at in (0..file.len().min(0x100)).step_by(2) {
+                for value in [0xFFFF_FFFFu32, 0x8000_0000, 0xFFFF_0000, 0x0001_0001, 0] {
+                    let mut bad = file.clone();
+                    let n = 4.min(bad.len() - at);
+                    bad[at..at + n].copy_from_slice(&value.to_be_bytes()[..n]);
+                    let _ = decode(&bad, "x");
+                    let _ = bti::decode(&bad, "x");
+                    let _ = bti::decode_model_textures(&bad, "x");
+                }
+            }
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+    }
+
+    #[test]
     fn broken_files_give_no_pictures() {
         assert!(decode(&[], "x").is_empty());
         assert!(decode(&[0; 64], "x").is_empty());

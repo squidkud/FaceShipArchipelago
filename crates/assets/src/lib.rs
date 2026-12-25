@@ -2,6 +2,7 @@
 //!
 //! Every reader is bounds-checked and returns `None` (or nothing) on data it does not
 //! understand; none of them panics on a malformed file.
+#![forbid(unsafe_code)]
 
 pub mod archive;
 #[cfg(any(test, feature = "encode"))]

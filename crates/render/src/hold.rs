@@ -30,6 +30,9 @@ pub struct Hold {
     /// In a headset: whether the player is looking at the game. `None` on a monitor.
     pub headset: Option<bool>,
     pub in_background: InBackground,
+    /// The app is off the screen on a system that may end it there without a word (Android):
+    /// nothing of it can be seen or heard, whatever the player chose for the background.
+    pub suspended: bool,
     /// The run never holds still: its pictures are being written out, or its window was opened
     /// in the background on purpose (development aids).
     exempt: bool,
@@ -38,7 +41,7 @@ pub struct Hold {
 
 impl Hold {
     pub fn new(in_background: InBackground, exempt: bool) -> Hold {
-        Hold { menu: false, focused: true, headset: None, in_background, exempt, asked: Held::default() }
+        Hold { menu: false, focused: true, headset: None, in_background, suspended: false, exempt, asked: Held::default() }
     }
 
     /// What the game should be doing now.
@@ -47,8 +50,14 @@ impl Hold {
             return Held::default();
         }
         let away = !self.headset.unwrap_or(self.focused);
-        let still = self.menu || (away && self.in_background == InBackground::Pause);
+        let still = self.menu || self.suspended || (away && self.in_background == InBackground::Pause);
         Held { still, hushed: still || (away && self.in_background == InBackground::Mute) }
+    }
+
+    /// The game goes on, whatever was asked of it last: what is wanted is asked again.
+    #[cfg(target_os = "android")]
+    pub fn forget(&mut self) {
+        self.asked = Held::default();
     }
 
     /// What to ask of the game now, if it differs from what was last asked.
@@ -167,6 +176,17 @@ mod tests {
     const RUNS: Held = Held { still: false, hushed: false };
     const STILL: Held = Held { still: true, hushed: true };
     const MUTED: Held = Held { still: false, hushed: true };
+
+    #[test]
+    fn an_app_off_the_screen_holds_still_whatever_the_background_setting() {
+        for setting in InBackground::ALL {
+            let mut hold = Hold::new(setting, false);
+            hold.suspended = true;
+            assert_eq!(hold.settle(), Some(STILL), "{setting:?}");
+            hold.suspended = false;
+            assert_eq!(hold.settle(), Some(RUNS), "{setting:?}");
+        }
+    }
 
     #[test]
     fn the_menu_holds_the_game_still_and_silent_whatever_the_background_setting() {

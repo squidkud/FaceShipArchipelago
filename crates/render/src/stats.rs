@@ -56,6 +56,10 @@ struct Row {
     /// The graphics card's time in the upscaler (its copies and the kit's passes), with one on
     /// and `SB4_UPSCALE_TIMER` set.
     upscale_us: Option<u32>,
+    /// When the graphics card was done with the picture, by its own clock: how evenly pictures come
+    /// off it, which the times the drawing thread took do not show (a picture waits on the card for
+    /// the one before).
+    gpu_end_us: Option<u64>,
     game_frame: u64,
     /// 0 drawn as the game made it, 1 blended between game frames.
     blended: bool,
@@ -114,6 +118,8 @@ pub struct FrameLog {
     start_us: u64,
     rows: Vec<Row>,
     arrivals: Vec<Arrival>,
+    /// When the presenter handed pictures to the screen, in this log's time.
+    presented: Vec<u64>,
     samples: Vec<Sample>,
     next_sample: Instant,
     last_cpu: Option<(Duration, Instant)>,
@@ -143,6 +149,7 @@ impl FrameLog {
             start_us,
             rows: Vec::with_capacity(1 << 20),
             arrivals: Vec::with_capacity(1 << 16),
+            presented: Vec::new(),
             samples: Vec::new(),
             next_sample: start,
             last_cpu: None,
@@ -173,6 +180,14 @@ impl FrameLog {
         self.arrivals.push(Arrival { at_us, received_us, due_us, game_frame, pair_us: us(pair), uploads, upload_bytes, draws });
     }
 
+    /// Pictures were handed to the screen at `times` by the presenter (see [`crate::presenter`]).
+    pub fn presented(&mut self, times: &[Instant]) {
+        for &time in times {
+            let at = self.at(time);
+            self.presented.push(at);
+        }
+    }
+
     /// A frame was drawn from `start` to now. Returns its row, for its GPU time to be filled in.
     #[allow(clippy::too_many_arguments)]
     pub fn drawn(&mut self, start: Instant, wait: Duration, present: Duration, game_frame: u64, blended: bool, shown: bool) -> usize {
@@ -190,6 +205,7 @@ impl FrameLog {
             gpu_us: None,
             image_wait_us: None,
             upscale_us: None,
+            gpu_end_us: None,
             game_frame,
             blended,
             t: self.t.take(),
@@ -199,8 +215,9 @@ impl FrameLog {
         self.rows.len() - 1
     }
 
-    pub fn gpu_time(&mut self, row: usize, gpu_us: u32, image_wait_us: u32) {
+    pub fn gpu_time(&mut self, row: usize, gpu_us: u32, image_wait_us: u32, gpu_end_us: u64) {
         if let Some(r) = self.rows.get_mut(row) {
+            r.gpu_end_us = Some(gpu_end_us);
             r.gpu_us = Some(gpu_us);
             r.image_wait_us = Some(image_wait_us);
         }
@@ -243,13 +260,13 @@ impl FrameLog {
         let mut f = std::io::BufWriter::new(std::fs::File::create(&self.path)?);
         writeln!(
             f,
-            "start_us,end_us,cpu_us,wait_us,present_us,blend_us,gpu_us,game_frame,blended,shown,draws,pipelines_made,pipeline_us,samplers_made,uploads,upload_bytes,hd_uploads,hd_bytes,recreate_us,t,upscale_us,upscale_cpu_us,resolves,resolves_again,image_wait_us"
+            "start_us,end_us,cpu_us,wait_us,present_us,blend_us,gpu_us,game_frame,blended,shown,draws,pipelines_made,pipeline_us,samplers_made,uploads,upload_bytes,hd_uploads,hd_bytes,recreate_us,t,upscale_us,upscale_cpu_us,resolves,resolves_again,image_wait_us,gpu_end_us"
         )?;
         for r in &self.rows {
             let c = &r.counters;
             writeln!(
                 f,
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 r.start_us,
                 r.end_us,
                 r.cpu_us,
@@ -274,7 +291,8 @@ impl FrameLog {
                 c.upscale_cpu_us,
                 c.resolves,
                 c.resolves_again,
-                r.image_wait_us.map_or(String::new(), |w| w.to_string())
+                r.image_wait_us.map_or(String::new(), |w| w.to_string()),
+                r.gpu_end_us.map_or(String::new(), |t| t.to_string())
             )?;
         }
         f.flush()?;
@@ -285,6 +303,14 @@ impl FrameLog {
             writeln!(g, "{},{},{},{},{},{},{},{}", a.at_us, a.received_us, due, a.game_frame, a.pair_us, a.uploads, a.upload_bytes, a.draws)?;
         }
         g.flush()?;
+        if !self.presented.is_empty() {
+            let mut p = open(".shown.csv")?;
+            writeln!(p, "at_us")?;
+            for at in &self.presented {
+                writeln!(p, "{at}")?;
+            }
+            p.flush()?;
+        }
         let mut s = open(".samples.csv")?;
         writeln!(
             s,
@@ -374,7 +400,15 @@ fn process_usage() -> (u64, u64, Option<Duration>) {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// The process's resident memory, the part of it that is its own (with what of that is swapped
+/// out), and its CPU time (user and system) so far; 0 for what the kernel does not say.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_usage() -> (u64, u64, Option<Duration>) {
+    let (private, resident, cpu) = sb4_perf::system::process_usage();
+    (resident.unwrap_or(0), private.unwrap_or(0), cpu)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux", target_os = "android")))]
 fn process_usage() -> (u64, u64, Option<Duration>) {
     (0, 0, None)
 }

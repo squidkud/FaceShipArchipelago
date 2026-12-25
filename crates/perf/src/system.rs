@@ -47,7 +47,7 @@ pub fn name_render_thread() {
     unsafe {
         libc::pthread_setname_np(c"render".as_ptr());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(id) = linux::this_thread() {
         linux::RENDER_THREAD.store(id, std::sync::atomic::Ordering::Relaxed);
     }
@@ -60,9 +60,31 @@ pub fn start_sampler() {
     windows::start();
     #[cfg(target_os = "macos")]
     mac::start();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     linux::start();
 }
+
+/// Linux: the memory of the process that is its own and all it has resident, in bytes, and its
+/// processor time (user and system) so far; none for what the kernel does not say.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn process_usage() -> (Option<u64>, Option<u64>, Option<std::time::Duration>) {
+    let (private, resident) = linux::own_memory(&mut String::new());
+    (private, resident, linux::processor_time())
+}
+
+/// Linux: the memory programs can still have without the system swapping, in bytes.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn available_memory() -> Option<u64> {
+    linux::memory_available()
+}
+
+/// Linux: how long ago the process was created.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn since_process_start() -> Option<std::time::Duration> {
+    linux::since_start_of("self")
+}
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+pub(crate) use linux::since_start_of;
 
 /// The sampler on macOS. The system counts a process's processor time and its threads' without
 /// a graphics card's share of it, which it keeps no per-process figure of: the graphics card's
@@ -339,17 +361,35 @@ mod mac {
 /// `/proc/self/fdinfo`, as `amdgpu`, `i915` and other kernel drivers count it), the busiest
 /// engine's. NVIDIA's own driver says nothing there, and Intel's `xe` counts cycles instead,
 /// which are not read.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
     use super::{LATEST, Snapshot};
     use std::collections::HashMap;
-    use std::sync::Once;
+    use std::io::Read;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Once, OnceLock};
     use std::time::{Duration, Instant};
 
     pub static RENDER_THREAD: AtomicU32 = AtomicU32::new(0);
-    /// Clock ticks a second, as `/proc` counts processor time (`USER_HZ`, 100 on Linux).
-    const TICKS: f64 = 100.0;
+
+    /// Clock ticks a second, as `/proc` counts processor time (`USER_HZ`: 100 on every processor
+    /// the game runs on, but for the system to say).
+    fn ticks_a_second() -> f64 {
+        static TICKS: OnceLock<f64> = OnceLock::new();
+        // SAFETY: it only answers; -1 where it does not know.
+        *TICKS.get_or_init(|| match unsafe { libc::sysconf(libc::_SC_CLK_TCK) } {
+            ticks @ 1.. => ticks as f64,
+            _ => 100.0,
+        })
+    }
+
+    /// The text of the file at `path`, read into `text`, whose room is used again.
+    fn read<'a>(path: impl AsRef<Path>, text: &'a mut String) -> Option<&'a str> {
+        text.clear();
+        std::fs::File::open(path).ok()?.read_to_string(text).ok()?;
+        Some(text)
+    }
 
     pub fn start() {
         static ONCE: Once = Once::new();
@@ -363,12 +403,39 @@ mod linux {
         std::fs::read_link("/proc/thread-self").ok()?.file_name()?.to_str()?.parse().ok()
     }
 
+    /// The number in field `n` of a `stat` file, counted from 1 as proc(5) does. The name, the
+    /// second, is in brackets and may hold anything: fields are counted from after it.
+    fn stat_field(text: &str, n: usize) -> Option<u64> {
+        text.rsplit_once(')')?.1.split_ascii_whitespace().nth(n.checked_sub(3)?)?.parse().ok()
+    }
+
     /// The processor time a `stat` file counts (user and system), in ticks.
     fn stat_ticks(text: &str) -> Option<u64> {
-        // The fields after the name, which is in brackets and may hold anything: the state is
-        // the third field, user and system time the fourteenth and fifteenth.
-        let fields: Vec<&str> = text.rsplit_once(')')?.1.split_whitespace().collect();
-        Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
+        Some(stat_field(text, 14)? + stat_field(text, 15)?)
+    }
+
+    /// How long ago the process `pid` ("self": this one) was created. The kernel counts that
+    /// from its own start, the time asleep with it.
+    pub fn since_start_of(pid: &str) -> Option<Duration> {
+        let mut text = String::new();
+        let created = stat_field(read(format!("/proc/{pid}/stat"), &mut text)?, 22)? as f64 / ticks_a_second();
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: the call fills in the structure.
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+            return None;
+        }
+        Duration::try_from_secs_f64(now.tv_sec as f64 + now.tv_nsec as f64 / 1e9 - created).ok()
+    }
+
+    /// The process's processor time (user and system) so far.
+    pub fn processor_time() -> Option<Duration> {
+        // SAFETY: the structure is plain data, filled in by the call.
+        let usage = unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            (libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0).then_some(usage)
+        }?;
+        let time = |t: libc::timeval| Duration::new(t.tv_sec.max(0) as u64, t.tv_usec.max(0) as u32 * 1000);
+        Some(time(usage.ru_utime) + time(usage.ru_stime))
     }
 
     /// Per-thread processor time.
@@ -381,12 +448,12 @@ mod linux {
         /// The thread that used the most processor time since the last call, as a share of one
         /// processor over `wall` seconds, and its name (as it is now: a thread names itself once
         /// it runs).
-        fn busiest(&mut self, wall: f64) -> Option<(f32, String)> {
-            let mut seen = HashMap::new();
+        fn busiest(&mut self, wall: f64, text: &mut String) -> Option<(f32, String)> {
+            let mut seen = HashMap::with_capacity(self.known.len());
             let mut best: Option<(u64, u32)> = None;
             for entry in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
                 let Some(id) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
-                let Some(ticks) = std::fs::read_to_string(entry.path().join("stat")).ok().as_deref().and_then(stat_ticks) else { continue };
+                let Some(ticks) = read(entry.path().join("stat"), text).and_then(stat_ticks) else { continue };
                 if let Some(before) = self.known.get(&id) {
                     let used = ticks.saturating_sub(*before);
                     if best.is_none_or(|(most, _)| used > most) {
@@ -399,9 +466,9 @@ mod linux {
             let (used, id) = best?;
             let name = match id == RENDER_THREAD.load(Ordering::Relaxed) {
                 true => "render".into(),
-                false => std::fs::read_to_string(format!("/proc/self/task/{id}/comm")).map(|n| n.trim().to_string()).unwrap_or_else(|_| format!("thread {id}")),
+                false => read(format!("/proc/self/task/{id}/comm"), text).map_or_else(|| format!("thread {id}"), |name| name.trim().to_string()),
             };
-            Some(((used as f64 / TICKS / wall.max(1e-3) * 100.0).clamp(0.0, 100.0) as f32, name))
+            Some(((used as f64 / ticks_a_second() / wall.max(1e-3) * 100.0).clamp(0.0, 100.0) as f32, name))
         }
     }
 
@@ -411,26 +478,39 @@ mod linux {
         Some(line[key.len()..].trim().trim_end_matches("kB").trim().parse::<u64>().ok()? * 1024)
     }
 
-    fn memory() -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    /// The process's memory that is its own (what of it is swapped out too), and all it has
+    /// resident.
+    pub fn own_memory(text: &mut String) -> (Option<u64>, Option<u64>) {
+        let Some(status) = read("/proc/self/status", text) else { return (None, None) };
         // (A kernel older than 4.5 does not say: nor does WSL 1's.)
-        let private = kib(&status, "RssAnon:").map(|anon| anon + kib(&status, "VmSwap:").unwrap_or(0));
-        let total = kib(&info, "MemTotal:");
+        let private = kib(status, "RssAnon:").map(|anon| anon + kib(status, "VmSwap:").unwrap_or(0));
+        (private, kib(status, "VmRSS:"))
+    }
+
+    pub fn memory_available() -> Option<u64> {
+        kib(read("/proc/meminfo", &mut String::new())?, "MemAvailable:")
+    }
+
+    /// The process's memory (see [`own_memory`]), then the system's in use and all it has.
+    fn memory(text: &mut String) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+        let (private, resident) = own_memory(text);
+        let info = read("/proc/meminfo", text).unwrap_or_default();
+        let total = kib(info, "MemTotal:");
         // What could be had without swapping, as the kernel reckons it; before 3.14, the free
         // memory and the caches it can drop.
-        let available = kib(&info, "MemAvailable:").or_else(|| Some(kib(&info, "MemFree:")? + kib(&info, "Buffers:").unwrap_or(0) + kib(&info, "Cached:").unwrap_or(0)));
-        (private, kib(&status, "VmRSS:"), total.zip(available).map(|(t, a)| t.saturating_sub(a)), total)
+        let available = kib(info, "MemAvailable:").or_else(|| Some(kib(info, "MemFree:")? + kib(info, "Buffers:").unwrap_or(0) + kib(info, "Cached:").unwrap_or(0)));
+        (private, resident, total.zip(available).map(|(t, a)| t.saturating_sub(a)), total)
     }
 
     /// The time each of the graphics card's engines has spent on this process, in
     /// nanoseconds, as its driver says in the process's open files' `fdinfo`, divided by how
-    /// many of that engine it has.
-    fn gpu_times() -> HashMap<String, f64> {
+    /// many of that engine it has. Only the graphics cards' files are read, told by where they
+    /// lead: the game has many others open, and the kernel writes each one's text anew.
+    fn gpu_times(text: &mut String) -> HashMap<String, f64> {
         let mut clients: HashMap<(String, String), (f64, f64)> = HashMap::new();
-        let Ok(files) = std::fs::read_dir("/proc/self/fdinfo") else { return HashMap::new() };
-        for file in files.flatten() {
-            let Ok(text) = std::fs::read_to_string(file.path()) else { continue };
+        let Ok(files) = std::fs::read_dir("/proc/self/fd") else { return HashMap::new() };
+        for file in files.flatten().filter(|file| std::fs::read_link(file.path()).is_ok_and(|to| to.starts_with("/dev/dri"))) {
+            let Some(text) = read(Path::new("/proc/self/fdinfo").join(file.file_name()), text) else { continue };
             let Some(client) = text.lines().find_map(|l| l.strip_prefix("drm-client-id:")).map(|c| c.trim().to_string()) else { continue };
             for line in text.lines() {
                 if let Some(rest) = line.strip_prefix("drm-engine-capacity-") {
@@ -457,6 +537,7 @@ mod linux {
         let processors = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
         let mut threads = Threads { known: HashMap::new() };
         let mut last: Option<(Instant, u64, HashMap<String, f64>)> = None;
+        let mut text = String::new();
         loop {
             if crate::mode() != crate::DEV {
                 // Counters measure since the last reading, so start afresh when the overlay comes back.
@@ -466,23 +547,23 @@ mod linux {
                 continue;
             }
             let now = Instant::now();
-            let cpu = std::fs::read_to_string("/proc/self/stat").ok().as_deref().and_then(stat_ticks);
-            let gpu = gpu_times();
+            let cpu = read("/proc/self/stat", &mut text).and_then(stat_ticks);
+            let gpu = gpu_times(&mut text);
             let mut snapshot = Snapshot::default();
             match (&last, cpu) {
                 (Some((then, before, gpu_before)), Some(total)) => {
                     let wall = now.duration_since(*then).as_secs_f64();
-                    snapshot.process_cpu = Some((total.saturating_sub(*before) as f64 / TICKS / wall.max(1e-3) * 100.0 / processors).clamp(0.0, 100.0) as f32);
-                    snapshot.busiest_thread = threads.busiest(wall);
+                    snapshot.process_cpu = Some((total.saturating_sub(*before) as f64 / ticks_a_second() / wall.max(1e-3) * 100.0 / processors).clamp(0.0, 100.0) as f32);
+                    snapshot.busiest_thread = threads.busiest(wall, &mut text);
                     let busiest = gpu.iter().filter_map(|(engine, ns)| Some(ns - gpu_before.get(engine)?)).fold(None, |most: Option<f64>, ns| Some(most.map_or(ns, |m| m.max(ns))));
                     snapshot.gpu_usage = busiest.map(|ns| (ns / (wall * 1e9) * 100.0).clamp(0.0, 100.0) as f32);
                 }
                 _ => {
-                    threads.busiest(1.0);
+                    threads.busiest(1.0, &mut text);
                 }
             }
             last = cpu.map(|t| (now, t, gpu));
-            (snapshot.process_private, snapshot.process_working_set, snapshot.system_used, snapshot.system_total) = memory();
+            (snapshot.process_private, snapshot.process_working_set, snapshot.system_used, snapshot.system_total) = memory(&mut text);
             *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -496,6 +577,7 @@ mod linux {
         fn a_threads_time_is_read_past_a_name_with_brackets_and_spaces() {
             let stat = "1234 (a (b) c) R 1 2 3 4 5 6 7 8 9 10 250 50 0 0 20 0 1 0";
             assert_eq!(stat_ticks(stat), Some(300));
+            assert_eq!((stat_field(stat, 4), stat_field(stat, 2), stat_field(stat, 99)), (Some(1), None, None));
         }
 
         #[test]
@@ -730,6 +812,7 @@ mod windows {
         let mut threads = Threads { pid: unsafe { GetCurrentProcessId() }, known: HashMap::new() };
         let mut gpu: Option<GpuCounter> = None;
         let mut gpu_opened = Instant::now();
+        let mut gpu_usage: Option<f32> = None;
         let mut last: Option<(Instant, u64)> = None;
         loop {
             if crate::mode() != crate::DEV {
@@ -737,6 +820,7 @@ mod windows {
                 last = None;
                 threads.known.clear();
                 gpu = None;
+                gpu_usage = None;
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
@@ -754,11 +838,19 @@ mod windows {
             last = cpu_ticks.map(|t| (now, t));
             (snapshot.process_private, snapshot.process_working_set, snapshot.system_used, snapshot.system_total) = memory();
             // Engines of a process appear when it first uses them, so look for new ones now and then.
+            // (A counter is a rate between two collections: read in the turn it was opened, the
+            // moment since its first is no measure. The reading before stands for that turn.)
             if gpu.is_none() || gpu_opened.elapsed() > Duration::from_secs(30) {
                 gpu = GpuCounter::open();
                 gpu_opened = Instant::now();
+                // (None to open again: no reading of a counter gone.)
+                if gpu.is_none() {
+                    gpu_usage = None;
+                }
+            } else {
+                gpu_usage = gpu.as_mut().and_then(GpuCounter::read);
             }
-            snapshot.gpu_usage = gpu.as_mut().and_then(GpuCounter::read);
+            snapshot.gpu_usage = gpu_usage;
             *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
             std::thread::sleep(Duration::from_millis(500));
         }

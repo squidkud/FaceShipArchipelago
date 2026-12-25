@@ -23,7 +23,7 @@ use egui::{
 };
 
 /// Which lettering to use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Face {
     /// Running text and controls.
     Body,
@@ -372,7 +372,16 @@ pub struct Theme {
     drawn: RefCell<Vec<Drawn>>,
     /// The language the words are drawn in (see [`crate::words`]).
     words: crate::words::Words,
+    /// Texts broken into lines, by their lettering, size and room (the two as their bits): a
+    /// page's notes are drawn every frame, and breaking them measures each line word by word.
+    wrapped: RefCell<Wrapped>,
 }
+
+type Wrapped = HashMap<(Face, u32, u32), HashMap<String, Vec<String>>>;
+
+/// How many texts broken into lines are kept: more than any page has. (Those whose words change,
+/// a download's progress, are not kept for ever.)
+const KEPT_WRAPPED: usize = 1024;
 
 /// How a piece of text failed to get the room it needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -894,6 +903,7 @@ impl Theme {
             cuts: RefCell::new(Vec::new()),
             drawn: RefCell::new(Vec::new()),
             words: Default::default(),
+            wrapped: Default::default(),
         })
     }
 
@@ -948,9 +958,17 @@ impl Theme {
         }
     }
 
+    /// The words in the language the look is drawn in.
+    pub fn words(&self) -> &crate::words::Words {
+        &self.words
+    }
+
     /// The language the look's own words are drawn in from now on: the launcher's follows the
     /// setting as it changes, the game's menu the language the game started in.
     pub fn set_language(&self, language: sb4_settings::Language) {
+        if self.words.language() != language {
+            self.wrapped.borrow_mut().clear();
+        }
         self.words.set(language);
     }
 
@@ -1155,6 +1173,25 @@ impl Theme {
     /// the word alone is wider (a path, after one of its slashes where one fits). Each line
     /// break in `text` starts a new line, and its leading spaces indent every line it makes.
     pub fn wrap(&self, face: Face, text: &str, size: f32, width: f32) -> Vec<String> {
+        let room = (face, size.to_bits(), width.to_bits());
+        let kept = self.wrapped.borrow().get(&room).and_then(|texts| texts.get(text)).cloned();
+        let lines = kept.unwrap_or_else(|| {
+            let lines = self.wrap_anew(face, text, size, width);
+            let mut wrapped = self.wrapped.borrow_mut();
+            if wrapped.values().map(HashMap::len).sum::<usize>() >= KEPT_WRAPPED {
+                wrapped.clear();
+            }
+            wrapped.entry(room).or_default().insert(text.to_string(), lines.clone());
+            lines
+        });
+        // Drawn line by line, they are not said a second time.
+        for line in &lines {
+            self.words.keep(line);
+        }
+        lines
+    }
+
+    fn wrap_anew(&self, face: Face, text: &str, size: f32, width: f32) -> Vec<String> {
         let said = self.say(text);
         let mut lines = Vec::new();
         for paragraph in said.split('\n') {
@@ -1197,10 +1234,6 @@ impl Theme {
                 }
             }
             lines.push(format!("{indent}{line}"));
-        }
-        // Drawn line by line, they are not said a second time.
-        for line in &lines {
-            self.words.keep(line);
         }
         lines
     }
@@ -1895,8 +1928,11 @@ impl Theme {
 
     /// Replaces the system pointer with the game's pointing hand (closed while the mouse button
     /// is held). Call last in the frame. Leaves the system pointer alone while egui shows a
-    /// resize arrow (at the window's edges).
+    /// resize arrow (at the window's edges). On a phone there is none: it would be under the finger.
     pub fn paint_pointer(&self, ctx: &egui::Context, scale: f32) {
+        if super::phone() {
+            return;
+        }
         let Some(pos) = ctx.pointer_latest_pos() else {
             return;
         };

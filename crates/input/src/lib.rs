@@ -3,6 +3,7 @@
 //!
 //! The window reports keys, mouse buttons, the cursor and focus as they happen; the game asks
 //! for a [`Remote`] whenever it reads its controller. Gamepads are read at that moment.
+#![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod device;
 pub mod kpad;
@@ -10,8 +11,21 @@ pub mod motion;
 #[cfg(all(any(windows, target_os = "macos"), not(test)))]
 mod other;
 pub mod scancode;
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+mod injected;
+pub mod pad_speaker;
 mod sdl;
+/// The gamepads SDL reads (all of them on Linux, XInput's left out on Windows), for the launcher
+/// as for the game.
+#[cfg(not(target_os = "macos"))]
+pub use sdl::Sdl as SdlPads;
+/// XInput's gamepads, for the launcher on Windows (beside [`SdlPads`]), as for the game.
+#[cfg(all(windows, not(test)))]
+pub use xinput::Gamepads as XInputPads;
 pub mod tilt;
+pub mod touch;
+pub mod wiimote;
 #[cfg(all(windows, not(test)))]
 mod xinput;
 
@@ -20,7 +34,7 @@ pub use motion::Motion;
 use motion::{Feel, Felt};
 use sb4_settings::{
     Action, CoStar, Device, GamepadBind, InputBind, InputSettings, Key, MouseButton, PadAxis, PadButton, PadKind,
-    PointerSource, PromptStyle, Prompts, VrPad,
+    PointerSource, PromptStyle, Prompts, TouchControls, VrPad,
 };
 use std::sync::Mutex;
 use std::time::Instant;
@@ -34,6 +48,9 @@ pub mod button {
     pub const TWO: u32 = 1 << 3;
     pub const PLUS: u32 = 1 << 4;
     pub const MINUS: u32 = 1 << 5;
+    /// A real remote's Home button. The game is never told of it (it has no Home Menu here):
+    /// it opens the PC port's own menu.
+    pub const HOME: u32 = 1 << 6;
     /// The D-pad, as seen holding the remote pointed at the screen.
     pub const UP: u32 = 1 << 7;
     pub const DOWN: u32 = 1 << 8;
@@ -59,6 +76,10 @@ pub struct Remote {
     /// How far a gamepad that feels which way is up is leant (rolled right, tipped forwards, in
     /// radians: [`motion::lean`]), while the settings let it tilt the remote.
     pub lean: Option<[f32; 2]>,
+    /// How a real Wii Remote in the player's hand moved since the last read ([`wiimote`]): the
+    /// records the game reads then carry that remote's own acceleration, so its shakes and
+    /// tilts are the player's, and `shake` and `lean` only add to them.
+    pub real: Option<wiimote::Real>,
 }
 
 /// How long one stick's press has to be held without the other before it counts on its own
@@ -100,6 +121,9 @@ pub struct Nav {
     pub accept: bool,
     pub back: bool,
     pub both_sticks: bool,
+    /// A gamepad's View (Select), while nothing is bound to it: opens and closes the settings
+    /// menu at once, where both sticks must be held.
+    pub menu: bool,
 }
 
 impl Nav {
@@ -113,6 +137,7 @@ impl Nav {
             accept: self.accept || other.accept,
             back: self.back || other.back,
             both_sticks: self.both_sticks || other.both_sticks,
+            menu: self.menu || other.menu,
         }
     }
 
@@ -409,11 +434,95 @@ const BUTTONS: [(Action, u32); 12] = [
 
 /// Buttons, stick and shake from the keyboard, mouse and gamepad through the bindings: an
 /// action counts by whichever of its bindings is pushed furthest.
+#[cfg(test)]
 fn map(settings: &InputSettings, desk: &Desk, pad: Option<&Pad>) -> Remote {
+    map_picking(settings, desk, pad, [false; 2])
+}
+
+/// What the buttons on a gamepad's back do while the player has bound them to nothing (a Steam
+/// Controller's L4, R4, L5 and R5, a DualSense Edge's): with the right thumb on the stick or
+/// the trackpad that points, the upper right one jumps and the lower right one spins, and on
+/// the left the upper one crouches and the lower one puts the camera behind Mario. The right
+/// trackpad, which points, is pressed in for A, as the Wii Remote's A is pressed where it
+/// points. Bound to an action or to fast-forward, a button does that alone, as the right
+/// stick's click stops putting the pointer in the middle once it is bound.
+pub const BACK_BUTTONS: [(PadButton, Action); 5] = [
+    (PadButton::RightPaddle1, Action::A),
+    (PadButton::RightPaddle2, Action::Shake),
+    (PadButton::LeftPaddle1, Action::Z),
+    (PadButton::LeftPaddle2, Action::C),
+    (PadButton::RightPad, Action::A),
+];
+
+/// Whether a button that is bound to nothing ([`BACK_BUTTONS`]) holds `action`.
+fn back_button_held(settings: &InputSettings, pad: &Pad, action: Action) -> bool {
+    BACK_BUTTONS.iter().any(|&(button, does)| does == action && pad.button(button) && unbound(settings, button))
+}
+
+/// Neither an action nor fast-forward has `button`.
+fn unbound(settings: &InputSettings, button: PadButton) -> bool {
+    let bind = GamepadBind::Button(button);
+    settings.gamepad.user_of(bind).is_none() && settings.fast_forward_button.0 != Some(bind)
+}
+
+/// Whether `button` is where [`BACK_BUTTONS`] has it on a pad of this kind, under a finger that
+/// rests beside it. SDL gives the same names to other buttons elsewhere: the rail's on a Joy-Con,
+/// which a hand holding it alone squeezes, and the two under the sticks on a DualSense Edge, which
+/// change its profile. Those do something once they are bound, and nothing until then.
+fn on_the_back(kind: PadKind, button: PadButton) -> bool {
+    match kind {
+        PadKind::Steam | PadKind::Xbox => true,
+        PadKind::PlayStation => matches!(button, PadButton::RightPaddle1 | PadButton::LeftPaddle1),
+        PadKind::Switch => false,
+    }
+}
+
+/// The mouse's left and right buttons.
+const LEFT_CLICK: Option<InputBind> = Some(InputBind::Mouse(MouseButton::Left));
+const RIGHT_CLICK: Option<InputBind> = Some(InputBind::Mouse(MouseButton::Right));
+
+/// While the game waits in one of its menus ([`set_menu_pick`]), the mouse's left button is A
+/// there and its right one B, whatever they are bound to in play, and nothing else.
+static MENU_PICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says whether the game waits in one of its menus (over a button, a save file, the title
+/// screen): the mouse's left button is A and its right one B while it does, and the prompts
+/// show it so.
+pub fn set_menu_pick(on: bool) {
+    MENU_PICK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the game waits for a pick in one of its menus ([`set_menu_pick`]).
+pub fn menu_pick() -> bool {
+    MENU_PICK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The prompts show the menus' buttons (the mouse's left one A, its right one B): while the game
+/// waits in a menu, and for a moment after, as what was on the screen goes (the title screen's
+/// "press A and B" fading out once they were pressed). See [`prompt_settings`].
+static MENU_PROMPTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says whether the prompts show the menus' buttons ([`MENU_PROMPTS`]).
+pub fn set_menu_prompts(on: bool) {
+    MENU_PROMPTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the prompts show the menus' buttons ([`set_menu_prompts`]).
+pub fn menu_prompts() -> bool {
+    MENU_PROMPTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`map`], and with `picking` ([`set_menu_pick`]) the mouse's left button A (the first) and its
+/// right one B (the second), and nothing else.
+fn map_picking(settings: &InputSettings, desk: &Desk, pad: Option<&Pad>, picking: [bool; 2]) -> Remote {
     let mouse = settings.co_star != CoStar::Mouse;
-    let key = |a: Action| settings.keyboard.both(a).into_iter().map(|b| keyboard_value(desk, b, mouse)).fold(0.0, f32::max);
+    let key = |a: Action| {
+        settings.keyboard.both(a).into_iter().filter(|&b| !(picking[0] && b == LEFT_CLICK || picking[1] && b == RIGHT_CLICK)).map(|b| keyboard_value(desk, b, mouse)).fold(0.0, f32::max)
+    };
     let padv = |a: Action| {
-        pad.map_or(0.0, |p| settings.gamepad.both(a).into_iter().map(|b| gamepad_value(p, b, settings)).fold(0.0, f32::max))
+        let back = pad.is_some_and(|p| back_button_held(settings, p, a));
+        let bound = pad.map_or(0.0, |p| settings.gamepad.both(a).into_iter().map(|b| gamepad_value(p, b, settings)).fold(0.0, f32::max));
+        if back { 1.0 } else { bound }
     };
 
     let mut remote = Remote::default();
@@ -422,6 +531,12 @@ fn map(settings: &InputSettings, desk: &Desk, pad: Option<&Pad>) -> Remote {
         if key(action) > 0.5 || padv(action) >= settings.trigger_threshold {
             remote.buttons |= bit;
         }
+    }
+    if picking[0] && keyboard_value(desk, LEFT_CLICK, mouse) > 0.5 {
+        remote.buttons |= button::A;
+    }
+    if picking[1] && keyboard_value(desk, RIGHT_CLICK, mouse) > 0.5 {
+        remote.buttons |= button::B;
     }
     remote.shake = key(Action::Shake) > 0.5 || padv(Action::Shake) >= settings.trigger_threshold;
     // The camera stick as the D-pad: pushed far enough, its dominant direction is the D-pad's.
@@ -468,6 +583,11 @@ const STICK_TAKES_POINTER: f32 = 0.5;
 /// down, left, right) as the right stick pushed all the way does, for a first player on the
 /// keyboard alone. None is bound by default; one the player binds is its action's instead.
 pub const POINTER_KEYS: [Key; 4] = [Key::KeyI, Key::KeyK, Key::KeyJ, Key::KeyL];
+/// A real Wii Remote left alone for this long (seconds) is no longer in the player's hand once
+/// something else is touched: its own movement stops counting, and the game is given a remote
+/// lying still again (see [`Host::with_real`]).
+const REAL_IN_HAND: f64 = 5.0;
+
 /// How long every gamepad must have been gone before the game is paused for it, in seconds:
 /// longer than one look at an empty slot takes to be repeated, so a pad that fails to answer
 /// once is not taken for one pulled out.
@@ -550,9 +670,61 @@ enum Pointing {
     Stick,
 }
 
+/// A finger on the picture: the pointer goes to it, and its tap is a press the game hears once
+/// its own pointer has got there. (A menu lights up what is pointed at and only then takes the
+/// press; both told at once, the press would go to what was pointed at before.)
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct OnPicture {
+    /// Where it is, or was last (`None` before the first).
+    at: Option<[f32; 2]>,
+    /// When it landed, and how often the game has read the remote since (or since the press).
+    landed: f64,
+    reads: u8,
+    /// The button its tap is, once it tapped; and when the game first heard it, if it has.
+    tap: Option<(u32, Option<f64>)>,
+}
+
+impl OnPicture {
+    /// How long the pointer is where the finger landed before a press in a menu, in seconds and
+    /// in the game's reads. (Star Bits fly to where the pointer is, lit up or not: one read.)
+    const FIRST: (f64, u8) = (0.05, 3);
+    /// How long a press is.
+    const LONG: (f64, u8) = (0.06, 3);
+
+    fn lands(&mut self, at: [f32; 2], now: f64) {
+        // (One that tapped a moment ago and was not heard yet still is.)
+        *self = OnPicture { at: Some(at), landed: now, reads: 0, tap: self.tap.filter(|(_, heard)| heard.is_none()) };
+    }
+
+    /// The game reads the remote at `now`: the button its tap holds.
+    fn read(&mut self, now: f64) -> u32 {
+        let reads = self.reads;
+        self.reads = reads.saturating_add(1);
+        let Some((button, heard)) = self.tap else { return 0 };
+        match heard {
+            None => {
+                let there = if button == button::A { reads >= Self::FIRST.1 && now - self.landed >= Self::FIRST.0 } else { reads > 0 };
+                if !there {
+                    return 0;
+                }
+                (self.tap, self.reads) = (Some((button, Some(now))), 1);
+                button
+            }
+            Some(from) if reads >= Self::LONG.1 && now - from >= Self::LONG.0 => {
+                self.tap = None;
+                0
+            }
+            Some(_) => button,
+        }
+    }
+}
+
 struct Host {
     settings: InputSettings,
     desk: Desk,
+    /// Whether the mouse's left and right buttons are the menus' A and B, each since it went down
+    /// last (see [`set_menu_pick`]).
+    picking: [bool; 2],
     /// Buttons pressed by [`tap`], for the next sample only.
     tapped: u32,
     /// A shake of the remote asked for by [`tap_shake`], for the next sample only.
@@ -560,6 +732,9 @@ struct Host {
     /// Buttons held by [`hold`] until it says otherwise.
     held: u32,
     focused: bool,
+    /// The player is in a running headset session that has the headset's focus ([`headset`]):
+    /// the gamepads count then whatever window is in front (the keyboard and mouse do not).
+    headset: bool,
     /// The picture's width over its height (see [`picture_shape`]).
     aspect: f32,
     /// Only scripted presses count (a scripted run that should not depend on the mouse).
@@ -586,6 +761,11 @@ struct Host {
     started: Instant,
     /// What the VR headset's controllers are doing, set by [`vr`].
     vr: Option<Remote>,
+    /// What the fingers on a touch screen's controls hold ([`touch_held`]), whether those are
+    /// shown, and the finger on the picture.
+    fingers: touch::Held,
+    fingers_shown: bool,
+    finger: OnPicture,
     second: Second,
     /// The game wants the remote's motor on.
     rumbling: bool,
@@ -599,6 +779,22 @@ struct Host {
     /// What the game was last given: where the remote pointed and the buttons held.
     last_given: (Option<[f32; 2]>, u32),
     last_sample: Option<Instant>,
+    /// The mouse or the gamepad moved the pointer at the last read.
+    pointer_moved: bool,
+    /// When the first player's real Wii Remote was last moved or used, on [`Host::now`]'s
+    /// clock (`None` while there is none); whether it is in the player's hand, and whether it
+    /// has the pointer.
+    real_used: Option<f64>,
+    real_in_hand: bool,
+    real_points: bool,
+    /// It was moved or used within [`REAL_IN_HAND`] of its last read.
+    real_recent: bool,
+    /// The real Wii Remotes, while the settings have them read ([`wiimote`]).
+    #[cfg(not(test))]
+    remotes: Option<wiimote::Remotes>,
+    /// The remotes a test holds, as they are read.
+    #[cfg(test)]
+    test_remotes: [Option<wiimote::Reading>; wiimote::REMOTES],
     #[cfg(not(test))]
     pads: Option<Pads>,
     /// The gamepads a test plugs in, and the time it sets.
@@ -613,10 +809,12 @@ impl Host {
         Self {
             settings: InputSettings::default(),
             desk: Desk::default(),
+            picking: [false; 2],
             tapped: 0,
             tapped_shake: false,
             held: 0,
             focused: true,
+            headset: false,
             aspect: POINTER_ASPECT,
             scripted_only: false,
             scripted_pointer: None,
@@ -630,6 +828,9 @@ impl Host {
             pad_gone: None,
             started: Instant::now(),
             vr: None,
+            fingers: touch::Held::default(),
+            fingers_shown: false,
+            finger: OnPicture::default(),
             second: Second::default(),
             rumbling: false,
             rumbling_second: false,
@@ -638,6 +839,15 @@ impl Host {
             pad_pointed: false,
             last_given: (None, 0),
             last_sample: None,
+            pointer_moved: false,
+            real_used: None,
+            real_in_hand: false,
+            real_points: false,
+            real_recent: false,
+            #[cfg(not(test))]
+            remotes: None,
+            #[cfg(test)]
+            test_remotes: [None; wiimote::REMOTES],
             #[cfg(not(test))]
             pads: None,
             #[cfg(test)]
@@ -722,6 +932,16 @@ impl Host {
                 self.tapped |= button::PLUS;
             }
         }
+        if take {
+            // (Another read is a menu's, which may be binding one of these.)
+            for c in &mut pads {
+                for (button, _) in BACK_BUTTONS {
+                    if !on_the_back(c.kind, button) && unbound(&self.settings, button) {
+                        c.pad.set_button(button, false);
+                    }
+                }
+            }
+        }
         pads.iter().map(|c| c.pad).reduce(|a, b| a.merge(&b))
     }
 
@@ -783,6 +1003,18 @@ impl Host {
     }
 
     /// Seconds since this host was made (a test sets the clock itself).
+    /// What the fingers on a touch screen hold, as the game reads it.
+    fn by_finger(&mut self) -> Remote {
+        let tap = self.finger.read(self.now());
+        Remote { buttons: self.fingers.buttons | tap, stick: self.fingers.stick, shake: self.fingers.shake, ..Remote::default() }
+    }
+
+    /// A finger on a touch screen, which takes over from a gamepad as another device does.
+    fn touched_by_finger(&mut self) {
+        let now = self.now();
+        self.tracker.finger(now);
+    }
+
     fn now(&self) -> f64 {
         #[cfg(test)]
         if let Some(now) = self.test_now {
@@ -791,10 +1023,123 @@ impl Host {
         self.started.elapsed().as_secs_f64()
     }
 
+    /// What real Wii Remote `slot` (0 the first player's) has done since it was last read, while
+    /// the settings have remotes read and there is one. The first call starts the reading, and
+    /// a call with the setting off ends it.
+    fn real(&mut self, slot: usize) -> Option<wiimote::Reading> {
+        #[cfg(not(test))]
+        {
+            self.remotes()?.take(slot)
+        }
+        #[cfg(test)]
+        {
+            self.test_remotes[slot].filter(|_| self.settings.wii_remote)
+        }
+    }
+
+    /// The real remotes' reader while the settings have them read, started if it is not yet and
+    /// told what the settings say; with the setting off, the reading ends.
+    #[cfg(not(test))]
+    fn remotes(&mut self) -> Option<&wiimote::Remotes> {
+        if !self.settings.wii_remote {
+            self.remotes = None;
+            return None;
+        }
+        let bar = match self.settings.sensor_bar {
+            sb4_settings::SensorBar::Above => wiimote::Bar::Above,
+            sb4_settings::SensorBar::Below => wiimote::Bar::Below,
+        };
+        let config = wiimote::Config { bar, sensitivity: self.settings.wii_remote_sensitivity, shape: self.aspect };
+        let remotes = self.remotes.get_or_insert_with(wiimote::Remotes::start);
+        remotes.configure(config, self.settings.co_star == CoStar::WiiRemote);
+        Some(remotes)
+    }
+
+    /// The buttons and the Nunchuk's stick real remote `slot` holds now, taking nothing from it:
+    /// for a menu of the PC port's own, which is polled between the game's reads.
+    fn real_held(&self, slot: usize) -> Option<(u32, Option<[f32; 2]>)> {
+        #[cfg(not(test))]
+        {
+            self.remotes.as_ref().filter(|_| self.settings.wii_remote)?.held(slot)
+        }
+        #[cfg(test)]
+        {
+            self.test_remotes[slot].filter(|_| self.settings.wii_remote).map(|real| (real.buttons, real.stick))
+        }
+    }
+
+    /// Adds what the first player's real Wii Remote does to `remote`, which is what the
+    /// keyboard, the mouse and the gamepads do: all of them count, so a key still does what it
+    /// is bound to with a remote in the hand.
+    ///
+    /// Its buttons are the game's own, and its Nunchuk's stick is the stick when it is pushed
+    /// further. With the automatic pointer setting it points from when it first sees the
+    /// sensor bar (off the screen when it sees none), until the mouse or the gamepad moves the
+    /// pointer while it sees none or lies unused. Its own movement is what the game is given
+    /// while it is in the player's hand: moved or used within [`REAL_IN_HAND`], or after
+    /// whatever else was touched last. One left lying while a gamepad is played is not: the
+    /// game is given a remote at rest again, and the stick tilts it for the Star Ball as before.
+    fn with_real(&mut self, remote: &mut Remote, real: wiimote::Reading) {
+        let used = self.now() - real.idle.as_secs_f64();
+        self.real_used = Some(used);
+        self.real_recent = real.idle.as_secs_f64() < REAL_IN_HAND;
+        let in_hand = self.real_recent || self.tracker.touched().is_none_or(|touched| used >= touched);
+        self.real_in_hand = in_hand;
+        remote.buttons |= real.buttons & !button::HOME;
+        if let Some(stick) = real.stick {
+            remote.stick = further(remote.stick, stick);
+        }
+        if self.settings.pointer_source != PointerSource::Auto {
+            self.real_points = false;
+        } else if real.pointer.is_some() && in_hand {
+            self.real_points = true;
+        } else if self.pointer_moved {
+            self.real_points = false;
+        }
+        if self.real_points {
+            remote.pointer = real.pointer;
+        }
+        if in_hand {
+            // (How it sees the sensor bar lie goes with its pointing: not with a mouse's.)
+            let horizon = real.real.horizon.filter(|_| self.real_points);
+            remote.real = Some(wiimote::Real { horizon, ..real.real });
+            remote.lean = None;
+        }
+    }
+
+    /// The first player's real Wii Remote is what is played on: it was moved or used after
+    /// whatever else was touched last, or within a moment before (so that a key pressed with
+    /// the remote in the other hand changes nothing).
+    fn real_leads(&self) -> bool {
+        self.real_used.is_some_and(|used| self.tracker.touched().is_none_or(|touched| used + device::HANDOVER >= touched))
+    }
+
+    /// What the mouse's left and right buttons are (with `menu`, A and B; else as bound) is settled
+    /// as each goes down: one held as a menu opens or closes is not a press of the other.
+    fn settle_picks(&mut self, menu: bool) {
+        for (picks, button) in self.picking.iter_mut().zip([MouseButton::Left, MouseButton::Right].map(mouse_index)) {
+            if !self.desk.mouse[button] || self.desk.tapped_mouse[button] {
+                *picks = menu;
+            }
+        }
+    }
+
     fn sample(&mut self) -> Remote {
         let now = Instant::now();
         let dt = self.last_sample.map_or(0.0, |t| (now - t).as_secs_f32().min(0.1));
         self.last_sample = Some(now);
+        self.settle_picks(menu_pick());
+        // (Read whatever follows: what the remote did while a menu was open is not for later.)
+        let real = self.real(0);
+        if real.is_none() {
+            // The remote that was being played on is gone (switched off, out of battery): the
+            // game is paused as its own + button pauses it, as it is when a gamepad goes. Not
+            // for one that was only lying there.
+            if self.real_leads() && self.real_recent && !self.menu_open && self.settings.wii_remote {
+                self.tapped |= button::PLUS;
+            }
+            (self.real_used, self.real_in_hand, self.real_points, self.real_recent) = (None, false, false, false);
+        }
         // The headset's controllers count whatever window has the focus: the player is in the
         // headset, not at the desk. The turn of the hand tilts the remote as a gamepad's lean
         // does, while the settings let it.
@@ -804,11 +1149,12 @@ impl Host {
             // What is pressed works the menu, not the game; taps made for the menu stay there.
             self.tapped = 0;
             self.tapped_shake = false;
+            self.finger.tap = None;
             self.desk.clear_taps();
             self.feel.forget();
             return Remote::default();
         }
-        if !self.focused || self.scripted_only {
+        if !self.pads_count() || self.scripted_only {
             self.feel.forget();
             // Scripted presses and pointing still count; the player's input goes to another window.
             let scripted = Remote {
@@ -818,11 +1164,30 @@ impl Host {
                 shake: std::mem::take(&mut self.tapped_shake),
                 ..Remote::default()
             };
+            // (So do fingers: there are none on another program's window, and a script's are part of
+            // it.)
+            let fingers = self.by_finger();
+            let scripted = Remote { pointer: scripted.pointer.or(self.finger.at), ..join(scripted, fingers) };
             return vr.map_or(scripted, |vr| join(scripted, vr));
+        }
+        if !self.focused {
+            // In the headset with another window in front: the gamepads play, and the mouse,
+            // which may yet pass over the window, does not point.
+            self.desk.cursor = None;
         }
         let pad = self.read_pad(true);
         let felt = self.feel.read(self.motion.as_ref(), dt);
-        let mut remote = map(&self.settings, &self.desk, pad.as_ref());
+        // The remote's sounds come from the grips of the gamepad in the player's hands, where they
+        // can play them; and the thumb drawn across its trackpad, or the pointer gliding on after
+        // it, ticks under the thumb, where there are haptics (a Steam Controller has both).
+        pad_speaker::set_wanted(self.settings.pad_speaker);
+        #[cfg(not(test))]
+        if let Some(Pads { others: Others::Sdl(sdl), .. }) = self.pads.as_ref() {
+            let name = self.tracker.pad_name().filter(|_| self.tracker.on_gamepad() && !self.real_leads());
+            sdl.in_hand(name, if self.settings.touchpad_pointer { felt.travel } else { 0.0 });
+        }
+        let mut remote = map_picking(&self.settings, &self.desk, pad.as_ref(), self.picking);
+        remote = join(remote, self.by_finger());
         remote.buttons |= std::mem::take(&mut self.tapped) | self.held;
         remote.shake |= std::mem::take(&mut self.tapped_shake) || felt.shake && self.settings.motion_shake;
         // The mouse's taps are the second player's to use up, if that player's remote is
@@ -834,6 +1199,10 @@ impl Host {
         }
         remote.pointer = self.point(pad.as_ref(), felt, dt);
         remote.lean = felt.up.filter(|_| self.settings.motion_tilt).map(motion::lean);
+        if let Some(real) = real {
+            self.with_real(&mut remote, real);
+            self.update_rumble();
+        }
         self.last_given = (remote.pointer, remote.buttons);
         vr.map_or(remote, |vr| join(remote, vr))
     }
@@ -872,6 +1241,8 @@ impl Host {
         if moved || self.cursor_seen.is_none() {
             self.cursor_seen = self.desk.cursor;
         }
+        // (The second player's mouse moving is not the first player's pointer moving.)
+        self.pointer_moved = pushed || moved && !mouse_is_second;
         let stick = match self.settings.pointer_source {
             _ if mouse_is_second => true,
             PointerSource::Mouse => false,
@@ -953,11 +1324,11 @@ impl Host {
         if self.scripted_only {
             return None;
         }
-        let quiet = self.menu_open || !self.focused;
+        let quiet = self.menu_open || !self.pads_count();
         match self.settings.co_star {
             CoStar::Off => None,
             CoStar::Mouse => {
-                let remote = if quiet { Remote::default() } else { mouse_remote(&self.desk) };
+                let remote = if quiet || !self.focused { Remote::default() } else { mouse_remote(&self.desk) };
                 self.desk.tapped_mouse = [false; 5];
                 Some(remote)
             }
@@ -969,6 +1340,15 @@ impl Host {
                     return Some(Remote::default());
                 }
                 Some(Remote { buttons: hands.buttons & (button::A | button::B), pointer: hands.pointer, shake: hands.shake, ..Remote::default() })
+            }
+            // The second real remote, as on the console: it points, its A and B, and its own
+            // shake. (No second player while it is not there.)
+            CoStar::WiiRemote => {
+                let real = self.real(1)?;
+                if quiet {
+                    return Some(Remote::default());
+                }
+                Some(Remote { buttons: real.buttons & (button::A | button::B), pointer: real.pointer, real: Some(real.real), ..Remote::default() })
             }
             CoStar::Gamepad => {
                 let still = Remote { pointer: Some(self.second.stick_pointer), ..Remote::default() };
@@ -1011,7 +1391,14 @@ impl Host {
     }
 
     fn level_for(&self, rumbling: bool) -> f32 {
-        if rumbling && self.settings.rumble && self.focused && !self.menu_open { self.settings.rumble_strength } else { 0.0 }
+        if rumbling && self.settings.rumble && self.pads_count() && !self.menu_open { self.settings.rumble_strength } else { 0.0 }
+    }
+
+    /// Whether the gamepads (and the real remotes) are the player's to play with now: while the
+    /// window is in front, or while the player is in the headset (whose runtime's window, or
+    /// another, may be in front: issue 57).
+    fn pads_count(&self) -> bool {
+        self.focused || self.headset
     }
 
     /// Brings the gamepads' motors to [`Host::rumble_level`], and the second player's gamepad's
@@ -1028,6 +1415,12 @@ impl Host {
                 if let Others::Sdl(sdl) = &mut pads.others {
                     sdl.rumble(level, second);
                 }
+            }
+            // A real remote's motor is on or off. The first player's runs while that remote is in
+            // the player's hand: one left lying on the desk does not rattle there.
+            if let Some(remotes) = self.remotes.as_ref() {
+                remotes.motor(0, level > 0.0 && self.real_in_hand);
+                remotes.motor(1, second_level > 0.0 && self.settings.co_star == CoStar::WiiRemote);
             }
         }
     }
@@ -1061,7 +1454,7 @@ impl Host {
     }
 
     fn nav(&mut self) -> Nav {
-        if !self.focused || self.scripted_only {
+        if !self.pads_count() || self.scripted_only {
             return Nav::default();
         }
         let key = |k: Key| self.desk.key(k);
@@ -1073,6 +1466,7 @@ impl Host {
             accept: key(Key::Enter) || key(Key::NumpadEnter) || key(Key::Space),
             back: key(Key::Escape) || key(Key::Backspace),
             both_sticks: false,
+            menu: false,
         };
         if let Some(pad) = self.read_pad(false) {
             let stick = deadzone([pad.axis(PadAxis::LeftStickX), pad.axis(PadAxis::LeftStickY)], self.settings.stick_deadzone);
@@ -1084,6 +1478,26 @@ impl Host {
                 accept: self.menu_buttons(&pad).0,
                 back: self.menu_buttons(&pad).1,
                 both_sticks: pad.button(PadButton::LeftThumb) && pad.button(PadButton::RightThumb),
+                menu: pad.button(PadButton::Select) && !self.bound(GamepadBind::Button(PadButton::Select)),
+            });
+        }
+        // A real Wii Remote works the menus as it does the console's: its + Control Pad (and
+        // the Nunchuk's stick), A and B. Its Home button, held as both sticks are, opens the
+        // settings menu. (The menus are polled before the game first reads its controller:
+        // the remotes are looked for from here on too.)
+        #[cfg(not(test))]
+        let _ = self.remotes();
+        if let Some((buttons, stick)) = self.real_held(0) {
+            let held = |button: u32| buttons & button != 0;
+            nav = nav.or(Nav::from_stick(stick.unwrap_or([0.0, 0.0]))).or(Nav {
+                up: held(button::UP),
+                down: held(button::DOWN),
+                left: held(button::LEFT),
+                right: held(button::RIGHT),
+                accept: held(button::A),
+                back: held(button::B),
+                both_sticks: held(button::HOME),
+                menu: false,
             });
         }
         nav
@@ -1123,6 +1537,14 @@ impl Host {
     /// The buttons the prompts show now: the setting's, or with the automatic setting those of
     /// the device in use.
     fn prompts(&self) -> Prompts {
+        // Played on a real Wii Remote, the game's own pictures are the right ones.
+        if self.settings.prompts == PromptStyle::Auto && self.real_leads() {
+            return Prompts::Wii;
+        }
+        // On a touch screen's controls likewise: they show the same pictures.
+        if self.settings.prompts == PromptStyle::Auto && self.fingers_shown && !self.tracker.on_gamepad() {
+            return Prompts::Wii;
+        }
         self.settings.prompts.shown(self.tracker.device())
     }
 
@@ -1136,10 +1558,11 @@ impl Host {
             CoStar::Mouse => Prompts::KeyboardMouse,
             CoStar::Gamepad => match style {
                 // The setting names the make of pad whose pictures are shown.
-                PromptStyle::Xbox | PromptStyle::PlayStation | PromptStyle::Switch => style.shown(Device::Gamepad(PadKind::Xbox)),
+                PromptStyle::Xbox | PromptStyle::PlayStation | PromptStyle::Switch | PromptStyle::Steam => style.shown(Device::Gamepad(PadKind::Xbox)),
                 _ => Prompts::Gamepad(self.second.kind.unwrap_or_else(|| self.tracker.pad_kind())),
             },
             CoStar::Headset => Prompts::Vr(self.second.hands.map_or_else(VrPad::default, |(_, kind)| kind)),
+            CoStar::WiiRemote => Prompts::Wii,
         })
     }
 
@@ -1216,7 +1639,6 @@ impl Pads {
 /// Two ways of playing at once: buttons and shakes from either, the stick pushed further, and
 /// the headset's controller pointing when it points at the screen (it switches by itself).
 fn join(desk: Remote, vr: Remote) -> Remote {
-    let further = |a: [f32; 2], b: [f32; 2]| if a[0] * a[0] + a[1] * a[1] >= b[0] * b[0] + b[1] * b[1] { a } else { b };
     Remote {
         buttons: desk.buttons | vr.buttons,
         stick: further(desk.stick, vr.stick),
@@ -1225,7 +1647,13 @@ fn join(desk: Remote, vr: Remote) -> Remote {
         // The hand's, played in a headset: a gamepad left lying beside it leans the same way
         // all the while.
         lean: vr.lean.or(desk.lean),
+        real: desk.real,
     }
+}
+
+/// Of two sticks, the one pushed further.
+fn further(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    if a[0] * a[0] + a[1] * a[1] >= b[0] * b[0] + b[1] * b[1] { a } else { b }
 }
 
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
@@ -1272,12 +1700,27 @@ pub fn cursor(position: Option<[f32; 2]>) {
 
 /// The window gained or lost the keyboard focus. Losing it releases every key and button.
 pub fn focus(focused: bool) {
+    #[cfg(all(windows, not(test)))]
+    injected::set_focused(focused);
     with_host(|h| {
         h.focused = focused;
         if !focused {
             h.desk.release_all();
+            (h.fingers, h.finger.tap) = (touch::Held::default(), None);
         }
         h.update_rumble();
+    });
+}
+
+/// Whether the player is in a running headset session with the headset's focus (not in the
+/// runtime's own menu, the headset not taken off): the gamepads count then whatever window is
+/// in front, as the headset's controllers do. The keyboard and mouse still go by [`focus`].
+pub fn headset(active: bool) {
+    with_host(|h| {
+        if h.headset != active {
+            h.headset = active;
+            h.update_rumble();
+        }
     });
 }
 
@@ -1342,8 +1785,52 @@ pub fn stop_rumble() {
         if let Some(Pads { others: Others::Sdl(sdl), .. }) = h.pads.as_ref() {
             sdl.wait_for_orders();
         }
+        #[cfg(not(test))]
+        if let Some(remotes) = h.remotes.as_ref() {
+            remotes.stop_motors();
+        }
     });
 }
+
+/// Steam's own controls for a Steam Controller, kept out of the game while it runs (Windows, where
+/// `injected.rs` says how; on the other systems none of these does anything).
+pub mod steam {
+    use std::path::Path;
+
+    /// At the program's start: where the settings are, beside which it is noted that Steam has
+    /// been told to use another layout. The launcher (`game` false) puts Steam back at once if a
+    /// game that crashed or was killed left it changed; the game does a while after its window is
+    /// there, if it has no use for the change itself.
+    pub fn keep_note_in(folder: &Path, game: bool) {
+        #[cfg(all(windows, not(test)))]
+        super::injected::keep_note_in(folder, game);
+        #[cfg(not(all(windows, not(test))))]
+        let _ = (folder, game);
+    }
+
+    /// The game gave the screen a display mode of its own (`true`), or the desktop's back.
+    pub fn display_mode_taken(taken: bool) {
+        #[cfg(all(windows, not(test)))]
+        super::injected::set_own_mode(taken);
+        #[cfg(not(all(windows, not(test))))]
+        let _ = taken;
+    }
+
+    /// The program ends and Steam is not told: Windows is shutting down, or the game starts again
+    /// at once. [`give_back`] does nothing after it.
+    pub fn leave_alone() {
+        #[cfg(all(windows, not(test)))]
+        super::injected::leave_alone();
+    }
+
+    /// The program ends: Steam has its desktop controls again. Called last, when nothing is left
+    /// to do, as it takes a third of a second where Steam had been told (and three at most).
+    pub fn give_back() {
+        #[cfg(all(windows, not(test)))]
+        super::injected::leaving();
+    }
+}
+
 /// [`stop_rumble`] for the end after a crash, where the thread that crashed may hold the input
 /// in use: then nothing is done, rather than waiting for ever.
 pub fn stop_rumble_now() {
@@ -1354,6 +1841,10 @@ pub fn stop_rumble_now() {
         #[cfg(not(test))]
         if let Some(Pads { others: Others::Sdl(sdl), .. }) = h.pads.as_ref() {
             sdl.wait_for_orders();
+        }
+        #[cfg(not(test))]
+        if let Some(remotes) = h.remotes.as_ref() {
+            remotes.stop_motors();
         }
     }
 }
@@ -1366,11 +1857,215 @@ pub fn rumbling() -> bool {
     with_host(|h| h.rumbling && h.settings.rumble && !h.menu_open)
 }
 
+/// What the fingers on a touch screen's controls hold now. What they press counts once, even if
+/// it is let go again before the game reads it.
+pub fn touch_held(held: touch::Held) {
+    with_host(|h| {
+        h.tapped |= held.buttons & !h.fingers.buttons;
+        h.tapped_shake |= held.shake && !h.fingers.shake;
+        if held != h.fingers {
+            h.fingers = held;
+            h.touched_by_finger();
+        }
+    });
+}
+
+/// Whether the touch screen's controls belong on the screen now: always or never as the settings
+/// say, or while nothing else is played on.
+pub fn touch_wanted() -> bool {
+    with_host(|h| match h.settings.touch_controls {
+        TouchControls::On => true,
+        TouchControls::Off => false,
+        TouchControls::Auto => !h.tracker.on_gamepad() && !h.real_leads(),
+    })
+}
+
+/// The touch screen's controls are shown: the prompts then show the remote's own buttons, as they
+/// do.
+pub fn touch_shown(shown: bool) {
+    with_host(|h| h.fingers_shown = shown);
+}
+
+/// A finger landed on the picture, which the pointer goes to (`at` as in [`cursor`]).
+pub fn touch_lands(at: [f32; 2]) {
+    with_host(|h| {
+        let now = h.now();
+        h.desk.cursor = Some(at);
+        h.finger.lands(at, now);
+        h.touched_by_finger();
+    });
+}
+
+/// It is drawn across the picture, and the pointer with it.
+pub fn touch_drags(at: [f32; 2]) {
+    with_host(|h| (h.desk.cursor, h.finger.at) = (Some(at), Some(at)));
+}
+
+/// It tapped: in a menu that is A, and where the game is played B, which shoots a Star Bit there.
+pub fn touch_taps() {
+    with_host(|h| h.finger.tap = Some((if menu_pick() { button::A } else { button::B }, None)));
+}
+
 /// What the VR headset's controllers are doing now, as a remote and Nunchuk, played along
 /// with everything else, and their kind; `None` when none is in use. They count as the device
 /// played on as a gamepad does (see [`device::Tracker::hands`]).
 pub fn vr(hands: Option<(Remote, VrPad)>) {
     with_host(|h| h.hands(hands));
+}
+
+/// VR's full dive: how fast the player turns, -1 (left) to 1 (right), from the headset's
+/// controllers; read by the game's camera (an `f32`'s bits).
+static VR_TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static VR_SNAPS: std::sync::Mutex<f32> = std::sync::Mutex::new(0.0);
+static VR_VIEW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(VR_THEATER);
+
+/// The VR view in effect (see [`vr_view`]): none or the theater, immersive, full dive.
+pub const VR_THEATER: u8 = 0;
+pub const VR_IMMERSIVE: u8 = 1;
+pub const VR_FULL_DIVE: u8 = 2;
+
+/// VR's full dive: the smooth turn the controllers ask for now, in radians a second, right
+/// positive (see [`vr_turning`]).
+pub fn vr_turn(rate: f32) {
+    VR_TURN.store(if rate.is_finite() { rate } else { 0.0 }.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// VR's full dive: how fast the player turns now, in radians a second, right positive.
+pub fn vr_turning() -> f32 {
+    f32::from_bits(VR_TURN.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// VR's full dive: a snap turn by `angle` radians, right positive (see [`vr_snapped`]).
+pub fn vr_snap(angle: f32) {
+    *VR_SNAPS.lock().unwrap() += angle;
+}
+
+/// VR's full dive: the snap turns asked for since last asked, in radians, right positive.
+pub fn vr_snapped() -> f32 {
+    std::mem::take(&mut *VR_SNAPS.lock().unwrap())
+}
+
+/// VR: the game's units to the metre the player's head and hands move (an `f32`'s bits; see
+/// [`set_vr_units_per_metre`]).
+static VR_UNITS_PER_METRE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100f32.to_bits());
+
+/// VR: the game's units to the metre the player's head and hands move in the view shown now:
+/// life size, or full dive's at its world size.
+pub fn set_vr_units_per_metre(units: f32) {
+    if units.is_finite() && units > 0.0 {
+        VR_UNITS_PER_METRE.store(units.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// VR: the game's units to the metre the player's head and hands move now (see
+/// [`set_vr_units_per_metre`]).
+pub fn vr_units_per_metre() -> f32 {
+    f32::from_bits(VR_UNITS_PER_METRE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The VR view now in effect, as the game is shown in the headset ([`VR_THEATER`] without one).
+pub fn set_vr_view(view: u8) {
+    VR_VIEW.store(view, std::sync::atomic::Ordering::Relaxed);
+}
+
+static VR_HEAD: std::sync::Mutex<Option<([f32; 4], f32)>> = std::sync::Mutex::new(None);
+
+/// VR: the head's turn now, as a quaternion (x, y, z, w) in the seat's space (-z ahead, y up),
+/// and how wide the headset sees across from straight ahead (the tangent of the wider side's
+/// half angle, both eyes together); `None` without a headset. Full dive turns the game's camera
+/// by it, and widens its view to it.
+pub fn set_vr_head(head: Option<([f32; 4], f32)>) {
+    *VR_HEAD.lock().unwrap() = head;
+}
+
+/// VR: the head's turn and the headset's width now (see [`set_vr_head`]).
+pub fn vr_head() -> Option<([f32; 4], f32)> {
+    *VR_HEAD.lock().unwrap()
+}
+
+/// One hand held in VR: where it is from the head, in metres, and its turn as a quaternion (x, y,
+/// z, w), both in the seat's space (see [`set_vr_head`]).
+pub type VrHand = ([f32; 3], [f32; 4]);
+
+static VR_HANDS: std::sync::Mutex<[Option<VrHand>; 2]> = std::sync::Mutex::new([None, None]);
+
+/// VR: the left and right hands now (each `None` while it is not seen). Full dive puts Mario's
+/// gloves on them.
+pub fn set_vr_hands(hands: [Option<VrHand>; 2]) {
+    *VR_HANDS.lock().unwrap() = hands;
+}
+
+/// VR: the left and right hands now (see [`set_vr_hands`]).
+pub fn vr_hands() -> [Option<VrHand>; 2] {
+    *VR_HANDS.lock().unwrap()
+}
+
+static VR_WORLD_MAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The game is on a world map now (where a galaxy is picked): immersive and full dive show it in
+/// the theater, from Starship Mario's helm.
+pub fn set_vr_world_map(on: bool) {
+    VR_WORLD_MAP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The game is on a world map now (see [`set_vr_world_map`]).
+pub fn vr_world_map() -> bool {
+    VR_WORLD_MAP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static VR_THIRD_PERSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// VR's full dive: the window shows the game's own camera (third person) rather than what the
+/// headset sees (`sb4_settings::VrSettings::two_players`).
+pub fn set_vr_third_person(on: bool) {
+    VR_THIRD_PERSON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The window shows the game's own camera in full dive (see [`set_vr_third_person`]).
+pub fn vr_third_person() -> bool {
+    VR_THIRD_PERSON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static VR_AIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The game's pointer aims at the world now (play, pull stars, star bits), not at a menu: VR's
+/// views all round point the right hand in 3D then.
+pub fn set_vr_aiming(on: bool) {
+    VR_AIMING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The game's pointer aims at the world now (see [`set_vr_aiming`]).
+pub fn vr_aiming() -> bool {
+    VR_AIMING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static VR_AIM: std::sync::Mutex<(Option<([f32; 3], [f32; 3])>, Option<f32>)> = std::sync::Mutex::new((None, None));
+
+/// VR, aiming at the world: the right hand's ray in the game's camera's space (where, in the
+/// game's units, and which way, of length 1); `None` while it does not aim. The game finds where
+/// it meets its world (see [`set_vr_aim_reach`]).
+pub fn set_vr_aim(aim: Option<([f32; 3], [f32; 3])>) {
+    VR_AIM.lock().unwrap().0 = aim;
+}
+
+/// The right hand's ray as VR last gave it (see [`set_vr_aim`]).
+pub fn vr_aim() -> Option<([f32; 3], [f32; 3])> {
+    VR_AIM.lock().unwrap().0
+}
+
+/// How far along the right hand's ray (metres) the game found its world (`None`: nothing on it).
+pub fn set_vr_aim_reach(reach: Option<f32>) {
+    VR_AIM.lock().unwrap().1 = reach;
+}
+
+/// How far along the right hand's ray the game last found its world (see [`set_vr_aim_reach`]).
+pub fn vr_aim_reach() -> Option<f32> {
+    VR_AIM.lock().unwrap().1
+}
+
+/// The VR view now in effect (see [`set_vr_view`]).
+pub fn vr_view() -> u8 {
+    VR_VIEW.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// True when the mouse can drive the pointer, so the window should hide its own cursor over
@@ -1415,6 +2110,46 @@ pub fn second_prompts() -> Option<Prompts> {
 /// The kind of the gamepad in use, or of the one used last.
 pub fn pad_kind() -> PadKind {
     with_host(|h| h.tracker.pad_kind())
+}
+
+/// What the Controls page says of the real Wii Remotes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteState {
+    /// The settings do not have them read, or the game has not read its controller yet.
+    Off,
+    /// They cannot be read, and why.
+    Unreadable(String),
+    /// Each player's remote, where there is one (none: they are being looked for).
+    Read([Option<wiimote::Info>; wiimote::REMOTES]),
+}
+
+/// What the real Wii Remotes are doing.
+pub fn remote_state() -> RemoteState {
+    #[cfg(not(test))]
+    {
+        // (Asked by the settings menu, which may be open while the game reads nothing: the
+        // reading starts here too, so that switching it on shows at once what is found.)
+        with_host(|h| match h.remotes() {
+            None => RemoteState::Off,
+            Some(remotes) => match remotes.problem() {
+                Some(why) => RemoteState::Unreadable(why),
+                None => RemoteState::Read(std::array::from_fn(|slot| remotes.info(slot))),
+            },
+        })
+    }
+    #[cfg(test)]
+    {
+        RemoteState::Off
+    }
+}
+
+/// The battery of player `player`'s real Wii Remote (0 the first), 0 (empty) to 4 (full), and
+/// whether the remote itself says it is low, while that player has one.
+pub fn real_battery(player: usize) -> Option<(u8, bool)> {
+    match remote_state() {
+        RemoteState::Read(remotes) => remotes.get(player).copied().flatten().map(|info| (info.battery, info.battery_low)),
+        _ => None,
+    }
 }
 
 /// The remote and Nunchuk as the player is holding them now.
@@ -1467,7 +2202,7 @@ pub fn held() -> Vec<InputBind> {
 /// The gamepads as they are now (all of them combined), for such a menu: `None` with none
 /// connected, or while the window is not in front.
 pub fn pad() -> Option<Pad> {
-    with_host(|h| if h.focused && !h.scripted_only { h.read_pad(false) } else { None })
+    with_host(|h| if h.pads_count() && !h.scripted_only { h.read_pad(false) } else { None })
 }
 
 /// The game has started to hold still or goes on again: see [`Host::hold_changed`].
@@ -1512,6 +2247,33 @@ pub fn settings() -> InputSettings {
     with_host(|h| h.settings.clone())
 }
 
+/// The bindings as the game's prompts show them: [`settings`], but while the game waits in a
+/// menu and a moment after ([`set_menu_prompts`]) with the mouse's left button as A there and its
+/// right one as B, and an action they are bound to otherwise shown by its other binding.
+pub fn prompt_settings() -> InputSettings {
+    let mut settings = settings();
+    if menu_prompts() && settings.co_star != CoStar::Mouse {
+        picking_bindings(&mut settings.keyboard);
+    }
+    settings
+}
+
+/// `keyboard` as it works while the game waits in a menu: the left button is A's and the right
+/// one B's, and taken from what else they are bound to.
+fn picking_bindings(keyboard: &mut sb4_settings::Bindings<InputBind>) {
+    use sb4_settings::Slot;
+    for action in Action::ALL {
+        for slot in Slot::ALL {
+            let bind = if slot == Slot::Main { keyboard.get(action) } else { keyboard.alt(action) };
+            if bind == LEFT_CLICK || bind == RIGHT_CLICK {
+                keyboard.set_slot(action, slot, None);
+            }
+        }
+    }
+    keyboard.set_slot(Action::A, Slot::Main, LEFT_CLICK);
+    keyboard.set_slot(Action::B, Slot::Main, RIGHT_CLICK);
+}
+
 /// Opens or closes the game's ears: while a menu of the PC port's is open the game reads nothing
 /// held, so working the menu never moves Mario.
 pub fn menu_open(open: bool) {
@@ -1524,6 +2286,125 @@ pub fn menu_open(open: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finger_plays_through_the_controls_on_the_screen() {
+        let mut h = Host::new();
+        h.fingers = touch::Held { buttons: button::Z, stick: [0.0, 1.0], shake: true };
+        let remote = h.sample();
+        assert_eq!((remote.buttons, remote.stick, remote.shake), (button::Z, [0.0, 1.0], true));
+        // Not while the settings menu is open.
+        h.menu_open = true;
+        assert_eq!(h.sample(), Remote::default());
+    }
+
+    #[test]
+    fn a_tap_on_the_picture_is_heard_once_the_pointer_is_there() {
+        // In a menu: a few reads at the place first, then A for a few, then let go.
+        let mut finger = OnPicture::default();
+        finger.lands([0.0; 2], 1.0);
+        finger.tap = Some((button::A, None));
+        let read: Vec<u32> = (1..=12).map(|i| finger.read(1.0 + f64::from(i) / 60.0)).collect();
+        let first = read.iter().position(|b| *b != 0).unwrap();
+        let long = read.iter().filter(|b| **b == button::A).count();
+        assert!((3..=4).contains(&first) && (3..=5).contains(&long), "{read:?}");
+        assert!(read[first..first + long].iter().all(|b| *b == button::A) && read[first + long..].iter().all(|b| *b == 0), "{read:?}");
+        // Where the game is played: at once, as the finger has been there for a while.
+        let mut finger = OnPicture::default();
+        finger.lands([0.0; 2], 1.0);
+        assert_eq!((finger.read(1.02), finger.read(1.04)), (0, 0));
+        finger.tap = Some((button::B, None));
+        assert_eq!(finger.read(1.06), button::B);
+        // The next finger lands: that press is over, and one not heard yet is not lost.
+        finger.lands([0.0; 2], 1.07);
+        assert_eq!(finger.read(1.08), 0);
+        finger.tap = Some((button::B, None));
+        finger.lands([0.0; 2], 1.09);
+        assert_eq!((finger.read(1.1), finger.read(1.12)), (0, button::B));
+    }
+
+    #[test]
+    fn a_click_held_as_a_menu_opens_or_closes_stays_what_it_was() {
+        let mut h = Host::new();
+        let left = mouse_index(MouseButton::Left);
+        let buttons = |h: &Host| map_picking(&h.settings, &h.desk, None, h.picking).buttons;
+        // Star bits shot (B) as a talk opens: B until it is let go, then A.
+        (h.desk.mouse[left], h.desk.tapped_mouse[left]) = (true, true);
+        h.settle_picks(false);
+        assert_eq!(buttons(&h), button::B);
+        h.desk.clear_taps();
+        h.settle_picks(true);
+        assert_eq!(buttons(&h), button::B, "still the press it was");
+        h.desk.mouse[left] = false;
+        h.settle_picks(true);
+        (h.desk.mouse[left], h.desk.tapped_mouse[left]) = (true, true);
+        h.settle_picks(true);
+        assert_eq!(buttons(&h), button::A);
+        // The click that closes it shoots nothing while it is held; the next one does, also one
+        // let go and made again between two reads.
+        h.desk.clear_taps();
+        h.settle_picks(false);
+        assert_eq!(buttons(&h), button::A);
+        h.desk.tapped_mouse[left] = true;
+        h.settle_picks(false);
+        assert_eq!(buttons(&h), button::B);
+    }
+
+    #[test]
+    fn buttons_named_as_a_back_ones_elsewhere_do_nothing_until_they_are_bound() {
+        let all = |kind| {
+            let mut pad = Pad::default();
+            BACK_BUTTONS.iter().for_each(|&(b, _)| pad.set_button(b, true));
+            plugged(kind, pad)
+        };
+        let mut h = Host::new();
+        // A Joy-Con's rail, squeezed by the hand that holds it.
+        h.test_pads = vec![all(PadKind::Switch)];
+        let r = h.sample();
+        assert_eq!((r.buttons, r.shake), (0, false));
+        assert!(h.read_pad(false).unwrap().button(PadButton::RightPaddle1), "a menu that binds one sees it");
+        h.settings.gamepad.set(Action::One, Some(GamepadBind::Button(PadButton::RightPaddle1)));
+        assert_eq!(h.sample().buttons, button::ONE);
+        // A DualSense Edge's two on the back do as a Steam Controller's upper ones; the two under
+        // its sticks change its profile.
+        h.settings = InputSettings::default();
+        h.test_pads = vec![all(PadKind::PlayStation)];
+        let r = h.sample();
+        assert_eq!((r.buttons, r.shake), (button::A | button::Z, false));
+        h.test_pads = vec![all(PadKind::Steam)];
+        let r = h.sample();
+        assert_eq!((r.buttons, r.shake), (button::A | button::Z | button::C, true));
+    }
+
+    #[test]
+    fn in_a_menu_the_left_button_picks_and_does_not_go_back() {
+        let s = InputSettings::default();
+        let click = desk(&[], &[MouseButton::Left]);
+        // In play it shoots star bits (B), as bound.
+        assert_eq!(map_picking(&s, &click, None, [false; 2]).buttons, button::B);
+        // In a menu, it is A and nothing else.
+        assert_eq!(map_picking(&s, &click, None, [true; 2]).buttons, button::A);
+        // The right button spins in play, and goes back (B) in a menu.
+        let right = desk(&[], &[MouseButton::Right]);
+        assert!(map_picking(&s, &right, None, [false; 2]).shake);
+        let back = map_picking(&s, &right, None, [true; 2]);
+        assert_eq!((back.buttons, back.shake), (button::B, false));
+        // The keys keep their bindings: Space is A, Backspace still goes back.
+        assert_eq!(map_picking(&s, &desk(&[Key::Space], &[]), None, [true; 2]).buttons, button::A);
+        assert_eq!(map_picking(&s, &desk(&[Key::Backspace], &[]), None, [true; 2]).buttons, button::B);
+    }
+
+    #[test]
+    fn in_a_menu_the_prompts_show_the_mouse_buttons_for_a_and_b() {
+        let mut keyboard = InputSettings::default().keyboard;
+        picking_bindings(&mut keyboard);
+        assert_eq!(keyboard.shown(Action::A), LEFT_CLICK);
+        assert_eq!(keyboard.shown(Action::B), RIGHT_CLICK);
+        assert_eq!(keyboard.alt(Action::A), Some(InputBind::Key(Key::Enter)));
+        assert_eq!(keyboard.alt(Action::B), Some(InputBind::Key(Key::Backspace)));
+        // The spin is shown by its key, E.
+        assert_eq!(keyboard.shown(Action::Shake), Some(InputBind::Key(Key::KeyE)));
+    }
 
     #[test]
     fn two_gamepads_of_one_make_are_known_apart_while_they_stay_connected() {
@@ -1593,6 +2474,28 @@ mod tests {
         let mut s = s;
         s.gamepad.set_slot(Action::A, sb4_settings::Slot::Alt, None);
         assert_eq!(map(&s, &Desk::default(), Some(&pad)).buttons, button::B);
+    }
+
+    #[test]
+    fn the_buttons_on_the_back_jump_spin_crouch_and_turn_the_camera_until_they_are_bound() {
+        let s = InputSettings::default();
+        let held = |buttons: &[PadButton]| {
+            let mut pad = Pad::default();
+            buttons.iter().for_each(|&b| pad.set_button(b, true));
+            pad
+        };
+        let r = map(&s, &Desk::default(), Some(&held(&[PadButton::RightPaddle1, PadButton::LeftPaddle1, PadButton::LeftPaddle2])));
+        assert_eq!((r.buttons, r.shake), (button::A | button::Z | button::C, false));
+        assert!(map(&s, &Desk::default(), Some(&held(&[PadButton::RightPaddle2]))).shake);
+        // The right trackpad pressed in is A, where it points.
+        assert_eq!(map(&s, &Desk::default(), Some(&held(&[PadButton::RightPad]))).buttons, button::A);
+        // R4 bound to the 1 button: it is that alone, and no longer jumps.
+        let mut s = s;
+        s.gamepad.set(Action::One, Some(GamepadBind::Button(PadButton::RightPaddle1)));
+        assert_eq!(map(&s, &Desk::default(), Some(&held(&[PadButton::RightPaddle1]))).buttons, button::ONE);
+        // Held to fast-forward, R5 no longer spins.
+        s.fast_forward_button = sb4_settings::Bound(Some(GamepadBind::Button(PadButton::RightPaddle2)));
+        assert!(!map(&s, &Desk::default(), Some(&held(&[PadButton::RightPaddle2]))).shake);
     }
 
     fn plugged(kind: PadKind, pad: Pad) -> Connected {
@@ -1821,7 +2724,7 @@ mod tests {
     fn the_second_players_motion_outlasts_a_poll_between_the_two_reads() {
         let mut h = Host::new();
         h.settings.co_star = CoStar::Gamepad;
-        let turning = Motion { gyro: Some([0.0, -2.0, 0.0]), accel: Some([0.0, 1.0, 0.0]), touch: None };
+        let turning = Motion { gyro: Some([0.0, -2.0, 0.0]), accel: Some([0.0, 1.0, 0.0]), touch: None, trackball: false };
         let named = |name: &str, motion| Connected { name: name.into(), motion, ..plugged(PadKind::PlayStation, Pad::default()) };
         h.test_pads = vec![named("One", None), named("Two", Some(turning))];
         h.sample();
@@ -1884,7 +2787,7 @@ mod tests {
     fn the_second_players_gamepad_points_by_its_own_turning() {
         let mut h = Host::new();
         h.settings.co_star = CoStar::Gamepad;
-        let turning = Motion { gyro: Some([0.0, -2.0, 0.0]), accel: Some([0.0, 1.0, 0.0]), touch: None };
+        let turning = Motion { gyro: Some([0.0, -2.0, 0.0]), accel: Some([0.0, 1.0, 0.0]), touch: None, trackball: false };
         let named = |name: &str, motion| Connected { name: name.into(), motion, ..plugged(PadKind::PlayStation, Pad::default()) };
         h.test_pads = vec![named("One", None), named("Two", Some(turning))];
         h.sample();
@@ -1912,12 +2815,40 @@ mod tests {
         assert_eq!(h.sample_second(), Some(Remote { buttons: button::A, pointer: Some([0.25, -0.5]), ..Remote::default() }));
     }
 
+    /// Issue 57: in the headset, a gamepad plays though another window (the runtime's) is in
+    /// front; the mouse does not point then, and out of the headset nothing counts but scripts.
+    #[test]
+    fn a_gamepad_plays_in_the_headset_whatever_window_is_in_front() {
+        let mut h = Host::new();
+        let mut pad = Pad::default();
+        pad.set_button(PadButton::South, true);
+        h.test_pads = vec![plugged(PadKind::Xbox, pad)];
+        h.focused = false;
+        h.desk.cursor = Some([0.5, 0.5]);
+        assert_eq!(h.sample().buttons & button::A, 0, "another window in front, no headset");
+        h.headset = true;
+        let remote = h.sample();
+        assert_eq!(remote.buttons & button::A, button::A, "in the headset the pad plays");
+        assert_ne!(remote.pointer, Some([0.5, 0.5]), "the mouse does not point");
+        assert!(h.nav().accept, "and works the menus");
+        // The window in front again, out of the headset: as ever.
+        h.headset = false;
+        h.focused = true;
+        assert_eq!(h.sample().buttons & button::A, button::A);
+        // A menu of the port's still takes the pad from the game.
+        h.headset = true;
+        h.focused = false;
+        h.menu_open = true;
+        assert_eq!(h.sample(), Remote::default());
+    }
+
     #[test]
     fn a_headsets_controllers_can_be_the_second_players() {
         let mut h = Host::new();
         h.focused = true;
         h.settings.co_star = CoStar::Headset;
         let hands = Remote {
+            real: None,
             buttons: button::A | button::B | button::Z | button::PLUS,
             stick: [0.0, 1.0],
             pointer: Some([0.25, 0.5]),
@@ -1968,6 +2899,8 @@ mod tests {
         assert_eq!(h.second_prompts(), Some(Prompts::Gamepad(PadKind::PlayStation)));
         h.settings.prompts = PromptStyle::Switch;
         assert_eq!(h.second_prompts(), Some(Prompts::Gamepad(PadKind::Switch)));
+        h.settings.prompts = PromptStyle::Steam;
+        assert_eq!(h.second_prompts(), Some(Prompts::Gamepad(PadKind::Steam)));
         // The keyboard's pictures for the first player are no reason to show them for a pad.
         h.settings.prompts = PromptStyle::Keyboard;
         assert_eq!(h.second_prompts(), Some(Prompts::Gamepad(PadKind::PlayStation)));
@@ -2325,6 +3258,182 @@ mod tests {
         assert_eq!(pad.newly_pressed(&pad, &mut rested, rest, past), Some(trigger), "a trigger is its button");
         assert!(pad.is_held(trigger, 0.5) && !pad.is_held(down, 0.5));
         assert_eq!(pad.stick(true), [0.0, 0.0]);
+    }
+
+    /// A real remote as it is read: these buttons held, pointing there, last moved or used
+    /// `idle` seconds ago, held tipped.
+    fn real_remote(buttons: u32, pointer: Option<[f32; 2]>, idle: f64) -> wiimote::Reading {
+        let felt = wiimote::Moment { acc: [0.0, -0.8, 0.6], nunchuk_acc: [0.0, -1.0, 0.0] };
+        wiimote::Reading { buttons, stick: None, pointer, real: wiimote::Real::of(&[felt], felt), idle: std::time::Duration::from_secs_f64(idle) }
+    }
+
+    #[test]
+    fn a_real_wii_remote_plays_beside_the_keyboard_once_it_is_switched_on() {
+        let mut h = Host::new();
+        h.test_now = Some(100.0);
+        h.desk.keys[Key::Space as usize] = true;
+        h.test_remotes[0] = Some(real_remote(button::B | button::HOME, Some([0.25, -0.5]), 0.0));
+        // The setting is off: the remote is not read.
+        let r = h.sample();
+        assert_eq!((r.buttons, r.real, h.prompts()), (button::A, None, Prompts::KeyboardMouse));
+        // On: its B with the key's A (Home is the port's own, never the game's), its pointer,
+        // its own movement, and nothing leaning it.
+        h.settings.wii_remote = true;
+        let r = h.sample();
+        assert_eq!((r.buttons, r.pointer, r.lean), (button::A | button::B, Some([0.25, -0.5]), None));
+        assert_eq!(r.real.map(|real| real.last.acc), Some([0.0, -0.8, 0.6]));
+        // How it sees the bar lie is the game's while it points, and not with the mouse pointing.
+        let mut seeing = real_remote(0, Some([0.25, -0.5]), 0.0);
+        seeing.real.horizon = Some(([0.0, 1.0], 2.0));
+        h.test_remotes[0] = Some(seeing);
+        assert_eq!(h.sample().real.and_then(|real| real.horizon), Some(([0.0, 1.0], 2.0)));
+        h.settings.pointer_source = PointerSource::Mouse;
+        assert_eq!(h.sample().real.map(|real| real.horizon), Some(None));
+        h.settings.pointer_source = PointerSource::Auto;
+        h.test_remotes[0] = Some(real_remote(button::B | button::HOME, Some([0.25, -0.5]), 0.0));
+        // Used in the same moment as the keyboard, the game shows its own pictures; unless the
+        // setting names what the prompts show.
+        assert_eq!(h.prompts(), Prompts::Wii);
+        h.settings.prompts = PromptStyle::Keyboard;
+        assert_eq!(h.prompts(), Prompts::KeyboardMouse);
+        // Its Nunchuk's stick is the stick when it is pushed further than the keys push it.
+        h.desk.keys[Key::KeyW as usize] = true;
+        let mut with_nunchuk = real_remote(0, None, 0.0);
+        with_nunchuk.stick = Some([0.5, 0.0]);
+        h.test_remotes[0] = Some(with_nunchuk);
+        assert_eq!(h.sample().stick, [0.0, 1.0]);
+        h.desk.keys[Key::KeyW as usize] = false;
+        assert_eq!(h.sample().stick, [0.5, 0.0]);
+    }
+
+    #[test]
+    fn a_real_remote_points_from_when_it_sees_the_bar_until_something_else_moves_the_pointer() {
+        let mut h = Host::new();
+        h.test_now = Some(100.0);
+        h.settings.wii_remote = true;
+        h.desk.cursor = Some([0.5, 0.5]);
+        // It sees no sensor bar: the mouse points.
+        h.test_remotes[0] = Some(real_remote(0, None, 0.0));
+        assert_eq!(h.sample().pointer, Some([0.5, 0.5]));
+        // It sees it: it points.
+        h.test_remotes[0] = Some(real_remote(0, Some([-0.2, 0.1]), 0.0));
+        assert_eq!(h.sample().pointer, Some([-0.2, 0.1]));
+        // Pointed away from the screen, the pointer is off it, as on the console; the mouse,
+        // which has not moved, does not take it.
+        h.test_remotes[0] = Some(real_remote(0, None, 0.0));
+        assert_eq!(h.sample().pointer, None);
+        // The mouse moves: it points again. The remote takes over when it sees the bar.
+        h.desk.cursor = Some([0.1, 0.1]);
+        assert_eq!(h.sample().pointer, Some([0.1, 0.1]));
+        h.test_remotes[0] = Some(real_remote(0, Some([0.0, 0.0]), 0.0));
+        assert_eq!(h.sample().pointer, Some([0.0, 0.0]));
+        // With the pointer set to the mouse, the remote does not point.
+        h.settings.pointer_source = PointerSource::Mouse;
+        assert_eq!(h.sample().pointer, Some([0.1, 0.1]));
+    }
+
+    #[test]
+    fn a_remote_left_lying_while_something_else_is_played_gives_the_game_no_movement() {
+        let mut h = Host::new();
+        h.test_now = Some(100.0);
+        h.settings.wii_remote = true;
+        // Moved just now: its movement is the game's, and it is what is played on.
+        h.test_remotes[0] = Some(real_remote(0, None, 0.0));
+        assert!(h.sample().real.is_some() && h.real_in_hand && h.real_leads());
+        // Still for a minute with nothing else touched: the player's all the same (a remote
+        // held steady while the Star Ball rolls).
+        h.test_now = Some(160.0);
+        h.test_remotes[0] = Some(real_remote(0, None, 60.0));
+        assert!(h.sample().real.is_some() && h.real_in_hand);
+        // A key is pressed with the remote long still: it is lying somewhere. The game is given
+        // a remote at rest, and the keyboard's pictures.
+        h.desk.keys[Key::Space as usize] = true;
+        let r = h.sample();
+        assert_eq!((r.buttons, r.real), (button::A, None));
+        assert!(!h.real_in_hand && !h.real_leads());
+        assert_eq!(h.prompts(), Prompts::KeyboardMouse);
+        // A remote lying there that happens to see the bar does not take the pointer either.
+        h.test_remotes[0] = Some(real_remote(0, Some([0.0, 0.0]), 60.0));
+        assert_eq!(h.sample().pointer, None);
+        // Picked up again, it is the player's at once, key or no key; and it stays so for the
+        // moments it is held still between two moves.
+        h.test_remotes[0] = Some(real_remote(0, None, 0.0));
+        assert!(h.sample().real.is_some() && h.real_in_hand);
+        h.test_now = Some(163.0);
+        h.test_remotes[0] = Some(real_remote(0, None, 3.0));
+        assert!(h.sample().real.is_some());
+        // It goes away while it is played on: the game is paused, once.
+        h.desk.keys[Key::Space as usize] = false;
+        h.test_remotes[0] = Some(real_remote(0, None, 0.0));
+        h.sample();
+        h.test_remotes[0] = None;
+        assert_eq!(h.sample().buttons, button::PLUS);
+        assert_eq!(h.sample().buttons, 0);
+    }
+
+    #[test]
+    fn a_remote_nobody_was_using_goes_away_without_pausing_the_game() {
+        let mut h = Host::new();
+        h.test_now = Some(100.0);
+        h.settings.wii_remote = true;
+        // Switched on and lying there, with nothing else touched yet either.
+        h.test_remotes[0] = Some(real_remote(0, None, 60.0));
+        h.sample();
+        h.test_remotes[0] = None;
+        assert_eq!(h.sample().buttons, 0);
+    }
+
+    #[test]
+    fn the_second_players_mouse_does_not_take_the_pointer_from_the_first_players_remote() {
+        let mut h = Host::new();
+        h.test_now = Some(100.0);
+        h.settings.wii_remote = true;
+        h.settings.co_star = CoStar::Mouse;
+        h.desk.cursor = Some([0.5, 0.5]);
+        h.test_remotes[0] = Some(real_remote(0, Some([0.2, 0.2]), 0.0));
+        assert_eq!(h.sample().pointer, Some([0.2, 0.2]));
+        // The remote points away from the screen while the second player moves the mouse: the
+        // first player's pointer is off the screen, as it would be without the mouse.
+        h.test_remotes[0] = Some(real_remote(0, None, 0.0));
+        h.desk.cursor = Some([0.1, 0.1]);
+        assert_eq!(h.sample().pointer, None);
+    }
+
+    #[test]
+    fn a_real_remote_works_the_ports_menus_and_its_home_button_opens_them() {
+        let mut h = Host::new();
+        h.settings.wii_remote = true;
+        h.test_remotes[0] = Some(real_remote(button::HOME | button::UP | button::B, None, 0.0));
+        let nav = h.nav();
+        assert!(nav.both_sticks && nav.up && nav.back && !nav.accept && !nav.down);
+        // With a menu open the game hears nothing of it, its movement included.
+        h.menu_open = true;
+        assert_eq!(h.sample(), Remote::default());
+        // Switched off, it works nothing.
+        h.settings.wii_remote = false;
+        assert_eq!(h.nav(), Nav::default());
+    }
+
+    #[test]
+    fn a_second_real_remote_is_the_second_player() {
+        let mut h = Host::new();
+        h.settings.wii_remote = true;
+        h.test_remotes[1] = Some(real_remote(button::A | button::ONE | button::HOME, Some([0.3, 0.3]), 0.0));
+        // Not unless the settings give that player a remote.
+        h.sample();
+        assert_eq!(h.sample_second(), None);
+        h.settings.co_star = CoStar::WiiRemote;
+        h.sample();
+        let second = h.sample_second().unwrap();
+        assert_eq!((second.buttons, second.pointer), (button::A, Some([0.3, 0.3])));
+        assert!(second.real.is_some());
+        assert_eq!(h.second_prompts(), Some(Prompts::Wii));
+        // A menu open: there, and doing nothing. The remote gone: no second player.
+        h.menu_open = true;
+        assert_eq!(h.sample_second(), Some(Remote::default()));
+        h.menu_open = false;
+        h.test_remotes[1] = None;
+        assert_eq!(h.sample_second(), None);
     }
 
     #[test]

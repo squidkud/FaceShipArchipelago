@@ -18,7 +18,8 @@ pub fn decode(data: &[u8]) -> Option<Vec<u8>> {
     if size > MAX_SIZE {
         return None;
     }
-    let mut out = Vec::with_capacity(size);
+    // The header's size is not trusted for what to reserve: no stream makes more than 91 times its own length.
+    let mut out = Vec::with_capacity(size.min(data.len().saturating_mul(100)));
     let mut src = 16usize;
     let mut code = 0u8;
     let mut bits = 0u8;

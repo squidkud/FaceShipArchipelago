@@ -4,6 +4,16 @@
 //!
 //! The runtime decides the pace in VR: [`Session::wait`] returns when it is time to draw the
 //! next frame, and says when that frame will be seen.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+/// `eprintln!`, but a log that cannot be written (the disk is full) ends nothing: std's own fails
+/// the program there.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 
 mod controls;
 mod loader;
@@ -55,9 +65,29 @@ pub struct Vulkan {
 }
 
 impl Xr {
-    /// Finds the runtime and the headset, or says why there is none.
-    pub fn new() -> Result<Xr> {
-        let runtime = loader::load()?;
+    /// Finds the runtime and the headset, or says why there is none: each runtime of
+    /// [`loader::candidates`] in turn, the server chosen in the settings first, until one has a
+    /// headset. A runtime that cannot draw with Vulkan or sees no headset gives way to the next.
+    pub fn new(server: sb4_settings::VrServer) -> Result<Xr> {
+        let mut first_error = None;
+        for candidate in loader::candidates(server)? {
+            let tried = loader::load(&candidate).and_then(Xr::with_runtime);
+            match tried {
+                Ok(xr) => {
+                    say!("VR: {} ({}), runtime {}", xr.runtime_name, candidate.who, candidate.manifest.display());
+                    return Ok(xr);
+                }
+                Err(e) => {
+                    say!("VR: {} ({}): {e}", candidate.who, candidate.manifest.display());
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        Err(first_error.unwrap_or_else(|| "no VR runtime could be used".into()))
+    }
+
+    /// The headset, through a runtime loaded.
+    fn with_runtime(runtime: loader::Runtime) -> Result<Xr> {
         let entry = unsafe { xr::Entry::from_get_instance_proc_addr(runtime.get_instance_proc_addr, &()) }
             .map_err(|e| format!("the VR runtime {} would not start: {e}", runtime.name))?;
         let available = entry.enumerate_extensions().map_err(fail("list the runtime's extensions"))?;
@@ -95,7 +125,11 @@ impl Xr {
             return Err("VR: the headset does not show one picture to each eye".into());
         }
         let blends = instance.enumerate_environment_blend_modes(system, VIEWS).map_err(fail("the headset's blend modes"))?;
-        let blend = if blends.contains(&xr::EnvironmentBlendMode::OPAQUE) { xr::EnvironmentBlendMode::OPAQUE } else { blends[0] };
+        let blend = match blends.first() {
+            _ if blends.contains(&xr::EnvironmentBlendMode::OPAQUE) => xr::EnvironmentBlendMode::OPAQUE,
+            Some(first) => *first,
+            None => return Err("VR: the headset names no way to show a picture (no blend mode)".into()),
+        };
         let requirements = instance.graphics_requirements::<xr::Vulkan>(system).map_err(fail("Vulkan requirements"))?;
         let min = requirements.min_api_version_supported;
         if min.major() > 1 || (min.major() == 1 && min.minor() > 3) {
@@ -335,7 +369,8 @@ impl Session {
                 },
                 Event::InstanceLossPending(_) => return Ok(Status::Exit),
                 // The runtime put the view straight itself (its own recentre): follow it.
-                Event::ReferenceSpaceChangePending(_) => self.recenter = true,
+                // (The seat's own space alone: a play area drawn again moves the stage's.)
+                Event::ReferenceSpaceChangePending(change) => self.recenter |= change.reference_space_type() == xr::ReferenceSpaceType::LOCAL,
                 _ => {}
             }
         }
@@ -398,9 +433,23 @@ impl Session {
 
     /// Reads the controllers for `frame`, pointing at `screen`, and rumbles the right one if
     /// `rumble`.
+    /// VR's full dive: the right stick across turns the player instead of pressing the D-pad's
+    /// left and right ([`Reading::turn`]).
+    pub fn set_turning(&mut self, on: bool) {
+        self.controls.turning = on;
+    }
+
+    /// VR's full dive: where the head is that the screen (the panel) goes with, in the seat's
+    /// space, and the turn of it the screen is turned by, as a quaternion (x, y, z, w), for where
+    /// the pointer meets it; zero and `None` for the seat's own.
+    pub fn set_pointer_from(&mut self, from: [f32; 3], turn: Option<[f32; 4]>) {
+        (self.controls.pointer_from, self.controls.pointer_turn) = (from, turn);
+    }
+
     pub fn controls(&mut self, frame: &Frame, screen: &Screen, rumble: bool) -> Reading {
         if !self.focused {
             self.controls.rumble(&self.session, false);
+            self.controls.release();
             return Reading::default();
         }
         self.controls.rumble(&self.session, rumble);
@@ -479,7 +528,7 @@ impl Session {
                 }
                 _ => {
                     // A flat screen; also a curved one where the runtime draws no curves.
-                    let pose = xr::Posef { orientation: identity, position: xr::Vector3f { x: 0.0, y: 0.0, z: -screen.distance } };
+                    let pose = xr::Posef { orientation: identity, position: xr::Vector3f { x: 0.0, y: screen.lift, z: -screen.distance } };
                     quad = Some(
                         xr::CompositionLayerQuad::new()
                             .space(&self.seat)

@@ -15,7 +15,7 @@
 //! [`sb4_hw::boot::PORT_MEMORY`]), each the first time it is asked for, and stay there: the game
 //! may keep the pointer as long as it shows the text.
 //!
-//! Addresses are for SB4E01 (see `game/sb4.cfg`).
+//! Addresses are the American version's (see `game/sb4.cfg`); `sb4_code::at` is where they are in this one.
 
 use sb4_look::messages::{Class, Rewrites};
 use sb4_runtime::{Cpu, Mem};

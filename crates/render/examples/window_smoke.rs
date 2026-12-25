@@ -1,11 +1,14 @@
 //! Opens the game's window and renderer with no game behind them, and feeds it synthetic frames
 //! at 60 a second: the picture's colour moves through the spectrum and three boxes move across
-//! it. For checking the macOS window by eye (and, with `--dump`, by the pictures it writes):
+//! it. For checking the macOS and Linux windows by eye (and, with `--dump`, by the pictures it
+//! writes):
 //!
 //! `cargo run -p sb4-render --example window_smoke -- [--mode windowed|borderless|fullscreen]
-//! [--seconds N] [--size WxH] [--dump DIR]`
+//! [--seconds N] [--size WxH] [--vsync] [--low-latency] [--dump DIR]`
+//!
+//! `--vsync` turns VSync on, and `--low-latency` both it and low latency, as the game's settings do.
 
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 fn main() {
     use sb4_gx::frame::{Clear, Command, CopyFilter, Rect};
     use sb4_gx::Frame;
@@ -15,6 +18,7 @@ fn main() {
     let mut mode = WindowMode::Windowed;
     let mut seconds = 5u64;
     let mut dump = None;
+    let (mut vsync, mut low_latency) = (false, false);
     let mut size = (1280u32, 720u32);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -36,25 +40,33 @@ fn main() {
                     .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
                     .unwrap_or_else(|| usage("--size needs WIDTHxHEIGHT"));
             }
+            "--vsync" => vsync = true,
+            "--low-latency" => low_latency = true,
             "--dump" => dump = Some(std::path::PathBuf::from(value("--dump"))),
             other => usage(&format!("{other} is not a flag")),
         }
     }
     fn usage(why: &str) -> ! {
-        eprintln!("window_smoke: {why}\nusage: window_smoke [--mode windowed|borderless|fullscreen] [--seconds N] [--size WxH] [--dump DIR]");
+        eprintln!("window_smoke: {why}\nusage: window_smoke [--mode windowed|borderless|fullscreen] [--seconds N] [--size WxH] [--vsync] [--low-latency] [--dump DIR]");
         std::process::exit(2);
     }
 
     let game_files = std::env::temp_dir().join(format!("sb4-window-smoke-{}", std::process::id()));
     std::fs::create_dir_all(&game_files).expect("make the empty game files folder");
     let mut settings = sb4_render::example_settings();
+    if vsync || low_latency {
+        settings.vsync = sb4_settings::Vsync::On;
+    }
+    if low_latency {
+        settings.reflex = sb4_settings::Reflex::On;
+    }
     if let Some(dir) = &dump {
         std::fs::create_dir_all(dir).expect("make the dump folder");
         // A picture a second, from the second second on.
-        settings.dump = Some(sb4_render::Dump { dir: dir.clone(), every: 60, from: 60, to: None, blend: None });
+        settings.dump = Some(sb4_render::Dump { dir: dir.clone(), every: 60, from: 60, to: None, blend: None, steps: Vec::new() });
     }
     let options = sb4_render::Options {
-        title: "Starship window smoke test".into(),
+        title: "FaceShip window smoke test".into(),
         settings,
         aspect_from_window: false,
         display: DisplaySettings { window_mode: mode, width: size.0, height: size.1, ..DisplaySettings::default() },
@@ -113,7 +125,7 @@ fn main() {
 
 /// A colour on the colour wheel, `turn` of the way round it (0 to 1 is once round), not too dark
 /// and not too bright.
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 fn wheel(turn: f32) -> [u8; 3] {
     let channel = |offset: f32| {
         let part = (turn.fract() * 6.0 + offset).rem_euclid(6.0);
@@ -123,7 +135,7 @@ fn wheel(turn: f32) -> [u8; 3] {
     [channel(0.0), channel(4.0), channel(2.0)]
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn main() {
-    println!("window_smoke is for macOS: it opens the macOS game window.");
+    println!("window_smoke is for macOS and Linux: it opens the game window they have.");
 }

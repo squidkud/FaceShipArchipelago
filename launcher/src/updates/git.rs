@@ -2,6 +2,7 @@
 //! copy. The launcher never holds a password or a token and never signs in by itself: git on
 //! the player's PC is signed in through its own credential manager, and what it can reach the
 //! launcher can reach. Nothing about the player is sent: only "which versions are there".
+//! (A copy the setup program made has no git history: [`super::copy`] asks GitHub's releases.)
 
 use super::logic::{self, Decision, Follow, Release, Remote};
 use std::path::{Path, PathBuf};
@@ -15,8 +16,13 @@ pub enum UpdateError {
     NoNetwork,
     NotSignedIn,
     TimedOut,
-    /// This launcher does not run from a checkout of the project.
+    /// This launcher runs from neither a checkout of the project nor a copy its setup program made.
     NotCheckout,
+    /// GitHub has nothing at the address asked: no release published yet, say.
+    NotFound,
+    /// RecompLauncher started it (`RECOMPLAUNCHER` is set): it installs each release itself, and
+    /// two updaters on one folder would fight.
+    ByRecompLauncher,
     /// The checkout has no GitHub address to ask.
     NoOrigin,
     CargoMissing,
@@ -39,13 +45,15 @@ impl UpdateError {
             Self::GitMissing => format!(
                 "Git is not installed on this {}, so the launcher cannot ask GitHub for updates. Install {}, then check again.",
                 this_computer(),
-                if cfg!(target_os = "macos") { "Git (Xcode's command line tools, or Homebrew's git)" } else { "Git for Windows" }
+                if cfg!(target_os = "macos") { "Git (Xcode's command line tools, or Homebrew's git)" } else if cfg!(target_os = "linux") { "git with your system's packages (for example `sudo apt install git`)" } else { "Git for Windows" }
             ),
             Self::NoNetwork => "Could not reach GitHub. Check the internet connection, then check again.".into(),
             Self::NotSignedIn => "GitHub did not let git in. Sign in to GitHub in git, then check again.".into(),
             Self::TimedOut => "GitHub took too long to answer. Try again in a moment.".into(),
-            Self::NotCheckout => "This copy of the launcher is not inside a git checkout of the project, so it cannot update itself. To update it, run the FaceShip Archipelago setup program again.".into(),
+            Self::NotCheckout => "This copy of the launcher is in neither a folder the FaceShip setup program made nor a git checkout of the project, so it cannot update itself. To update it, run the newest FaceShip Archipelago setup program.".into(),
+            Self::NotFound => "GitHub had nothing to answer with. Try again later.".into(),
             Self::NoOrigin => "This copy of the project has no GitHub address, so it cannot update itself.".into(),
+            Self::ByRecompLauncher => "RecompLauncher keeps FaceShip up to date: it installs each new release itself.".into(),
             Self::CargoMissing => format!("Rust was not found on this {}, so the update cannot be built. Install it from rustup.rs, then try again.", this_computer()),
             Self::Refused(why) => why.clone(),
             Self::Build { step, last } => {
@@ -61,7 +69,36 @@ impl UpdateError {
 
     /// This copy can never update itself: the screen stops offering it.
     pub fn is_permanent(&self) -> bool {
-        matches!(self, Self::NotCheckout | Self::NoOrigin)
+        matches!(self, Self::NotCheckout | Self::NoOrigin | Self::ByRecompLauncher)
+    }
+}
+
+/// Whether RecompLauncher started this program: it gives `RECOMPLAUNCHER=1` to everything it starts.
+pub fn under_recomplauncher(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|v| !v.is_empty())
+}
+
+/// The checkout this launcher updates, as [`find_checkout`] finds it; none when RecompLauncher
+/// started it, which updates the folder itself.
+pub fn own_checkout(exe: &Path) -> Result<PathBuf, UpdateError> {
+    if under_recomplauncher(std::env::var_os("RECOMPLAUNCHER")) {
+        return Err(UpdateError::ByRecompLauncher);
+    }
+    find_checkout(exe)
+}
+
+/// The folder this launcher updates, and whether it is a copy the setup program made (updated
+/// with a newer setup program, see [`super::copy`]) and not a checkout (updated through git).
+/// None when RecompLauncher started it or had the copy made: it installs each release itself.
+pub fn own_folder(exe: &Path) -> Result<(PathBuf, bool), UpdateError> {
+    match own_checkout(exe) {
+        Ok(checkout) => Ok((checkout, false)),
+        Err(UpdateError::NotCheckout) => match super::copy::find_copy(exe) {
+            Some(copy) if super::copy::recomplaunchers(&copy) => Err(UpdateError::ByRecompLauncher),
+            Some(copy) => Ok((copy, true)),
+            None => Err(UpdateError::NotCheckout),
+        },
+        Err(error) => Err(error),
     }
 }
 
@@ -154,6 +191,16 @@ fn git_places() -> Vec<PathBuf> {
         .collect()
 }
 
+/// The Cargo the builds use (the updates, and the HD texture pack's): rustup's own (in cargo's folder) first, which is the Rust
+/// setup made sure is new enough, then any on the PATH or in the usual places (an older Rust from
+/// the system's packages may come first on the PATH). Anything that builds with Cargo finds it
+/// through this.
+pub fn find_cargo() -> Option<PathBuf> {
+    let file = format!("cargo{}", std::env::consts::EXE_SUFFIX);
+    let homes = std::env::var_os("CARGO_HOME").map(PathBuf::from).into_iter().chain(std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join(".cargo")));
+    homes.map(|home| home.join("bin").join(&file)).find(|path| path.is_file()).or_else(|| find_program("cargo", &cargo_places()))
+}
+
 /// Cargo's own folder, where its installer puts the programs, for a launcher started from a place
 /// that has no `cargo` on its PATH.
 pub fn cargo_places() -> Vec<PathBuf> {
@@ -195,18 +242,23 @@ pub fn run_quiet(mut command: Command, limit: Duration) -> Result<Output, std::i
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     hide_window(&mut command);
     let mut child = command.spawn()?;
+    // (Told through a channel, not waited for as threads: the pipes close only when everything the
+    // program started has ended too, and an ssh that waits at a question of its own never does.)
     let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Some(mut pipe) = pipe {
                 let _ = pipe.read_to_end(&mut bytes);
             }
-            String::from_utf8_lossy(&bytes).into_owned()
-        })
+            let _ = tell.send(String::from_utf8_lossy(&bytes).into_owned());
+        });
+        told
     };
     let out = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let err = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let started = std::time::Instant::now();
+    let too_long = || Output { code: -2, out: String::new(), err: "sb4-timeout".into() };
     let code = loop {
         if let Some(status) = child.try_wait()? {
             break status.code().unwrap_or(-1);
@@ -214,16 +266,16 @@ pub fn run_quiet(mut command: Command, limit: Duration) -> Result<Output, std::i
         if started.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            break -2;
+            return Ok(too_long());
         }
         std::thread::sleep(Duration::from_millis(15));
     };
-    let timed_out = code == -2 && started.elapsed() > limit;
-    let (out, mut err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
-    if timed_out {
-        err.push_str("\nsb4-timeout");
+    // What it wrote last is still in the pipes, a moment's reading.
+    let rest = || limit.saturating_sub(started.elapsed()).max(Duration::from_secs(5));
+    match (out.recv_timeout(rest()), err.recv_timeout(rest())) {
+        (Ok(out), Ok(err)) => Ok(Output { code, out, err }),
+        _ => Ok(too_long()),
     }
-    Ok(Output { code, out, err })
 }
 
 /// Keeps a program that is started from showing a console window.
@@ -274,8 +326,19 @@ impl Git {
         command
     }
 
+    /// Whether the player has said how git is to run ssh.
+    fn ssh_is_set(&self) -> bool {
+        ["GIT_SSH_COMMAND", "GIT_SSH"].iter().any(|name| std::env::var_os(name).is_some())
+            || run_quiet(self.command(&["config", "core.sshCommand"], false), LOCAL_LIMIT).is_ok_and(|told| !told.out.trim().is_empty())
+    }
+
     fn run_with(&self, args: &[&str], network: bool, limit: Duration) -> Result<Output, UpdateError> {
-        let output = run_quiet(self.command(args, network), limit).map_err(|e| match e.kind() {
+        let mut command = self.command(args, network);
+        if network && !self.ssh_is_set() {
+            // Nor may ssh ask (for a key's passphrase, about a host not known): it fails instead.
+            command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+        }
+        let output = run_quiet(command, limit).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => UpdateError::GitMissing,
             _ => UpdateError::Other(format!("Could not start git: {e}")),
         })?;
@@ -608,6 +671,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_program_given_up_on_is_not_waited_for_through_what_it_started() {
+        // One that starts another, which has its pipes and lives on for ten seconds.
+        let (shell, args) = if cfg!(windows) { ("cmd", ["/C", "ping -n 11 127.0.0.1"]) } else { ("sh", ["-c", "sleep 10; true"]) };
+        let mut command = Command::new(shell);
+        command.args(args);
+        let started = std::time::Instant::now();
+        let told = run_quiet(command, Duration::from_millis(300)).unwrap();
+        assert!(told.err.ends_with("sb4-timeout"), "{told:?}");
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    }
+
+    #[test]
     fn failures_are_told_in_plain_words() {
         let case = |text: &str| classify_failure(text);
         assert_eq!(case("fatal: unable to access 'https://github.com/x/y/': Could not resolve host: github.com"), UpdateError::NoNetwork);
@@ -624,12 +699,16 @@ mod tests {
             UpdateError::NotSignedIn,
             UpdateError::TimedOut,
             UpdateError::NotCheckout,
+            UpdateError::NotFound,
             UpdateError::NoOrigin,
+            UpdateError::ByRecompLauncher,
             UpdateError::CargoMissing,
         ] {
             assert!(error.plain().ends_with('.'), "{error:?}");
         }
         assert!(UpdateError::NotCheckout.is_permanent() && !UpdateError::NoNetwork.is_permanent());
+        assert!(UpdateError::ByRecompLauncher.is_permanent() && UpdateError::ByRecompLauncher.plain().contains("RecompLauncher keeps FaceShip up to date"));
+        assert!(under_recomplauncher(Some("1".into())) && !under_recomplauncher(Some("".into())) && !under_recomplauncher(None));
         assert!(UpdateError::NotSignedIn.plain().contains("Sign in to GitHub"));
     }
 

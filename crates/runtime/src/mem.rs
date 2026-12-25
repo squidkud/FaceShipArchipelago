@@ -57,8 +57,11 @@ pub struct Mem {
     base: *mut u8,
 }
 
-// Guest memory is shared between guest threads exactly as it is on the console.
+// SAFETY: `base` points to memory that lives for the rest of the process and is never moved or
+// freed. Guest threads share it exactly as they share the console's RAM: the accesses are plain
+// loads and stores of the guest's own words, as the recompiled game makes them.
 unsafe impl Send for Mem {}
+// SAFETY: as for `Send`: the pointer is only ever used for loads and stores inside the mapping.
 unsafe impl Sync for Mem {}
 
 #[cfg(windows)]
@@ -104,6 +107,13 @@ impl Mem {
                 let rw = libc::PROT_READ | libc::PROT_WRITE;
                 let status = libc::mprotect(base.add(start as usize).cast(), size as usize, rw);
                 assert!(status == 0, "could not commit guest memory");
+                // Linux: large pages for it, where the system gives them to who asks (most do,
+                // and only to who asks). Every load and store of the game's code goes into these
+                // 88 MB, far more than a processor's table of small pages reaches. (Asked for,
+                // not needed: what the system answers is not looked at. Not measured on a PC of
+                // ours: the Linux here has no such pages.)
+                #[cfg(target_os = "linux")]
+                libc::madvise(base.add(start as usize).cast(), size as usize, libc::MADV_HUGEPAGE);
             }
             base
         };
@@ -134,8 +144,15 @@ impl Mem {
     /// True if `len` bytes at `addr` lie entirely inside MEM1 or MEM2.
     #[inline]
     pub fn is_ram(addr: u32, len: u32) -> bool {
+        Mem::is_ram_wide(addr, len as u64)
+    }
+
+    /// [`Mem::is_ram`] for a length that has not been checked to fit 32 bits: a host buffer of
+    /// 4 GiB and a few bytes must not pass for one of a few bytes.
+    #[inline]
+    fn is_ram_wide(addr: u32, len: u64) -> bool {
         let phys = addr & PHYS_MASK;
-        let end = phys as u64 + len as u64;
+        let end = phys as u64 + len.min(u64::MAX / 2);
         // Guest code uses the 0x8/0x9/0xC/0xD windows; system software passes physical
         // addresses (0x0/0x1).
         let window_ok = matches!(addr >> 28, 0x0 | 0x1 | 0x8 | 0x9 | 0xC | 0xD);
@@ -146,6 +163,9 @@ impl Mem {
 
     #[inline(always)]
     fn ptr(&self, addr: u32) -> *mut u8 {
+        // SAFETY: the offset is under 1 GiB, which is the size of the reserved mapping, so the
+        // result stays inside it. (Reading or writing where nothing is backed faults, which is
+        // the point of reserving the whole space.)
         unsafe { self.base.add((addr & PHYS_MASK) as usize) }
     }
 
@@ -249,12 +269,16 @@ impl Mem {
         if Mem::is_mmio(block) {
             return;
         }
+        // SAFETY: the block is not hardware, and a guest address that is not backed faults, as
+        // for every other access.
         unsafe { self.ptr(block).write_bytes(0, 32) }
     }
 
     /// Copies host bytes into guest RAM. Panics if the range is not RAM.
     pub fn write_bytes(&self, addr: u32, data: &[u8]) {
-        assert!(Mem::is_ram(addr, data.len() as u32), "guest range {addr:#010x}+{:#x} is not RAM", data.len());
+        assert!(Mem::is_ram_wide(addr, data.len() as u64), "guest range {addr:#010x}+{:#x} is not RAM", data.len());
+        // SAFETY: the range is inside RAM (checked above, with the full length), and a host
+        // slice cannot overlap the guest mapping, which nothing else hands out for writing.
         unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr(addr), data.len()) }
     }
 
@@ -262,6 +286,7 @@ impl Mem {
     pub fn read_bytes(&self, addr: u32, len: u32) -> Vec<u8> {
         assert!(Mem::is_ram(addr, len), "guest range {addr:#010x}+{len:#x} is not RAM");
         let mut out = vec![0u8; len as usize];
+        // SAFETY: the range is inside RAM (checked above), and `out` holds `len` bytes of its own.
         unsafe { core::ptr::copy_nonoverlapping(self.ptr(addr), out.as_mut_ptr(), len as usize) }
         out
     }
@@ -275,6 +300,7 @@ impl Mem {
         if !Mem::is_ram(addr, len) {
             return None;
         }
+        // SAFETY: the range is inside RAM, which is mapped for the life of the process.
         Some(unsafe { core::slice::from_raw_parts(self.ptr(addr), len as usize) })
     }
 
@@ -297,6 +323,7 @@ impl Mem {
     /// Fills guest RAM with a byte. Panics if the range is not RAM.
     pub fn fill(&self, addr: u32, value: u8, len: u32) {
         assert!(Mem::is_ram(addr, len), "guest range {addr:#010x}+{len:#x} is not RAM");
+        // SAFETY: the range is inside RAM (checked above).
         unsafe { self.ptr(addr).write_bytes(value, len as usize) }
     }
 }
@@ -342,6 +369,16 @@ mod tests {
         assert!(!Mem::is_ram(0x2000_0000, 4));
         assert!(!Mem::is_ram(0x0180_0000, 4));
         assert!(!Mem::is_ram(0xCC00_8000, 4));
+    }
+
+    #[test]
+    fn a_host_buffer_of_over_four_gigabytes_is_not_taken_for_a_small_one() {
+        // `data.len() as u32` made 4 GiB + 16 bytes into 16, which fits; the whole length must be
+        // asked about, as it is what gets copied.
+        assert!(Mem::is_ram_wide(0x8000_0000, 16));
+        assert!(!Mem::is_ram_wide(0x8000_0000, (1 << 32) + 16));
+        assert!(!Mem::is_ram_wide(0x8000_0000, u64::MAX));
+        assert!(!Mem::is_ram(0x8000_0000, u32::MAX));
     }
 
     #[test]

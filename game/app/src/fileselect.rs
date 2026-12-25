@@ -57,9 +57,7 @@ unsafe extern "Rust" {
     /// `LiveActor::setNerve(this, nerve)`.
     safe fn fn_80237980(c: &mut Cpu);
     safe fn fn_80021640(c: &mut Cpu); // MR::setupDrawForNW4RLayout(scale)
-    /// `StarPointerLayout::draw(this)`: the pointer (one layout for each player).
     safe fn fn_8049af10(c: &mut Cpu); // StarPointerFunction::getStarPointerDirector
-    safe fn orig_fn_8049de80(c: &mut Cpu);
     safe fn fn_805caee0(c: &mut Cpu); // GXSetVtxDesc
     safe fn fn_805cb330(c: &mut Cpu); // GXClearVtxDesc
     safe fn fn_805cb370(c: &mut Cpu); // GXSetVtxAttrFmt
@@ -370,7 +368,7 @@ pub fn hle_ap_pointer_draw(c: &mut Cpu) {
     let first = c.mem.r32(c.r[3].wrapping_add(8));
     c.r[3] = this;
     if this != first {
-        orig_fn_8049de80(c);
+        crate::vr_pointer::pointer_draw(c);
         return;
     }
     let seen = SELECT_SEEN.load(Ordering::Relaxed);
@@ -378,7 +376,7 @@ pub fn hle_ap_pointer_draw(c: &mut Cpu) {
     if now_ms().saturating_sub(ALIVE_MS.load(Ordering::Relaxed)) > 400 {
         CHOSEN.store(false, Ordering::Relaxed);
         c.r[3] = this;
-        orig_fn_8049de80(c);
+        crate::vr_pointer::pointer_draw(c);
         return;
     }
     if ENABLED.load(Ordering::Relaxed) && seen != 0 {
@@ -395,7 +393,7 @@ pub fn hle_ap_pointer_draw(c: &mut Cpu) {
         }
     }
     c.r[3] = this;
-    orig_fn_8049de80(c);
+    crate::vr_pointer::pointer_draw(c);
 }
 
 fn draw_logo(c: &mut Cpu) {

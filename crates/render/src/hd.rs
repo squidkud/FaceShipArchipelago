@@ -13,6 +13,9 @@ use std::time::Duration;
 /// A copy that finished loading: `None` when its file could not be read.
 pub struct Loaded {
     pub id: u64,
+    /// Which asking for the texture's copy this answers (see [`HdLoader::request`]): a texture
+    /// uploaded anew while its copy loads asks again, and the first answer is not for it.
+    pub ask: u32,
     pub picture: Option<Picture>,
     /// The size of the texture it is a copy of.
     pub original: (u32, u32),
@@ -123,6 +126,7 @@ impl Drop for Room<'_> {
 
 struct Request {
     id: u64,
+    ask: u32,
     copy: HdCopy,
     original: (u32, u32),
     /// The player's pack the copy was decided with (its file numbers are that pack's).
@@ -163,7 +167,7 @@ impl HdLoader {
                     // Read from the pack the request names, whichever is in use by now: the
                     // VR room keeps the pack it was made with when the game's changes, and a
                     // copy for a texture let go of with its pack is passed over when it comes.
-                    let Ok(Request { id, copy, original, pack: community }) = queue.lock().unwrap_or_else(|e| e.into_inner()).recv() else { return };
+                    let Ok(Request { id, ask, copy, original, pack: community }) = queue.lock().unwrap_or_else(|e| e.into_inner()).recv() else { return };
                     let limits = Limits { original: Some(original), max_side };
                     let bytes = bytes_to_read(built.as_deref(), community.as_deref(), copy, bc, &limits);
                     if !ahead.set_aside(bytes) {
@@ -171,7 +175,7 @@ impl HdLoader {
                     }
                     let room = Room { ahead: &ahead, bytes };
                     let (picture, fallback) = load(built.as_deref(), community.as_deref(), copy, bc, &limits);
-                    let loaded = Loaded { id, picture, original, fallback };
+                    let loaded = Loaded { id, ask, picture, original, fallback };
                     room.holding(loaded.bytes());
                     if done.send(loaded).is_err() {
                         return;
@@ -191,9 +195,9 @@ impl HdLoader {
     }
 
     /// Starts loading `copy` for texture `id`, which is `original` texels wide and high; a copy
-    /// of the player's from `pack`, the one the copy was decided with.
-    pub fn request(&self, id: u64, copy: HdCopy, original: (u32, u32), pack: Option<Arc<Pack>>) {
-        let _ = self.requests.send(Request { id, copy, original, pack });
+    /// of the player's from `pack`, the one the copy was decided with. `ask` comes back with it.
+    pub fn request(&self, id: u64, ask: u32, copy: HdCopy, original: (u32, u32), pack: Option<Arc<Pack>>) {
+        let _ = self.requests.send(Request { id, ask, copy, original, pack });
     }
 
     /// The copies loaded since last asked.
@@ -520,8 +524,8 @@ mod tests {
         sb4_hd::community::write_png(&dir.join("tex1_1x1_0000000000000001_6.png"), 2, 2, &[50; 16]).unwrap();
         let loader = HdLoader::new(None, true, 4096);
         let pack = Some(Arc::new(Pack::scan(&dir)));
-        loader.request(1, HdCopy::Community { file: 0, content: None, fall_back: true }, (1, 1), pack.clone());
-        loader.request(2, HdCopy::Community { file: 7, content: None, fall_back: true }, (1, 1), pack);
+        loader.request(1, 1, HdCopy::Community { file: 0, content: None, fall_back: true }, (1, 1), pack.clone());
+        loader.request(2, 2, HdCopy::Community { file: 7, content: None, fall_back: true }, (1, 1), pack);
         let mut loaded = Vec::new();
         for _ in 0..400 {
             loaded.extend(loader.finished());
@@ -546,7 +550,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         sb4_hd::community::write_png(&dir.join("tex1_1x1_0000000000000001_6.png"), 2, 2, &[50; 16]).unwrap();
         let first = |loader: &HdLoader, pack: Option<Arc<Pack>>| {
-            loader.request(1, HdCopy::Community { file: 0, content: None, fall_back: true }, (1, 1), pack);
+            loader.request(1, 1, HdCopy::Community { file: 0, content: None, fall_back: true }, (1, 1), pack);
             for _ in 0..400 {
                 if let Some(loaded) = loader.finished().next() {
                     loader.taken(loaded.bytes());

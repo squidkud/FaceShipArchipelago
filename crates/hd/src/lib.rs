@@ -7,12 +7,15 @@
 //!
 //! Each texture is one DDS file named `<key as 16 hex digits>.dds`, holding BC7 blocks (or plain
 //! RGBA8) with a full chain of mip levels.
+#![forbid(unsafe_code)]
 
 pub mod choices;
 pub mod community;
 pub mod dds;
 pub mod dolphin;
 pub mod dump;
+pub mod manage;
+pub mod materials;
 
 use std::path::{Path, PathBuf};
 
@@ -131,10 +134,45 @@ pub fn frame_generation_program(id: &str) -> Option<&'static str> {
     }
 }
 
+/// Linux: the FSR kit's library, FidelityFX's API with the FSR 3.1 upscaler built from AMD's
+/// open-source SDK (the kits are otherwise Windows programs).
+pub const FSR_LINUX_LIBRARY: &str = "libamd_fidelityfx_vk.so";
+
+/// Linux (x86-64): the DLSS kit's program, DLSS super resolution's library from NVIDIA's DLSS
+/// SDK, which the NVIDIA driver's NGX loads (Ray Reconstruction's lies beside it).
+pub const DLSS_LINUX_LIBRARY: &str = "libnvidia-ngx-dlss.so.310.9.16";
+
+/// Whether kit `id`'s upscaler can run here: on Windows, the kit fetched whole; on Linux, FSR's
+/// kit with its Linux library, and on x86-64 DLSS's with its Linux library; nowhere else.
+pub fn upscaler_usable(kits: &Path, id: &str) -> bool {
+    if cfg!(windows) {
+        kit_fetched(kits, id)
+    } else if cfg!(target_os = "linux") {
+        let library = match id {
+            "fsr" => FSR_LINUX_LIBRARY,
+            "dlss" if cfg!(target_arch = "x86_64") => DLSS_LINUX_LIBRARY,
+            _ => return false,
+        };
+        kit_fetched(kits, id) && kits.join(id).join(library).is_file()
+    } else {
+        false
+    }
+}
+
 /// Whether the kit `id` was fetched whole with its frame generation.
 pub fn frame_generation_fetched(kits: &Path, id: &str) -> bool {
     kit_fetched(kits, id) && frame_generation_program(id).is_some_and(|program| kits.join(id).join(program).is_file())
 }
+
+/// The game ID of the version the textures were first made from, which a pack made before the
+/// manifest named its versions is taken to be made for: they were all made from the North
+/// American disc.
+pub const FIRST_VERSION: &str = "SB4E01";
+
+/// The game IDs of the versions the game is made for (North America, Europe, Japan, Asia): the
+/// folders a texture pack in Dolphin's layout has for them. A test in the launcher says they are
+/// the settings' own.
+pub const GAME_IDS: [&str; 4] = ["SB4E01", "SB4P01", "SB4J01", "SB4W01"];
 
 /// What a finished pack says about itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,12 +181,16 @@ pub struct Manifest {
     /// The upscaling model it was built with.
     pub model: String,
     pub textures: usize,
+    /// The game IDs of the versions whose own textures it was made for, in the order they were
+    /// added (see [`Manifest::made_for`]). Empty in a manifest that does not say.
+    pub versions: Vec<String>,
 }
 
 impl Manifest {
     pub fn to_text(&self) -> String {
+        let versions = if self.versions.is_empty() { String::new() } else { format!("versions = \"{}\"\n", self.versions.join(" ")) };
         format!(
-            "# HD texture pack, built by sb4-hd-pack from the game's own textures.\nversion = {}\nmodel = \"{}\"\ntextures = {}\n",
+            "# HD texture pack, built by sb4-hd-pack from the game's own textures.\nversion = {}\nmodel = \"{}\"\ntextures = {}\n{versions}",
             self.version, self.model, self.textures
         )
     }
@@ -157,6 +199,7 @@ impl Manifest {
         let mut version = None;
         let mut model = None;
         let mut textures = None;
+        let mut versions = Vec::new();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
             let value = value.trim();
@@ -164,10 +207,32 @@ impl Manifest {
                 "version" => version = value.parse().ok(),
                 "model" => model = Some(value.trim_matches('"').to_string()),
                 "textures" => textures = value.parse().ok(),
+                "versions" => versions = value.trim_matches('"').split_whitespace().map(str::to_string).collect(),
                 _ => {}
             }
         }
-        Some(Manifest { version: version?, model: model?, textures: textures? })
+        Some(Manifest { version: version?, model: model?, textures: textures?, versions })
+    }
+
+    /// The versions the pack was made for: those the manifest names, else (a pack of recipe 8 or
+    /// older) the North American one alone.
+    pub fn made_for(&self) -> Vec<String> {
+        if self.versions.is_empty() { vec![FIRST_VERSION.to_string()] } else { self.versions.clone() }
+    }
+
+    /// Whether the pack was made for the version with this game ID.
+    pub fn is_made_for(&self, game_id: &str) -> bool {
+        self.made_for().iter().any(|id| id == game_id)
+    }
+
+    /// The manifest with `game_id` added to the versions it was made for (kept as they were when
+    /// it is there already; a manifest that did not say starts from the North American one).
+    pub fn with_version(mut self, game_id: &str) -> Manifest {
+        self.versions = self.made_for();
+        if !self.versions.iter().any(|id| id == game_id) {
+            self.versions.push(game_id.to_string());
+        }
+        self
     }
 }
 
@@ -227,7 +292,7 @@ mod tests {
         std::fs::remove_file(next.join(BUILD_NOTE)).unwrap();
         assert!(!is_wanted(&checkout));
         // Finished: its manifest, of this layout.
-        let manifest = Manifest { version: PACK_VERSION, model: "m".into(), textures: 1 };
+        let manifest = Manifest { version: PACK_VERSION, model: "m".into(), textures: 1, versions: Vec::new() };
         std::fs::write(pack.join(MANIFEST), manifest.to_text()).unwrap();
         assert!(is_wanted(&checkout));
         let _ = std::fs::remove_dir_all(&checkout);
@@ -268,8 +333,35 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_says_which_versions_the_pack_was_made_for() {
+        // A pack of today has no such line, and was made for the North American version.
+        let old = Manifest::parse("version = 3\nmodel = \"m\"\ntextures = 3057\n").unwrap();
+        assert_eq!((old.versions.clone(), old.made_for(), old.is_made_for("SB4E01"), old.is_made_for("SB4P01")), (vec![], vec!["SB4E01".to_string()], true, false));
+        assert!(!old.to_text().contains("versions"), "an old manifest is written as it was");
+        // Adding a version keeps what was there, in the order it came, once.
+        let two = old.clone().with_version("SB4P01").with_version("SB4P01");
+        assert_eq!(two.versions, ["SB4E01", "SB4P01"]);
+        let text = two.to_text();
+        assert!(text.contains("versions = \"SB4E01 SB4P01\""), "{text}");
+        assert_eq!(Manifest::parse(&text), Some(two.clone()));
+        assert!(two.is_made_for("SB4P01") && !two.is_made_for("SB4J01"));
+        // A program that does not know the line reads the rest of the manifest as before.
+        assert_eq!(read_manifest_text(&text).map(|m| m.textures), Some(3057));
+        // A pack of only another version does not claim the first.
+        let only = Manifest { versions: vec!["SB4J01".into()], ..old };
+        assert!(!only.is_made_for("SB4E01"));
+    }
+
+    /// What a program of recipe 8 and older (no `versions` key) makes of a manifest: it reads the keys it knows.
+    fn read_manifest_text(text: &str) -> Option<Manifest> {
+        let mut lines = text.lines().filter(|line| !line.starts_with("versions"));
+        let kept: String = lines.by_ref().map(|line| format!("{line}\n")).collect();
+        Manifest::parse(&kept)
+    }
+
+    #[test]
     fn manifest_round_trip() {
-        let m = Manifest { version: PACK_VERSION, model: "pbrify-v4".into(), textures: 3400 };
+        let m = Manifest { version: PACK_VERSION, model: "pbrify-v4".into(), textures: 3400, versions: Vec::new() };
         assert_eq!(Manifest::parse(&m.to_text()), Some(m));
         assert_eq!(Manifest::parse("version = 1\n"), None);
     }

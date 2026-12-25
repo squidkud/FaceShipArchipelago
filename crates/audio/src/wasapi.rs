@@ -357,6 +357,14 @@ enum Ended {
     Lost(String),
 }
 
+/// What a look at the devices found (see [`Stream::ask_where`]).
+struct Look {
+    /// The device the sound belongs on.
+    on: Option<String>,
+    /// The one asked for turned the sound down again.
+    refused: Option<String>,
+}
+
 impl Stream {
     /// Opens the device called `wanted`, or the default one where that is not there or does not
     /// take the sound (which is said unless `quiet`).
@@ -377,19 +385,26 @@ impl Stream {
 
     /// Asks on a thread of its own which device the sound belongs on: another may have been made
     /// the system's default, or the one asked for may be back. (Looking through the devices takes
-    /// longer than the sound may be late.) Nothing to ask on the device asked for by name.
-    fn ask_where(&self) -> Option<Receiver<Option<String>>> {
+    /// longer than the sound may be late.) Nothing to ask on the device asked for by name. One that
+    /// turned the sound down a while ago is tried there too, so that this stream is not left
+    /// without sound each time for one that another program still keeps to itself.
+    fn ask_where(&self) -> Option<Receiver<Look>> {
         if !self.wanted.is_empty() && self.wanted == self.name {
             return None;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         // While the one asked for is let be, the default one is followed.
         let wanted = if self.refuses() { String::new() } else { self.wanted.clone() };
+        let doubted = self.refused.as_ref().filter(|_| !self.refuses()).map(|(id, _)| id.clone());
         std::thread::Builder::new()
             .name("audio-look".into())
             .spawn(move || unsafe {
                 let com = CoInitializeEx(null_mut(), COINIT_MULTITHREADED) >= 0;
-                let _ = tx.send(current_device(&wanted));
+                let mut look = Look { on: current_device(&wanted), refused: None };
+                if doubted.is_some() && look.on == doubted && Stream::open_on(&wanted, false).is_err() {
+                    look = Look { on: current_device(""), refused: doubted };
+                }
+                let _ = tx.send(look);
                 if com {
                     CoUninitialize();
                 }
@@ -445,7 +460,7 @@ impl Stream {
         let mix_format: unsafe extern "system" fn(*mut c_void, *mut *mut u8) -> Hresult = client.slot(slot::CLIENT_GET_MIX_FORMAT);
         let mut mix: *mut u8 = null_mut();
         check(mix_format(client.0, &mut mix), "reading the device's format")?;
-        let rate = (mix.add(4) as *const u32).read_unaligned();
+        let rate = (mix.add(4) as *const u32).read_unaligned().max(crate::output::GAME_RATE);
         let channels = (mix.add(2) as *const u16).read_unaligned();
         let extensible = (mix as *const u16).read_unaligned() == WAVE_FORMAT_EXTENSIBLE && (mix.add(16) as *const u16).read_unaligned() >= 22;
         let mask = if extensible { (mix.add(20) as *const u32).read_unaligned() } else { 0 };
@@ -516,7 +531,7 @@ impl Stream {
         Ok(stream)
     }
 
-    unsafe fn play(&self, shared: &Shared) -> Ended {
+    unsafe fn play(&mut self, shared: &Shared) -> Ended {
         let padding_fn: unsafe extern "system" fn(*mut c_void, *mut u32) -> Hresult = self.client.slot(slot::CLIENT_GET_CURRENT_PADDING);
         let get_buffer: unsafe extern "system" fn(*mut c_void, u32, *mut *mut u8) -> Hresult = self.render.slot(slot::RENDER_GET_BUFFER);
         let release_buffer: unsafe extern "system" fn(*mut c_void, u32, u32) -> Hresult = self.render.slot(slot::RENDER_RELEASE_BUFFER);
@@ -527,15 +542,18 @@ impl Stream {
         let mut four: Vec<[f32; 4]> = if self.rear { vec![[0.0; 4]; frames.len()] } else { Vec::new() };
         let mut looked = Instant::now();
         let mut awake = crate::output::Awake::new();
-        let mut asked: Option<Receiver<Option<String>>> = None;
+        let mut asked: Option<Receiver<Look>> = None;
         loop {
             if shared.stop.load(Ordering::Relaxed) {
                 return Ended::Stopped;
             }
-            if let Some(id) = asked.as_ref().and_then(|asked| asked.try_recv().ok()) {
+            if let Some(look) = asked.as_ref().and_then(|asked| asked.try_recv().ok()) {
                 asked = None;
                 looked = Instant::now();
-                if let Some(id) = self.belongs_on(id) {
+                if let Some(refused) = look.refused {
+                    self.refused = Some((refused, looked));
+                }
+                if let Some(id) = self.belongs_on(look.on) {
                     return Ended::Moved(id);
                 }
             } else if asked.is_none() && looked.elapsed() >= LOOK_AGAIN {

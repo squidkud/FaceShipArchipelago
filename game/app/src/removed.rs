@@ -5,6 +5,7 @@
 //!   (`ModuleData/HomeButtonMenuWrapperRSO.rso`) and call it through seven jump functions. None of
 //!   that happens, and no input sends the HOME button, so the game never asks for the menu.
 
+use sb4_code::at;
 use sb4_runtime::Cpu;
 
 unsafe extern "Rust" {
@@ -15,8 +16,8 @@ unsafe extern "Rust" {
 }
 
 /// The boot scene's state that waits for the system, then starts the next scene: a nerve
-/// object in small data (r13 - 8144).
-const BOOT_WAIT_FOR_SYSTEM: u32 = 0x807d_5350;
+/// object in small data.
+const BOOT_WAIT_FOR_SYSTEM: u32 = at(0x807d_5350);
 
 /// The boot scene's first state, which fades the wrist-strap warning in (`r3`: the scene). The
 /// scene goes straight to waiting for the system instead. The warning's layout starts hidden and
@@ -34,12 +35,12 @@ pub fn hle_strap_screen(c: &mut Cpu) {
 /// `/LayoutData/HomeButton.arc`, about 730 KB in all. They are the table's only entries of
 /// "type 0".
 const HOME_MENU_FILES: [u32; 6] = [
-    0x806f_ce58,
-    0x806f_ce74,
-    0x806f_ce90,
-    0x806f_cf78,
-    0x806f_cfa8,
-    0x806f_cfc0,
+    at(0x806f_ce58),
+    at(0x806f_ce74),
+    at(0x806f_ce90),
+    at(0x806f_cf78),
+    at(0x806f_cfa8),
+    at(0x806f_cfc0),
 ];
 
 /// Reads one startup file of "type 0" at boot (`r3`: its path, as the table points at it). The

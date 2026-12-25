@@ -12,7 +12,7 @@
 //!
 //! Chosen in the settings with an upscaler of its maker's kit or one it takes (FSR's with FSR or
 //! XeSS, DLSS's with DLSS), as it uses what that upscaler is given; at the next start, as its
-//! swapchain and queues are part of how the graphics card is set up. Starship's own frame
+//! swapchain and queues are part of how the graphics card is set up. FaceShip's own frame
 //! interpolation is off with it (one or the other), and so is the wait for each picture to come
 //! up (each maker paces what it shows itself). A picture the upscaler did not run for is shown
 //! alone, nothing generated before it.
@@ -263,7 +263,7 @@ impl Fsr {
     /// Frame generation through the FidelityFX loader at `loader` (with the validation layer,
     /// `debug`: FidelityFX checks what it is given and says).
     fn load(loader: &std::path::Path, debug: bool) -> Result<Fsr, String> {
-        let ffx = Arc::new(Ffx::load(loader)?);
+        let ffx = Arc::new(Ffx::load(loader, crate::kits::ffx::Generation::Three)?);
         eprintln!("[render] frame generation: AMD FSR 3");
         Ok(Fsr { ffx, made: None, generator: None, frame_id: 0, failed: false, debug, prepared: false, last_shown: None })
     }

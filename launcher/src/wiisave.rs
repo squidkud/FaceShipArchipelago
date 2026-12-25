@@ -78,7 +78,9 @@ pub fn load_key(path: &Path) -> Result<Key, String> {
 }
 
 fn parse_key(bytes: &[u8]) -> Result<Key, String> {
-    let raw: Vec<u8> = if bytes.len() == 32 {
+    // (32 bytes that are all hex digits are half a key written out, not a key: a raw key that
+    // happens to be is all but impossible.)
+    let raw: Vec<u8> = if bytes.len() == 32 && !bytes.iter().all(u8::is_ascii_hexdigit) {
         bytes.to_vec()
     } else {
         let digits: Vec<u8> = bytes.iter().copied().filter(u8::is_ascii_hexdigit).collect();

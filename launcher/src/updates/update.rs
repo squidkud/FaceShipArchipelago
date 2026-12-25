@@ -3,7 +3,7 @@
 //! disc, so it can never be downloaded: it is made here). Each step stops safely at the first
 //! failure and goes back to what was there before.
 
-use super::git::{self, Found, Git, UpdateError, find_program};
+use super::git::{self, Found, Git, UpdateError};
 use super::logic::{self, Aside, BuildLine, Follow, Progress};
 use sb4_hd::choices::{Choices, Part, Wanted};
 use serde::{Deserialize, Serialize};
@@ -30,10 +30,36 @@ impl Files {
         let dir = settings.parent().map(Path::to_path_buf).unwrap_or_default();
         Files { log: dir.join("update.log"), lock: dir.join("update.lock"), state: dir.join("update-state.toml") }
     }
+
+    /// Those of `copy` (a checkout, or a folder the setup program made): the settings may be shared
+    /// by several copies, and what was broken off in one of them is no other's to go on with, so
+    /// its note is in the copy itself.
+    pub fn of(settings: &Path, copy: &Path) -> Files {
+        let shared = Files::beside(settings);
+        let files = Files { state: copy.join("target").join("update-state.toml"), ..shared.clone() };
+        // A launcher from before kept it beside the settings: taken in by the copy whose programs
+        // it names (or, where it names none, that has some aside).
+        if !files.state.exists()
+            && let Some(old) = Saved::read(&shared.state)
+            && !Lock::fresh(&files.lock, LOCK_STALE)
+        {
+            let its_own = match &old.asides {
+                Some(asides) => asides.iter().any(|aside| aside.original.starts_with(copy)),
+                None => !logic::find_aside(&Plan::program_dirs(copy)).is_empty(),
+            };
+            if its_own {
+                old.write(&files.state);
+                if files.state.exists() {
+                    let _ = std::fs::remove_file(&shared.state);
+                }
+            }
+        }
+        files
+    }
 }
 
 /// How long a lock goes without a sign of life before the update holding it counts as gone.
-const LOCK_STALE: Duration = Duration::from_secs(45);
+pub(super) const LOCK_STALE: Duration = Duration::from_secs(45);
 /// How often a running update shows it is alive, however long one of its steps takes.
 const BEAT: Duration = Duration::from_secs(5);
 
@@ -76,7 +102,7 @@ impl Lock {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     if !Lock::fresh(path, stale) {
-                        let _ = std::fs::remove_file(path);
+                        Lock::take_over(path, stale);
                     } else {
                         return Err(UpdateError::Refused("Another update is already running, in this launcher or another. Wait for it to finish.".into()));
                     }
@@ -94,6 +120,22 @@ impl Lock {
             .and_then(|m| m.modified())
             .is_ok_and(|at| SystemTime::now().duration_since(at).map_or(true, |age| age < stale));
         fresh && std::fs::read_to_string(path).ok().and_then(|text| text.trim().parse::<u32>().ok()).is_none_or(process_alive)
+    }
+
+    /// Takes the stale lock `path` away: moved aside to a name of this launcher's own first, so
+    /// that of two launchers that found it stale at once only one takes it, and the other does
+    /// not remove the lock the first then made. (One found fresh once moved, made meanwhile by
+    /// another, is put back where it was, if nothing has been made there since.)
+    fn take_over(path: &Path, stale: Duration) {
+        let nanos = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let aside = path.with_extension(format!("stale-{}-{nanos}", std::process::id()));
+        if std::fs::rename(path, &aside).is_err() {
+            return;
+        }
+        if Lock::fresh(&aside, stale) {
+            let _ = std::fs::hard_link(&aside, path);
+        }
+        let _ = std::fs::remove_file(&aside);
     }
 
     /// Shows the update is still alive.
@@ -155,10 +197,18 @@ pub struct Saved {
     /// The release being installed, empty for a change of the main branch.
     #[serde(default)]
     pub tag: String,
+    /// The build has begun, so that what is said of the game's program may be of a new one (as it
+    /// may be where a launcher from before wrote the state, which does not say).
+    #[serde(default = "begun")]
+    pub built: bool,
     /// The programs moved aside so far, the way back; `None` in a state written by a launcher
     /// from before they were kept in it.
     #[serde(default)]
     pub asides: Option<Vec<Aside>>,
+}
+
+fn begun() -> bool {
+    true
 }
 
 impl Saved {
@@ -166,8 +216,9 @@ impl Saved {
         toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
     }
 
-    fn write(&self, path: &Path) {
+    pub(super) fn write(&self, path: &Path) {
         if let Ok(text) = toml::to_string_pretty(self) {
+            let _ = path.parent().map(std::fs::create_dir_all);
             let _ = std::fs::write(path, text);
         }
     }
@@ -187,14 +238,14 @@ pub fn interrupted(files: &Files) -> Option<Saved> {
 }
 
 /// A text file the build's output is written to, a line at a time.
-struct Log(Option<std::fs::File>);
+pub(super) struct Log(Option<std::fs::File>);
 
 impl Log {
-    fn open(path: &Path) -> Log {
+    pub(super) fn open(path: &Path) -> Log {
         Log(std::fs::File::create(path).ok())
     }
 
-    fn line(&mut self, text: &str) {
+    pub(super) fn line(&mut self, text: &str) {
         if let Some(file) = &mut self.0 {
             let _ = writeln!(file, "{text}");
         }
@@ -258,59 +309,71 @@ impl Drop for Job {
     }
 }
 
-/// The same on macOS, which has no job objects: each program the build runs leads a process
-/// group of its own (see `run_command`), and the groups are ended when this is dropped. A
-/// launcher that is killed outright leaves them running.
-#[cfg(target_os = "macos")]
+/// The same on macOS and Linux, which have no job objects: each program the build runs leads a
+/// process group of its own (see `run_command`), and the groups are ended when this is dropped,
+/// or the launcher closes ([`end_builds`]). A launcher that is killed outright leaves them
+/// running on macOS; on Linux the program it started itself ends with it.
+#[cfg(unix)]
 pub struct Job(std::sync::Mutex<Vec<libc::pid_t>>);
 
-#[cfg(target_os = "macos")]
+/// The groups of every [`Job`] there is.
+#[cfg(unix)]
+static BUILDING: std::sync::Mutex<Vec<libc::pid_t>> = std::sync::Mutex::new(Vec::new());
+
+/// Ends the build that runs, if one does, as the launcher closes: the threads of a program that
+/// ends are just gone, and nothing they hold is dropped. The update's thread gets no further
+/// than waiting for what was ended (see [`Job::forget`]): the next start offers to go on or to go
+/// back, which this one has no time left for.
+#[cfg(unix)]
+pub fn end_builds() {
+    let groups = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+    groups.iter().for_each(|group| end_group(*group));
+    std::mem::forget(groups);
+}
+
+#[cfg(unix)]
+fn end_group(group: libc::pid_t) {
+    if group > 1 {
+        // SAFETY: the group is one this launcher started; one that has ended is not there and
+        // the call only fails.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(unix)]
 impl Job {
     pub fn new() -> Option<Job> {
         Some(Job(std::sync::Mutex::new(Vec::new())))
     }
 
     pub fn add(&self, child: &std::process::Child) {
+        let group = child.id() as libc::pid_t;
+        BUILDING.lock().unwrap_or_else(|e| e.into_inner()).push(group);
         if let Ok(mut groups) = self.0.lock() {
-            groups.push(child.id() as libc::pid_t);
+            groups.push(group);
         }
     }
 
     /// A program given to it has ended and been waited for: its group's number may now be given
     /// to another program's, which must not be ended with the build's.
     pub fn forget(&self, child: &std::process::Child) {
+        let ended = child.id() as libc::pid_t;
+        BUILDING.lock().unwrap_or_else(|e| e.into_inner()).retain(|group| *group != ended);
         if let Ok(mut groups) = self.0.lock() {
-            groups.retain(|group| *group != child.id() as libc::pid_t);
+            groups.retain(|group| *group != ended);
         }
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl Drop for Job {
     fn drop(&mut self) {
         let groups = self.0.get_mut().map(std::mem::take).unwrap_or_default();
-        for group in groups.into_iter().filter(|group| *group > 1) {
-            // SAFETY: the group is one this launcher started; one that has ended is not there
-            // and the call only fails.
-            unsafe {
-                libc::killpg(group, libc::SIGKILL);
-            }
-        }
+        BUILDING.lock().unwrap_or_else(|e| e.into_inner()).retain(|group| !groups.contains(group));
+        groups.into_iter().for_each(end_group);
     }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub struct Job;
-
-#[cfg(not(any(windows, target_os = "macos")))]
-impl Job {
-    pub fn new() -> Option<Job> {
-        None
-    }
-
-    pub fn add(&self, _child: &std::process::Child) {}
-
-    pub fn forget(&self, _child: &std::process::Child) {}
 }
 
 /// One program the build runs.
@@ -329,9 +392,78 @@ fn long_checkout(dir: &Path) -> bool {
     cfg!(windows) && dir.as_os_str().len() > 110
 }
 
+/// What a program that builds with `cargo` (found as [`git::find_cargo`] says) is started with:
+/// no colours or progress bars in what it prints, its folder first on the `PATH` (the project's
+/// own build command starts Cargo by its name, and it may have been found off the `PATH`), and
+/// a short folder for Cargo's files where the checkout's own is deep, on Windows the Rust for
+/// Microsoft's tools where the default builds for the GNU ones (see [`msvc_toolchain`]), and the
+/// checkout's `target` folder for what is built, whatever the player's own Cargo settings say:
+/// the programs are looked for there.
+pub fn cargo_env(cargo: &Path, checkout: &Path) -> Vec<(String, String)> {
+    let mut env = vec![("CARGO_TERM_COLOR".to_string(), "never".to_string()), ("CARGO_TERM_PROGRESS_WHEN".to_string(), "never".to_string())];
+    env.push(("CARGO_TARGET_DIR".into(), std::path::absolute(checkout).unwrap_or_else(|_| checkout.to_path_buf()).join("target").to_string_lossy().into_owned()));
+    if let Some(dir) = cargo.parent() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(with) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path))) {
+            env.push(("PATH".into(), with.to_string_lossy().into_owned()));
+        }
+    }
+    if long_checkout(checkout) && std::env::var_os("CARGO_BUILD_BUILD_DIR").is_none() {
+        env.push(("CARGO_BUILD_BUILD_DIR".into(), "{cargo-cache-home}/build/{workspace-path-hash}".into()));
+    }
+    if let Some(toolchain) = msvc_toolchain(cargo, checkout) {
+        env.push(("RUSTUP_TOOLCHAIN".into(), toolchain));
+    }
+    env
+}
+
+/// Windows: the toolchain builds use where `cargo` is rustup's and its default Rust builds for
+/// Windows' GNU tools, which FaceShip does not build with (they find whatever MinGW is on the
+/// path: issue 1). It is rustup's stable Rust for Microsoft's tools, which setup and `sb4 build`
+/// install beside the default (the build tool's `GnuRust` says more), so rustup has it. Where it
+/// does not (taken away since), rustup installs it by itself if its auto-install is on (`rustup
+/// set auto-install`), and the build stops with rustup's own message if not: either is plainer
+/// than the GNU tools' errors. `None` where the toolchain is chosen otherwise: by
+/// `RUSTUP_TOOLCHAIN`, or a `rust-toolchain` file in the checkout or above.
+fn msvc_toolchain(cargo: &Path, checkout: &Path) -> Option<String> {
+    let checkout = std::path::absolute(checkout).unwrap_or_else(|_| checkout.to_path_buf());
+    if !cfg!(windows) || std::env::var_os("RUSTUP_TOOLCHAIN").is_some() || checkout.ancestors().any(|d| d.join("rust-toolchain.toml").is_file() || d.join("rust-toolchain").is_file()) {
+        return None;
+    }
+    rustups_twin(cargo, &checkout)
+}
+
+/// [`msvc_toolchain`], with nothing chosen already: what rustup's `rustc` beside `cargo` says of
+/// its host. `None` where `cargo` has no rustup beside it.
+fn rustups_twin(cargo: &Path, checkout: &Path) -> Option<String> {
+    let bin = cargo.parent()?;
+    let exe = std::env::consts::EXE_SUFFIX;
+    if !bin.join(format!("rustup{exe}")).is_file() {
+        return None;
+    }
+    let mut rustc = std::process::Command::new(bin.join(format!("rustc{exe}")));
+    rustc.arg("-vV");
+    if checkout.is_dir() {
+        rustc.current_dir(checkout);
+    }
+    git::hide_window(&mut rustc);
+    let out = rustc.output().ok().filter(|out| out.status.success())?;
+    msvc_twin_of(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// From what `rustc -vV` prints, where its host builds for Windows' GNU tools
+/// (`x86_64-pc-windows-gnu`, or `-gnullvm`), rustup's stable toolchain for Microsoft's tools on
+/// the same processor: `stable-x86_64-pc-windows-msvc`.
+fn msvc_twin_of(verbose: &str) -> Option<String> {
+    let host = verbose.lines().find_map(|line| line.strip_prefix("host:"))?.trim();
+    let arch = ["-pc-windows-gnullvm", "-pc-windows-gnu"].iter().find_map(|gnu| host.strip_suffix(gnu))?;
+    Some(format!("stable-{arch}-pc-windows-msvc"))
+}
+
 /// Everything an update needs to know.
 #[derive(Clone)]
 pub struct Plan {
+    /// The folder that is updated: a checkout, or a copy the setup program made.
     pub checkout: PathBuf,
     pub follow: Follow,
     pub files: Files,
@@ -359,24 +491,14 @@ impl Plan {
     /// the choices not made left to their defaults.
     pub fn for_checkout(checkout: &Path, follow: Follow, settings: &Path, extracted: &Path, choices: &Choices, wanted: &Wanted) -> Result<Plan, UpdateError> {
         let no_hd = !wanted.hd;
-        let cargo = find_program("cargo", &git::cargo_places()).ok_or(UpdateError::CargoMissing)?;
+        let cargo = git::find_cargo().ok_or(UpdateError::CargoMissing)?;
         let release = checkout.join("target").join("release");
-        let mut env = vec![("CARGO_TERM_COLOR".to_string(), "never".to_string()), ("CARGO_TERM_PROGRESS_WHEN".to_string(), "never".to_string())];
-        // The project's own build command starts cargo by its name, and it may have been found off
-        // the PATH.
-        if let Some(dir) = cargo.parent() {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            if let Ok(with) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path))) {
-                env.push(("PATH".into(), with.to_string_lossy().into_owned()));
-            }
-        }
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut env = cargo_env(&cargo, checkout);
         // From inside the app the update must make the app again, or it restarts from the old one.
         #[cfg(target_os = "macos")]
         if std::env::current_exe().is_ok_and(|exe| sb4_settings::app_bundle(&exe).is_some()) {
             env.push(("SB4_APP_REQUIRED".to_string(), "1".to_string()));
-        }
-        if long_checkout(checkout) && std::env::var_os("CARGO_BUILD_BUILD_DIR").is_none() {
-            env.push(("CARGO_BUILD_BUILD_DIR".into(), "{cargo-cache-home}/build/{workspace-path-hash}".into()));
         }
         let tool = BuildCommand {
             program: cargo,
@@ -406,7 +528,7 @@ impl Plan {
         Ok(Plan {
             checkout: checkout.to_path_buf(),
             follow,
-            files: Files::beside(settings),
+            files: Files::of(settings, checkout),
             no_hd,
             commands: vec![tool, build],
             programs,
@@ -415,6 +537,64 @@ impl Plan {
             running: |exe| crate::saves::process_running(exe).is_some(),
             resume: None,
         })
+    }
+
+    /// The plan for a copy the setup program made, in the folder `root`: the newer release's setup
+    /// program is run on it with its questions answered (see [`super::copy`]), told the same
+    /// choices as the build command is in a checkout. Which program that is, is known once it
+    /// has been downloaded: its command has no program until then.
+    ///
+    /// Nothing but the programs is touched outside the folder: the shortcuts, the Steam entry
+    /// and the desktop's menu entry stay as the player has them.
+    ///
+    /// `game` is the folder of the game's files the launcher plays from. The setup program is told of
+    /// it: left to itself it takes what is in the copy's own folder, which may be another version
+    /// than the one the player has changed to since.
+    pub fn for_copy(root: &Path, settings: &Path, choices: &Choices, wanted: &Wanted, game: Option<&Path>) -> Plan {
+        let release = root.join("target").join("release");
+        // (The setup program finds Rust itself, and installs or renews it where it has to; told
+        // of the Cargo found here, it builds with the one the launcher would.)
+        let mut env = match git::find_cargo() {
+            Some(cargo) => cargo_env(&cargo, root),
+            None => vec![("CARGO_TERM_COLOR".to_string(), "never".to_string()), ("CARGO_TERM_PROGRESS_WHEN".to_string(), "never".to_string())],
+        };
+        #[cfg(target_os = "macos")]
+        if std::env::current_exe().is_ok_and(|exe| sb4_settings::app_bundle(&exe).is_some()) {
+            env.push(("SB4_APP_REQUIRED".to_string(), "1".to_string()));
+        }
+        // `--yes` lets the setup program renew what it installed itself (Rust, its own toolchain
+        // and libraries); what the system's administrator has to allow (a password for the
+        // system's packages, Windows' question for Microsoft's tools, Apple's installer) is not
+        // for a run nobody may be watching, which an update that installs by itself is.
+        env.push(("SB4_NO_ADMIN".to_string(), "1".to_string()));
+        let mut args: Vec<OsString> = ["setup", "--yes", "--no-start", "--no-shortcuts", "--no-steam", "--no-desktop", "--out"].map(OsString::from).to_vec();
+        args.push(root.as_os_str().to_os_string());
+        if let Some(game) = game {
+            args.insert(1, game.as_os_str().to_os_string());
+        }
+        for part in Part::ALL {
+            if let Some(on) = choices.get(part) {
+                args.push(format!("--{}{}", if on { "" } else { "no-" }, part.id()).into());
+            }
+        }
+        let setup = BuildCommand { program: PathBuf::new(), args, dir: root.to_path_buf(), env, step: Some((3, "Running the setup program".into())) };
+        let mut programs = logic::program_files(&release, "sb4-launcher");
+        programs.extend(logic::program_files(&release, "sb4"));
+        let game = logic::program_files(&root.join("game").join("target").join("release"), "sb4-game");
+        let game_exe = game[0].clone();
+        programs.extend(game);
+        Plan {
+            checkout: root.to_path_buf(),
+            follow: Follow::Releases,
+            files: Files::of(settings, root),
+            no_hd: !wanted.hd,
+            commands: vec![setup],
+            programs,
+            in_use: logic::is_running,
+            game: game_exe,
+            running: |exe| crate::saves::process_running(exe).is_some(),
+            resume: None,
+        }
     }
 
     /// The folders programs are built into, where leftovers of an update are looked for.
@@ -465,7 +645,7 @@ fn only_names_the_step(line: &str) -> bool {
 
 /// Runs one program of the build, feeding what it prints to the progress and calling `meanwhile`
 /// about twice a second. Returns its exit code and the last line that said what went wrong.
-fn run_command(
+pub(super) fn run_command(
     command: &BuildCommand,
     job: Option<&Job>,
     log: &mut Log,
@@ -476,6 +656,8 @@ fn run_command(
 ) -> Result<(i32, String), UpdateError> {
     let mut process = Command::new(&command.program);
     process.args(&command.args).current_dir(&command.dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // (It would send what Cargo builds to a folder named for it, where nothing looks.)
+    process.env_remove("CARGO_BUILD_TARGET");
     for (name, value) in &command.env {
         process.env(name, value);
     }
@@ -488,16 +670,21 @@ fn run_command(
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
         process.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         // A group of its own, so that the `Job` can end it with everything it has started; and
-        // a lower priority, so that the Mac stays pleasant to use while it builds.
+        // a lower priority, so that the computer stays pleasant to use while it builds.
         process.process_group(0);
-        // SAFETY: only `setpriority` runs between the fork and the exec, which is safe there.
+        // SAFETY: only system calls that are safe there run between the fork and the exec.
         unsafe {
             process.pre_exec(|| {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                // A group of its own does not hear Ctrl+C in the launcher's terminal: it ends
+                // with the launcher however that ends. (With the thread that started it, to be
+                // exact, which waits for it.)
+                #[cfg(target_os = "linux")]
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
                 Ok(())
             });
         }
@@ -575,7 +762,7 @@ fn run_command(
 }
 
 /// Cuts a line of the build's complaint to something that fits a screen.
-fn short_line(text: &str) -> String {
+pub(super) fn short_line(text: &str) -> String {
     let text = text.trim();
     let text = text.strip_prefix("error: ").unwrap_or(text);
     if text.chars().count() > 150 {
@@ -585,9 +772,30 @@ fn short_line(text: &str) -> String {
     }
 }
 
+/// Which programs are moved aside before the build: those that run, whose files it could not write
+/// over, and the game's in any case. (The build links the game before it is done: one that fails or
+/// is broken off after that would leave the new game to the old launcher.)
+pub(super) fn to_put_aside(plan: &Plan) -> impl Fn(&Path) -> bool + '_ {
+    |program| program == plan.game || (plan.in_use)(program)
+}
+
+/// Puts the programs moved aside back, and with the game's the note of what it was built from away,
+/// which is the new one's once a build has begun (`built`): the next try would take the old game
+/// for the new.
+pub(super) fn put_back(plan: &Plan, asides: &[Aside], built: bool) {
+    logic::put_back(asides);
+    if !built {
+        return;
+    }
+    let game = logic::program_files(&plan.checkout.join("game").join("target").join("release"), "sb4-game");
+    if let Some(program) = asides.iter().map(|aside| &aside.original).find(|program| **program == plan.game || Some(*program) == game.first()) {
+        sb4_settings::built::Programs::forget(program);
+    }
+}
+
 /// Keeps in the saved state which programs were moved aside: the way back, also for the next
 /// start should this launcher be ended now.
-fn note_asides(plan: &Plan, saved: &mut Saved, moved: Vec<Aside>, log: &mut Log) {
+pub(super) fn note_asides(plan: &Plan, saved: &mut Saved, moved: Vec<Aside>, log: &mut Log) {
     for aside in &moved {
         log.line(&format!("moved aside: {} -> {}", aside.original.display(), aside.aside.display()));
     }
@@ -611,7 +819,7 @@ fn apply(
 ) -> Result<Option<String>, UpdateError> {
     // The running program (and a running game) holds its file: Windows lets it be renamed but not
     // written over, so a new one is linked into the place it leaves.
-    let moved = logic::put_aside(&plan.programs, plan.in_use).map_err(|e| UpdateError::Refused(format!("A running program could not be moved out of the way: {e}. Nothing was changed.")))?;
+    let moved = logic::put_aside(&plan.programs, to_put_aside(plan)).map_err(|e| UpdateError::Refused(format!("A running program could not be moved out of the way: {e}. Nothing was changed.")))?;
     note_asides(plan, saved, moved, log);
     progress.at(2, "Getting the new version");
     report(progress);
@@ -620,7 +828,23 @@ fn apply(
     }
     git::move_to(git, target)?;
     log.line(&format!("now at {target}"));
+    run_commands(plan, &plan.commands, saved, log, progress, report)
+}
 
+/// Runs the build's programs in turn, stopping at the first that fails. Returns what the build
+/// could not do though the rest of it went through.
+pub(super) fn run_commands(
+    plan: &Plan,
+    commands: &[BuildCommand],
+    saved: &mut Saved,
+    log: &mut Log,
+    progress: &mut Progress,
+    report: &mut dyn FnMut(&Progress),
+) -> Result<Option<String>, UpdateError> {
+    if !commands.is_empty() {
+        saved.built = true;
+        saved.write(&plan.files.state);
+    }
     // The game's program files, which are moved aside too when the game is started meanwhile, from
     // the old program: else the new one could not be put in its place.
     let of_the_game: Vec<&PathBuf> = plan.programs.iter().filter(|p| plan.game.parent().is_some_and(|dir| p.starts_with(dir))).collect();
@@ -639,7 +863,7 @@ fn apply(
     };
     let job = Job::new();
     let mut note = None;
-    for command in &plan.commands {
+    for command in commands {
         if let Some((number, what)) = &command.step {
             progress.at(*number, what);
             report(progress);
@@ -665,24 +889,30 @@ pub fn run_update(plan: &Plan, report: &mut dyn FnMut(&Progress)) -> Result<Done
     progress.at(1, "Checking this copy");
     report(&progress);
 
-    let (from, target, tag) = match &plan.resume {
-        Some(saved) => (saved.from.clone(), saved.to.clone(), saved.tag.clone()),
-        None => {
-            let checked = git::check(&git, plan.follow).map_err(plain_failure)?;
-            match checked.found {
-                Found::Release { release, .. } => (checked.installed.commit, release.commit, release.tag),
-                Found::Change { commit, .. } => (checked.installed.commit, commit, String::new()),
-                Found::UpToDate | Found::NoRelease => return Err(plain_failure(UpdateError::Refused("There is nothing new to install.".into()))),
-            }
-        }
-    };
     let head = git.ok(&["rev-parse", "HEAD"]).map_err(plain_failure)?.trim().to_string();
-    if plan.resume.is_some() && head != from && head != target {
+    // One that was broken off and is still on record is what is gone on with, also when it was not
+    // asked for as that: starting afresh would throw away its way back, the old programs.
+    let broken_off = plan.resume.clone().or_else(|| Saved::read(&plan.files.state)).filter(|saved| head == saved.from || head == saved.to);
+    if plan.resume.is_some() && broken_off.is_none() {
         let _ = std::fs::remove_file(&plan.files.state);
         return Err(plain_failure(UpdateError::Refused("This copy has moved on since the update was broken off, so it is left as it is.".into())));
     }
-    git::refuse_unsafe(&git, plan.resume.is_some()).map_err(plain_failure)?;
-    let asides = match &plan.resume {
+    let (from, target, tag) = match &plan.resume {
+        Some(saved) => (saved.from.clone(), saved.to.clone(), saved.tag.clone()),
+        None => {
+            // The newest there is, from where the broken-off one began.
+            let checked = git::check(&git, plan.follow).map_err(plain_failure)?;
+            let from = broken_off.as_ref().map_or(checked.installed.commit, |saved| saved.from.clone());
+            match (checked.found, &broken_off) {
+                (Found::Release { release, .. }, _) => (from, release.commit, release.tag),
+                (Found::Change { commit, .. }, _) => (from, commit, String::new()),
+                (Found::UpToDate | Found::NoRelease, Some(saved)) => (from, saved.to.clone(), saved.tag.clone()),
+                (Found::UpToDate | Found::NoRelease, None) => return Err(plain_failure(UpdateError::Refused("There is nothing new to install.".into()))),
+            }
+        }
+    };
+    git::refuse_unsafe(&git, broken_off.is_some()).map_err(plain_failure)?;
+    let asides = match &broken_off {
         // With a state that does not say, they are looked for beside the programs.
         Some(saved) => saved.asides.clone().unwrap_or_else(|| logic::find_aside(&Plan::program_dirs(&plan.checkout))),
         // Old programs of an update that went through are no way back from this one.
@@ -691,7 +921,8 @@ pub fn run_update(plan: &Plan, report: &mut dyn FnMut(&Progress)) -> Result<Done
             Vec::new()
         }
     };
-    let mut saved = Saved { from: from.clone(), to: target.clone(), tag: tag.clone(), asides: Some(asides) };
+    let built = broken_off.as_ref().is_some_and(|saved| saved.built);
+    let mut saved = Saved { from: from.clone(), to: target.clone(), tag: tag.clone(), built, asides: Some(asides) };
     saved.write(&plan.files.state);
     log.line(&format!("update from {from} to {target} {tag}"));
 
@@ -704,7 +935,7 @@ pub fn run_update(plan: &Plan, report: &mut dyn FnMut(&Progress)) -> Result<Done
         }
         Err(error) => {
             log.line(&format!("failed: {}", error.plain()));
-            logic::put_back(saved.asides.as_deref().unwrap_or_default());
+            put_back(plan, saved.asides.as_deref().unwrap_or_default(), saved.built);
             let moved = git.ok(&["rev-parse", "HEAD"]).map(|h| h.trim() != from).unwrap_or(true);
             let back = if !moved {
                 let _ = std::fs::remove_file(&plan.files.state);
@@ -744,7 +975,7 @@ fn go_back_in(plan: &Plan, saved: &Saved, dirs: &[PathBuf]) -> Result<(), Update
     }
     git::go_back_to(&git, &saved.from)?;
     let asides = saved.asides.clone().unwrap_or_else(|| logic::find_aside(dirs));
-    logic::put_back(&asides);
+    put_back(plan, &asides, saved.built);
     let _ = std::fs::remove_file(&plan.files.state);
     Ok(())
 }
@@ -879,6 +1110,32 @@ mod tests {
     }
 
     #[test]
+    fn what_fails_before_the_build_leaves_the_games_note_of_its_sources() {
+        let (f, first, _) = two_releases("early");
+        std::fs::create_dir_all(f.root.join("settings")).unwrap();
+        let (game, note) = (f.root.join("sb4-game.exe"), f.root.join("sources.txt"));
+        std::fs::write(&game, "old game").unwrap();
+        std::fs::write(&note, "of the old game").unwrap();
+        // The new version has a file that is the player's own here, which git does not write over.
+        std::fs::write(f.work.join("new.txt"), "new\n").unwrap();
+        git_in(&f.work, &["add", "new.txt"]);
+        git_in(&f.work, &["commit", "--quiet", "-m", "third"]);
+        f.tag("v1.2.0", "Third");
+        f.push();
+        std::fs::write(f.clone.join("new.txt"), "mine\n").unwrap();
+        let mut plan = plan(&f, fake_build(&f.root, "bad", 3, None), vec![game.clone()]);
+        plan.game = game.clone();
+        run_update(&plan, &mut |_| {}).unwrap_err();
+        assert_eq!((head(&f), std::fs::read_to_string(&game).unwrap()), (first.clone(), "old game".to_string()));
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "of the old game", "nothing was built");
+        // Once the build has begun, it may be of the new one.
+        std::fs::remove_file(f.clone.join("new.txt")).unwrap();
+        run_update(&plan, &mut |_| {}).unwrap_err();
+        assert_eq!((head(&f), std::fs::read_to_string(&game).unwrap()), (first, "old game".to_string()));
+        assert!(!note.exists());
+    }
+
+    #[test]
     fn a_build_that_cannot_start_goes_back_too() {
         let (f, first, _) = two_releases("nostart");
         std::fs::create_dir_all(f.root.join("settings")).unwrap();
@@ -995,7 +1252,7 @@ mod tests {
         // aside and a new half-made one, the state saved, no lock held.
         git_in(&f.clone, &["fetch", "--quiet", "--tags"]);
         git_in(&f.clone, &["merge", "--quiet", "--ff-only", &second]);
-        let saved = Saved { from: first.clone(), to: second.clone(), tag: "v1.1.0".into(), asides: None };
+        let saved = Saved { from: first.clone(), to: second.clone(), tag: "v1.1.0".into(), built: true, asides: None };
         saved.write(&plan.files.state);
         std::fs::rename(&program, f.root.join("sb4-launcher.exe.old")).unwrap();
         std::fs::write(&program, "half made").unwrap();
@@ -1046,10 +1303,61 @@ mod tests {
         std::fs::write(&program, "new program").unwrap();
         let build = fake_build(&f.root, "bad", 3, Some(&program));
         let mut plan = plan(&f, build, vec![program.clone()]);
-        plan.resume = Some(Saved { from: first.clone(), to: second, tag: "v1.1.0".into(), asides: Some(vec![Aside { original: program.clone(), aside }]) });
+        plan.resume = Some(Saved { from: first.clone(), to: second, tag: "v1.1.0".into(), built: true, asides: Some(vec![Aside { original: program.clone(), aside }]) });
         assert_eq!(run_update(&plan, &mut |_| {}).unwrap_err().back, Back::Done);
         assert_eq!(head(&f), first);
         assert_eq!(std::fs::read_to_string(&program).unwrap(), "old program");
+    }
+
+    #[test]
+    fn a_broken_off_update_is_gone_on_with_though_it_was_not_asked_for_as_that() {
+        let (f, first, second) = two_releases("resume-unasked");
+        std::fs::create_dir_all(f.root.join("settings")).unwrap();
+        let game = f.root.join("sb4-game.exe");
+        git_in(&f.clone, &["fetch", "--quiet", "--tags"]);
+        git_in(&f.clone, &["merge", "--quiet", "--ff-only", &second]);
+        let aside = f.root.join("sb4-game.exe.old");
+        std::fs::write(&aside, "old game").unwrap();
+        std::fs::write(&game, "new game").unwrap();
+        std::fs::write(f.root.join("sources.txt"), "of the new game").unwrap();
+        let mut plan = plan(&f, fake_build(&f.root, "bad", 3, None), vec![game.clone()]);
+        plan.game = game.clone();
+        plan.in_use = |_| false;
+        let saved = Saved { from: first.clone(), to: second.clone(), tag: "v1.1.0".into(), built: true, asides: Some(vec![Aside { original: game.clone(), aside }]) };
+        saved.write(&plan.files.state);
+        // Refused (a file changed by hand): what was broken off stays on record.
+        std::fs::write(f.clone.join("file.txt"), "by hand").unwrap();
+        assert!(matches!(run_update(&plan, &mut |_| {}).unwrap_err().error, UpdateError::Refused(_)));
+        assert_eq!(interrupted(&plan.files), Some(saved));
+        git_in(&f.clone, &["checkout", "--quiet", "--", "file.txt"]);
+        // Asked for as an update of a copy whose source is the newest: it is built all the same, and
+        // what does not work goes back to where the first one began, with the game from then.
+        assert_eq!(run_update(&plan, &mut |_| {}).unwrap_err().back, Back::Done);
+        assert_eq!(head(&f), first);
+        assert_eq!(std::fs::read_to_string(&game).unwrap(), "old game");
+        assert!(!f.root.join("sources.txt").exists(), "the note was of the new game");
+    }
+
+    #[test]
+    fn what_was_broken_off_is_kept_in_the_copy_it_is_of() {
+        let root = std::env::temp_dir().join(format!("sb4-updates-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let settings = root.join("settings").join("settings.toml");
+        std::fs::create_dir_all(root.join("settings")).unwrap();
+        let (one, two) = (root.join("one"), root.join("two"));
+        let program = one.join("target").join("release").join("a.exe");
+        let saved = Saved { from: "a".into(), to: "b".into(), tag: String::new(), built: true, asides: Some(vec![Aside { aside: program.with_extension("exe.old"), original: program }]) };
+        // Kept beside the settings by an earlier launcher: the other copy leaves it alone, and the
+        // one whose programs it names takes it.
+        let shared = Files::beside(&settings);
+        saved.write(&shared.state);
+        assert_eq!(interrupted(&Files::of(&settings, &two)), None);
+        assert!(shared.state.exists());
+        assert_eq!(interrupted(&Files::of(&settings, &one)), Some(saved.clone()));
+        assert!(!shared.state.exists());
+        assert_eq!(interrupted(&Files::of(&settings, &one)), Some(saved));
+        assert_eq!(interrupted(&Files::of(&settings, &two)), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1064,7 +1372,7 @@ mod tests {
         std::fs::write(release.join("sb4-launcher.exe.old"), "old program").unwrap();
         std::fs::write(&program, "new program").unwrap();
         let mut plan = plan(&f, fake_build(&f.root, "bad", 3, Some(&program)), vec![program.clone()]);
-        plan.resume = Some(Saved { from: first.clone(), to: second, tag: "v1.1.0".into(), asides: None });
+        plan.resume = Some(Saved { from: first.clone(), to: second, tag: "v1.1.0".into(), built: true, asides: None });
         assert_eq!(run_update(&plan, &mut |_| {}).unwrap_err().back, Back::Done);
         assert_eq!(std::fs::read_to_string(&program).unwrap(), "old program");
     }
@@ -1116,7 +1424,8 @@ mod tests {
         run_update(&plan, &mut |_| {}).unwrap();
         starts.join().unwrap();
         let log = std::fs::read_to_string(&plan.files.log).unwrap();
-        assert_eq!(log.matches("moved aside").count(), 1, "{log}");
+        // (Once before the build, as always, and again when it started from the copy left there.)
+        assert_eq!(log.matches("moved aside").count(), 2, "{log}");
         assert_eq!(std::fs::read_to_string(&program).unwrap(), "old game", "and a copy stays in its place");
     }
 
@@ -1135,6 +1444,30 @@ mod tests {
         let failure = run_update(&plan, &mut |_| {}).unwrap_err();
         assert!(failure.error.plain().contains("could not compile"), "{}", failure.error.plain());
         assert!(std::fs::read_to_string(&plan.files.log).unwrap().contains("building the game failed (exit code: 101)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_job_that_is_dropped_ends_what_its_programs_started_too() {
+        use std::os::unix::process::CommandExt;
+        // A program that starts another, says which, and waits for it, as cargo does rustc.
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 60 & echo $!; wait"]).stdout(Stdio::piped()).process_group(0);
+        let mut child = command.spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let started: u32 = line.trim().parse().unwrap();
+        assert!(process_alive(started));
+        let job = Job::new().unwrap();
+        job.add(&child);
+        drop(job);
+        assert!(child.wait().unwrap().code().is_none(), "ended by a signal");
+        let since = Instant::now();
+        while process_alive(started) && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!process_alive(started));
+        assert!(!BUILDING.lock().unwrap().contains(&(child.id() as libc::pid_t)));
     }
 
     #[cfg(windows)]
@@ -1170,7 +1503,7 @@ mod tests {
         assert!(release.join("a.exe.old").exists());
         drop(lock);
         // Broken off: the old one is kept as a way back.
-        Saved { from: "a".into(), to: "b".into(), tag: String::new(), asides: None }.write(&files.state);
+        Saved { from: "a".into(), to: "b".into(), tag: String::new(), built: true, asides: None }.write(&files.state);
         settle_at_start(&root, &files);
         assert!(release.join("a.exe.old").exists());
         // Finished (no state): it goes.
@@ -1209,5 +1542,25 @@ mod tests {
         assert_eq!(std::env::split_paths(path).next().as_deref(), with_hd.commands[0].program.parent());
         assert_eq!(short_line("error: could not compile `sb4-look` (lib) due to 1 previous error"), "could not compile `sb4-look` (lib) due to 1 previous error");
         assert!(short_line(&"x".repeat(400)).chars().count() <= 150);
+    }
+
+    #[test]
+    fn a_rust_for_the_gnu_tools_builds_with_its_twin_for_microsofts() {
+        let gnu = "rustc 1.100.1 (3acc79c0c 2026-11-27)\nbinary: rustc\nhost: x86_64-pc-windows-gnu\nrelease: 1.100.1\n";
+        assert_eq!(msvc_twin_of(gnu).as_deref(), Some("stable-x86_64-pc-windows-msvc"));
+        assert_eq!(msvc_twin_of(&gnu.replace("x86_64-pc-windows-gnu", "aarch64-pc-windows-gnullvm")).as_deref(), Some("stable-aarch64-pc-windows-msvc"));
+        for host in ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            assert_eq!(msvc_twin_of(&gnu.replace("x86_64-pc-windows-gnu", host)), None, "{host}");
+        }
+        assert_eq!(msvc_twin_of(""), None);
+        // A cargo that is not rustup's (none beside it) is left as it is: nothing is run. (Asked
+        // past the check of `RUSTUP_TOOLCHAIN`, which rustup sets for the tests it runs.)
+        let lone = std::env::temp_dir().join(format!("sb4-lone-cargo-{}", std::process::id()));
+        std::fs::create_dir_all(&lone).unwrap();
+        std::fs::write(lone.join(format!("rustc{}", std::env::consts::EXE_SUFFIX)), b"not run").unwrap();
+        assert_eq!(rustups_twin(&lone.join("cargo"), &lone), None);
+        assert_eq!(msvc_toolchain(&lone.join("cargo"), &lone), None);
+        assert!(cargo_env(&lone.join("cargo"), &lone).iter().all(|(name, _)| name != "RUSTUP_TOOLCHAIN"));
+        let _ = std::fs::remove_dir_all(&lone);
     }
 }

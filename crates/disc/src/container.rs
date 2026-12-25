@@ -27,7 +27,13 @@ pub trait DiscImage {
 
 /// Opens a disc image, detecting the container from its first bytes.
 pub fn open_image(path: &Path) -> Result<Box<dyn DiscImage>> {
-    let mut file = File::open(path)?;
+    open_image_file(File::open(path)?)
+}
+
+/// The same for an image that is open already, read from its start: on Android the system's file
+/// picker gives an open file, and no path that can be opened again.
+pub fn open_image_file(mut file: File) -> Result<Box<dyn DiscImage>> {
+    file.seek(SeekFrom::Start(0))?;
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;

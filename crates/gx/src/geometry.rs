@@ -5,10 +5,17 @@
 //! between them (only no-ops): draws that follow each other with the same state are merged into
 //! one anyway. A run is found again by the address it starts at and the vertex layout the
 //! registers describe. What it was made from stays valid while the run's own bytes and the parts
-//! of the arrays it read are unchanged. Memory is watched in fixed-size chunks, each hashed
-//! the first time it is needed in a frame; a chunk that changed lately belongs to something the
-//! game keeps rewriting (a skinned model's vertices, a list built every frame), and anything
-//! made from it is decoded again each time instead of being kept.
+//! of the arrays it read are unchanged. Memory is watched in fixed-size chunks; a chunk that
+//! changed lately belongs to something the game keeps rewriting (a skinned model's vertices, a
+//! list built every frame), and anything made from it is decoded again each time instead of being
+//! kept.
+//!
+//! The first and the last chunk of what a run read are hashed at each display list call, since the
+//! game's code runs between them. Those in between only once after each point where the console
+//! would see memory rewritten: a new picture, a drawing the game waited for, and the command that
+//! empties the vertex cache, which it must give before rewritten arrays are read. A model's lists
+//! all read the same arrays, from one end to the other, which were hashed again for every one of
+//! them.
 
 use crate::frame::Topology;
 use crate::hash::{FastMap, hash_block};
@@ -24,7 +31,7 @@ const CHUNKS: usize = ((MEM1_SIZE + MEM2_SIZE) >> CHUNK_SHIFT) as usize;
 /// Frames a chunk must have gone unchanged before geometry made from it is kept, and the
 /// fewer it must when it has changed only once (or long since): memory a level has just loaded
 /// is written once and then stays as it is, and decoding what it holds again in each of ten
-/// frames takes longer than a frame for a model the size of the Starship's.
+/// frames takes longer than a frame for a model the size of Starship Mario's.
 const STABLE_FRAMES: u32 = 10;
 const STABLE_FRAMES_NEW: u32 = 0;
 
@@ -115,6 +122,9 @@ pub struct GeometryCache {
     /// memory, so what a chunk held is looked at again for each. (There are thousands in a
     /// frame: 32 bits would run out within a day's play.)
     time: u64,
+    /// The time from which a chunk looked at is not looked at again, inside what a run read (see
+    /// the module's words, and [`GeometryCache::begin_epoch`]).
+    epoch: u64,
     kept_bytes: usize,
     new_bytes: usize,
     scratch: Vec<u32>,
@@ -179,6 +189,7 @@ impl GeometryCache {
             next_id: 0,
             frame: 1,
             time: 1,
+            epoch: 1,
             kept_bytes: 0,
             new_bytes: 0,
             scratch: Vec::new(),
@@ -194,8 +205,15 @@ impl GeometryCache {
     /// Starts frame `frame` (counting from 1).
     pub fn begin_frame(&mut self, frame: u64) {
         self.frame = frame as u32;
-        self.time += 1;
+        self.begin_epoch();
         self.new_bytes = 0;
+    }
+
+    /// The console would see from here on what the game has rewritten: everything is looked at
+    /// again. (The time moves on first, or what the list just before looked at would still count.)
+    pub fn begin_epoch(&mut self) {
+        self.time += 1;
+        self.epoch = self.time;
     }
 
     /// A display list is called: the game may have written memory since the last one.
@@ -203,12 +221,17 @@ impl GeometryCache {
         self.time += 1;
     }
 
-    /// Hashes a chunk if it has not been hashed since the last display list call, noting
-    /// whether it changed.
+    /// From when on a look at `chunk`, one of `first..=last`, still counts.
     #[inline]
-    fn touch(&mut self, mem: Mem, chunk: u32) {
+    fn since(&self, chunk: u32, first: u32, last: u32) -> u64 {
+        if chunk == first || chunk == last { self.time } else { self.epoch }
+    }
+
+    /// Hashes a chunk if it has not been hashed since the time `since`, noting whether it changed.
+    #[inline]
+    fn touch(&mut self, mem: Mem, chunk: u32, since: u64) {
         let c = &mut self.chunks[chunk as usize];
-        if c.checked == self.time {
+        if c.checked >= since {
             return;
         }
         let hash = mem.bytes(chunk_address(chunk), CHUNK_SIZE).map_or(0, |b| hash_block(b, 0));
@@ -222,13 +245,14 @@ impl GeometryCache {
         c.checked = self.time;
     }
 
-    /// Whether every chunk in `ranges` has been the same for long enough (after hashing the
-    /// ones not hashed in this frame).
-    fn all_stable(&mut self, mem: Mem, ranges: &[(u32, u32)]) -> bool {
+    /// Whether every chunk in `ranges` has been the same for long enough, after looking at the
+    /// ones that are due (`all`: at every one not looked at for this very list).
+    fn all_stable(&mut self, mem: Mem, ranges: &[(u32, u32)], all: bool) -> bool {
         let mut stable = true;
         for &(first, last) in ranges {
             for chunk in first..=last {
-                self.touch(mem, chunk);
+                let since = if all { self.time } else { self.since(chunk, first, last) };
+                self.touch(mem, chunk, since);
                 let c = &self.chunks[chunk as usize];
                 stable &= self.frame - c.changed >= if c.changes > 1 { STABLE_FRAMES } else { STABLE_FRAMES_NEW };
             }
@@ -258,7 +282,7 @@ impl GeometryCache {
         let (built, deps) = (e.built, std::mem::take(&mut e.deps));
         let valid = deps.iter().all(|&(first, last)| {
             (first..=last).all(|chunk| {
-                self.touch(mem, chunk);
+                self.touch(mem, chunk, self.since(chunk, first, last));
                 self.chunks[chunk as usize].changed_at <= built
             })
         });
@@ -287,8 +311,9 @@ impl GeometryCache {
 
     /// What a run decoded to is known (`footprint` says what it read from arrays): keeps it
     /// under a new id if everything it was made from has been unchanged for long enough, and
-    /// there is room. `vertices` and `indices` are the sizes of what was decoded; with checking
-    /// on, `reference` is the decoded data itself.
+    /// there is room. `bytes` is the size of what was decoded; `within_one` gives
+    /// [`Kept::within_one`] of a run that is kept, and with checking on `reference` the decoded
+    /// data itself.
     #[allow(clippy::too_many_arguments)]
     pub fn keep(
         &mut self,
@@ -299,6 +324,7 @@ impl GeometryCache {
         footprint: &Footprint,
         run: Kept,
         bytes: usize,
+        within_one: impl FnOnce() -> u8,
         reference: impl FnOnce() -> (Vec<u8>, Vec<u32>),
     ) -> Option<Kept> {
         let mut ranges = Vec::with_capacity(4);
@@ -307,13 +333,17 @@ impl GeometryCache {
             inside &= Self::add_range(&mut ranges, lo, hi.wrapping_sub(lo));
         }
         // Looked at in any case, so that what changes often is known to.
-        let stable = inside && self.all_stable(mem, &ranges);
-        if !stable || bytes > MAX_NEW_BYTES_PER_FRAME || self.new_bytes + bytes > MAX_NEW_BYTES_PER_FRAME || self.kept_bytes + bytes > MAX_KEPT_BYTES {
+        let stable = inside && self.all_stable(mem, &ranges, false);
+        let room = bytes <= MAX_NEW_BYTES_PER_FRAME && self.new_bytes + bytes <= MAX_NEW_BYTES_PER_FRAME && self.kept_bytes + bytes <= MAX_KEPT_BYTES;
+        // What is kept is what memory holds now, all of it: one more look, at the chunks an
+        // earlier list's look still counted for. (Memory rewritten since, and put back as it was
+        // before the next look, would leave the run as it is this moment for good.)
+        if !stable || !room || !self.all_stable(mem, &ranges, true) {
             self.stats.streamed += 1;
             return None;
         }
         self.next_id += 1;
-        let kept = Kept { id: self.next_id, ..run };
+        let kept = Kept { id: self.next_id, within_one: within_one(), ..run };
         ranges.sort_unstable();
         ranges.dedup();
         let entry = Entry {
@@ -382,7 +412,77 @@ mod tests {
     fn keep(cache: &mut GeometryCache, mem: Mem, array: u32, layout: &[u32]) -> Option<Kept> {
         let mut footprint = Footprint::default();
         footprint.arrays[0] = (array, array + 16);
-        cache.keep(mem, LIST, 64, layout, &footprint, kept(), 100, || (Vec::new(), Vec::new()))
+        cache.keep(mem, LIST, 64, layout, &footprint, kept(), 100, || 0, || (Vec::new(), Vec::new()))
+    }
+
+    /// A run that read a whole model's array: `CHUNKS_READ` chunks from `MODEL`.
+    const MODEL: u32 = 0x3000;
+    const CHUNKS_READ: u32 = 8;
+
+    fn keep_model(cache: &mut GeometryCache, mem: Mem) -> Option<Kept> {
+        let mut footprint = Footprint::default();
+        footprint.arrays[0] = (MODEL, MODEL + CHUNKS_READ * CHUNK_SIZE);
+        cache.keep(mem, LIST, 64, &[1], &footprint, kept(), 100, || 0, || (Vec::new(), Vec::new()))
+    }
+
+    #[test]
+    fn a_models_arrays_are_hashed_once_for_all_its_lists() {
+        let mem = Mem::new();
+        let mut cache = GeometryCache::new(false);
+        cache.begin_frame(1);
+        let id = keep_model(&mut cache, mem).unwrap().id;
+        cache.begin_frame(2);
+        let mut hashed = Vec::new();
+        for _ in 0..3 {
+            cache.begin_list();
+            let before = cache.stats.hashed;
+            assert_eq!(cache.find(mem, LIST, 64, &[1], &mut Vec::new()).map(|k| k.id), Some(id));
+            hashed.push((cache.stats.hashed - before) / CHUNK_SIZE as u64);
+        }
+        // The list's own chunk, and the array: whole, then its two ends.
+        assert_eq!(hashed, vec![1 + CHUNKS_READ as u64, 3, 3]);
+    }
+
+    #[test]
+    fn an_array_rewritten_after_the_drawing_was_waited_for_is_noticed_in_the_same_frame() {
+        let mem = Mem::new();
+        let mut cache = GeometryCache::new(false);
+        cache.begin_frame(1);
+        let id = keep_model(&mut cache, mem).unwrap().id;
+        cache.begin_frame(2);
+        cache.begin_list();
+        let mut dropped = Vec::new();
+        assert!(cache.find(mem, LIST, 64, &[1], &mut dropped).is_some());
+        cache.begin_epoch();
+        mem.w8(MODEL + 3 * CHUNK_SIZE, 0x77);
+        cache.begin_list();
+        assert!(cache.find(mem, LIST, 64, &[1], &mut dropped).is_none());
+        assert_eq!(dropped, vec![id]);
+    }
+
+    #[test]
+    fn what_is_kept_is_what_memory_holds_as_it_is_kept() {
+        let mem = Mem::new();
+        let mut cache = GeometryCache::new(false);
+        cache.begin_frame(1);
+        let id = keep_model(&mut cache, mem).unwrap().id;
+        cache.begin_frame(200);
+        cache.begin_list();
+        assert!(cache.find(mem, LIST, 64, &[1], &mut Vec::new()).is_some());
+        // Rewritten with nothing said, and a second run made from it as it is now; then put back.
+        let inside = MODEL + 3 * CHUNK_SIZE;
+        mem.w8(inside, 0x77);
+        cache.begin_list();
+        let mut footprint = Footprint::default();
+        footprint.arrays[0] = (MODEL, MODEL + CHUNKS_READ * CHUNK_SIZE);
+        let second = LIST + 0x1000;
+        let run = cache.keep(mem, second, 64, &[1], &footprint, kept(), 100, || 0, || (Vec::new(), Vec::new())).unwrap();
+        mem.w8(inside, 0);
+        cache.begin_frame(201);
+        let mut dropped = Vec::new();
+        assert!(cache.find(mem, second, 64, &[1], &mut dropped).is_none());
+        assert!(cache.find(mem, LIST, 64, &[1], &mut dropped).is_none());
+        assert_eq!(dropped, vec![run.id, id]);
     }
 
     /// Runs `frames` frames in which the run is looked for (and kept if it is not found).

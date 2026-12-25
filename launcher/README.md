@@ -1,12 +1,12 @@
-# FaceShip Archipelago Launcher
+# FaceShip Launcher
 
-The launcher for **Starship**, the PC recompilation of SB4E01. It picks the game files, edits
+The launcher for **FaceShip**, the PC recompilation of Super Mario Galaxy 2 (its North American, European, Japanese and Asian versions: `SB4E01`, `SB4P01`, `SB4J01`, `SB4W01`). It picks the game files, edits
 every setting the runtime reads, rebinds controls, plays the game's music, and starts the game.
 It writes `%APPDATA%\sb4-recomp\settings.toml`, on macOS
 `~/Library/Application Support/sb4-recomp/settings.toml` (the schema is the `sb4-settings` crate
 in `crates/settings`).
 
-On macOS it is usually started as `Starship.app`, which `sb4 build` makes with the game beside
+On macOS it is usually started as `FaceShip.app`, which `sb4 build` makes with the game beside
 it. Run from the app, the game's saves are in `~/Library/Application Support/sb4-recomp/nand`
 (not in the app), and the Game Files screen uses that folder. An app inside the checkout finds
 the checkout, and an update makes the app again (an update whose app cannot be made fails, and
@@ -42,11 +42,12 @@ movements never pile sounds up.
 
 | Screen | Menu | Panel |
 |---|---|---|
-| Home | Play, Game Files, Settings, Music, Check for Updates, Quit | None: a glass plate at the bottom right with Installed or what is missing, and the music playing |
-| Game Files | Game Folder, Disc Image, Common Key, Reload Look, Import Save, Save Options, Back | The three paths with Browse and Clear, what was read from the game, and "Save data": where the save is, when it was last written, its three files and its backups (on the two save items it comes first) |
-| Settings | Display, Graphics, Audio, Controls, VR, Back | That page's settings, ending in "Reset This Page". Graphics has "FPS counter": Off, On (a frame-rate counter in the game's own lettering) or Dev (a panel with frame times, 1% lows, a graph, CPU, GPU and memory use); F3 in the game switches |
+| Home | Play, Game Files, Settings, Music, Mods, Check for Updates, Quit | None: a glass plate at the bottom right with Installed or what is missing, and the music playing |
+| Game Files | Game Folder, Disc Image, Common Key, Extract Disc, Reload Look, Import Save, Save Options, Change Version (where the game folder is of another version than the game was built for), Back. In the Android app: Import Game Bundle, Extract Disc Image, Reload Look, Import Save, Save Options, Graphics Driver, Licenses, Back | The three paths with Browse and Clear, what was read from the game, and "Save data": where the save is, when it was last written, its three files and its backups (on the two save items it comes first) |
+| Settings | Display, Graphics, Audio, Controls, VR, Back | That page's settings, ending in "Reset This Page". Display has "FPS counter" (under Frame rate): Off, On (a frame-rate counter in the game's own lettering) or Dev (a panel with frame times, 1% lows, a graph, CPU, GPU and memory use); F3 in the game switches |
 | Music | Shuffle, Music on/off, Back | The soundtrack in album order, each title the game has a recording of |
-| Updates | Check Now, Update Now, Check at Start, Install by Itself, Follow, HD Texture Pack, NVIDIA DLSS, Back | The version installed, the state of updating, the three settings, and what an update builds |
+| Mods | Installed, GameBanana, Open Mods Folder, Back | Installed: each folder in `mods/` beside the settings file with an On/Off switch (`[game] mods`, read by the game at its next start). GameBanana: the game's mods there, each with its picture, author, kind, likes, views and date, and Install; a click on a mod opens its page (pictures, description, files, credits). Install downloads the mod's file (zip, 7z or rar; only one GameBanana's scan calls clean, from its hosts, with its MD5), unpacks it and installs it, turned on |
+| Updates | Check Now, Update Now, Check at Start, Install by Itself, Follow, HD Texture Pack, HD Pack, NVIDIA DLSS, Back | The version installed, the state of updating, the three settings, and what an update builds |
 
 Keyboard and gamepad work everywhere: Up/Down (or the D-pad) move, Enter / Space
 / A (Cross) selects, Escape / Backspace / B (Circle) goes back. The hints at the foot show
@@ -66,7 +67,7 @@ not started from a terminal, and exits.
 
 ## The same settings inside the game
 
-F2 in the game (or both sticks held a moment) opens this same Settings screen over the game:
+F2 in the game (or a gamepad's View, or both sticks held a moment) opens this same Settings screen over the game:
 the menu of pages, the open page in its window and the key hints are drawn by the same code
 (`crates/look/src/settings.rs`), from the same game files, so it looks and works as it does
 here. A normal game has Display, Graphics, Audio and Controls; the VR page is there only while
@@ -79,9 +80,10 @@ page's "Test effects" row with its "Play a Sound" button is left out there, wher
 own sound is the test.
 
 What the running game can change takes effect at once: the frame-rate cap, vsync, frame
-interpolation, the FPS counter, internal resolution, anisotropic and texture filtering, HUD
+interpolation, the FPS counter, the render resolution, anisotropic and texture filtering, HUD
 placement, the master, music and effects volume, the output device, and every control setting
-and binding. Window mode, monitor, resolution, refresh rate, aspect ratio, anti-aliasing and HD
+and binding. The monitor, the window size and the screen mode (size and refresh rate) follow a
+moment after the last change. Window mode, aspect ratio, anti-aliasing, the upscaler and HD
 textures apply the next time the game starts, and say so under the option in the game.
 "Launcher music" is the launcher's own and is only saved there.
 
@@ -106,7 +108,7 @@ launcher starts, decoded in memory, and never copied or cached.
 | Arrows and music notes | The message font's own characters |
 | Key hints | The game's button picture font (`PictureFont.brfnt` in the same archive). For an Xbox pad, a PlayStation pad, the keyboard or VR hand controllers they are built in code on that font's own buttons, lettered with the message font (`crates/look/src/prompts.rs`): the one thing drawn rather than read, by decision, and still not stored anywhere |
 | Title logo | The title layout (`LayoutData/TitleLogo.arc`): each picture placed where the layout file puts it |
-| Ship beside "FaceShip Archipelago Launcher", window and taskbar icon | The game's picture of the player's ship from its credits (`ObjectData/StaffRollDecorateFaceShip.arc`); without it the icon is the squarest solid picture of the title logo, and the title strip shows the name alone |
+| Ship beside "FaceShip Launcher", window and taskbar icon | The game's picture of the player's ship from its credits (`ObjectData/StaffRollDecorateFaceShip.arc`); without it the icon is the squarest solid picture of the title logo, and the title strip shows the name alone |
 | Main backdrop | The world map skies of Worlds 1 to 6 and World S (`LayoutData/ResultMapBG.arc`), enlarged smoothly with a slow pan of its own (it does not follow the pointer); every 10 s another one, picked at random, fades in |
 | Star field and glow over the skies | The title-screen sky model (`ObjectData/BeyondTitleSky.arc`) |
 | Panels, dialogs, open drop-down lists, the stick rings | The system window (`LayoutData/SysInfoWindow.arc`, `MySysInfoWindow.tpl`): its white ring round a teal inside, over the same shape as a shadow. A panel has a white sheet across the middle, as the game's "Select an icon" window does; a dialog is the window all teal; an open drop-down list is a white sheet in a teal ring |
@@ -148,20 +150,23 @@ without gaps. The chosen track is remembered (`launcher.music_track`); Shuffle
 ## Updates
 
 The Updates screen keeps the launcher and the game up to date from the project's GitHub page.
-The page is private, so GitHub's web interface answers "not found" to anyone who is not signed
-in, and the launcher never talks to GitHub itself: it asks the **git program**, which on the
-player's PC is signed in through its own credential manager (Git Credential Manager), and what
-git can reach the launcher can reach. The launcher holds no password or token and never opens a
-sign-in of its own; git is told never to ask (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`),
-so a PC where git is not signed in gets a plain message instead of a prompt. Nothing about the
-player is sent: only "which versions exist".
+In a git checkout the launcher never talks to GitHub itself: it asks the **git program**, which
+on the player's PC is signed in through its own credential manager (Git Credential Manager)
+where it has to be, and what git can reach the launcher can reach. The launcher holds no
+password or token and never opens a sign-in of its own; git is told never to ask
+(`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`), so a PC where git cannot reach the page gets
+a plain message instead of a prompt. Nothing about the player is sent: only "which versions
+exist".
 
 An update cannot be a download, because the game's program holds code translated from the
-player's own disc. So an update gets the new **source** into the checkout the launcher runs from
+player's own disc. So an update gets the new **source** into the folder the launcher runs from
 and **builds it on this PC** with the project's own command, from the player's own game files.
-A launcher that is not inside a checkout of the project (no `game/`, `tools/sb4` and `.git`
-above its program) says so and does not offer updating: a folder the setup program made is
-updated by running a newer setup program (`tools/sb4/src/setup.rs`).
+Which folder that is, and how it is updated (`git::own_folder`): a git checkout of the project
+(`game/`, `tools/sb4` and `.git` above the launcher's program), through git, as below; a copy
+the setup program made (the same folders with setup's `.setup-files` and no `.git`), with a
+newer setup program, see "A copy the setup program made"; one RecompLauncher installed
+(`RECOMPLAUNCHER` set, or its `faceship-built.txt` beside the folder), by RecompLauncher; a
+launcher in none of these says so and does not offer updating.
 
 Releases are annotated git tags `vMAJOR.MINOR.PATCH` on `main`, the tag's message being the
 release's notes (shown in the window as rows). The newest is the highest number, not the last
@@ -207,8 +212,9 @@ checkout.
    still there and works, with where the log is.
 6. When done, "Restart the Launcher" starts the new program with the same arguments and ends
    the old one. With "Install by Itself" on, that happens by itself after "Restarting in 5 s"
-   (with a way to stop it), only if the game is not running and nothing is open (a list, a
-   prompt, a message, a file dialog, a held mouse button). Without the extracted game folder in
+   (with a way to stop it), only if the game is not running, no disc image is
+   being extracted and no mod installed, and nothing is open (a list, a prompt, a message, a file
+   dialog, a held mouse button). Without the extracted game folder in
    the settings nothing is installed by itself: the window says to choose it first.
 
 Only one update runs at a time, also across two launchers: `update.lock` beside the settings is
@@ -216,26 +222,154 @@ made with "create new" and kept fresh by a thread of the running update (a lock 
 of a process that is gone, is a dead launcher's and is taken over). Closing the launcher during an update asks first (Keep
 Updating by default; left and right choose Close Anyway on keys and gamepad), and closing for
 real removes the lock; the build
-is ended with it (a Windows job object; on macOS, the build's process groups), and `update-state.toml` records what it was going from
-and to, so that the next start shows "Continue Update" and "Go Back" (`git reset --keep` and the
+is ended with it (a Windows job object; on macOS, the build's process groups), and `update-state.toml`, in the
+checkout's own `target` folder (the settings may be shared by several copies), records what it was going from and to, so that the next start shows "Continue Update" and "Go Back" (`git reset --keep` and the
 old programs back).
 
 On Home the glass plate shows one line while an update is there, being installed or ready.
 
+### A copy the setup program made
+
+Such a copy has the source and no git history (`updates/copy.rs`). The project's page is public,
+so its launcher asks GitHub itself, over HTTPS, with no git and no signing in: one question,
+which release is the newest (`api.github.com/repos/<repository>/releases/latest`), nothing about
+the player in it. A release newer than the launcher's own version is offered with its notes (the
+release page's text, its Markdown marks taken out). Only releases are followed, whatever
+*Follow* says: a setup program is made for a release.
+
+Installing is what a player does by hand, done for them, in the same steps and on the same
+screen as in a checkout:
+
+1. The release's setup program for this system (`FaceShip-Setup-<tag>-windows-x64.exe`,
+   `-linux-x86_64.AppImage`, or `-macos-arm64.zip`; on Linux, a release from before 1.1.3 has
+   the plain `-linux-x86_64`, taken where there is no AppImage) is downloaded into
+   `target/update` of the copy. It is taken only from that release's own downloads on GitHub
+   (the address is checked before and after GitHub's redirect, HTTPS only), and kept only if its SHA-256 is the one the release's
+   `SHA256SUMS.txt` gives, and GitHub's own digest of the file where it gives one. Anything else
+   is refused with nothing changed.
+2. The programs in use are moved aside, as in a checkout.
+3. The setup program is run on the copy with its questions answered (an AppImage is first
+   unpacked into `target/update` with its own `--appimage-extract`, so that it needs no FUSE,
+   and the unpacked folder is removed afterwards): `setup --yes --no-start
+   --no-shortcuts --no-steam --no-desktop --out <the copy>`, with the choices of the optional
+   parts (`--hd`, `--no-dlss`, ...). It writes the new source over the old (removing what is
+   gone), finds the game's files in the copy, and builds as `sb4 build` does; what it prints is
+   the update's progress, and goes to `update.log`. Shortcuts, the Steam entry and the desktop's
+   menu entry are left as they are.
+4. On failure the old programs come back. The setup program writes the new source before it
+   builds, so that stays, and the next update builds it. On success the download is removed and
+   the launcher starts again as in a checkout.
+
+A launcher closed in the middle offers "Continue Update" and "Go Back" at its next start; Go
+Back puts the old programs back (there is no older source to go back to). No game folder has to
+be chosen in the settings.
+
+Two rules keep an update that installs by itself from being a nuisance. The setup program is
+started with `SB4_NO_ADMIN` set, and then installs nothing that the system's administrator has
+to allow (a password for Linux's packages, Windows' question for Microsoft's build tools,
+Apple's installer): it renews Rust and its own downloads, and for the rest goes on or stops
+with its own message, which says what to run by hand. And an update that went through is noted
+(`target/update-installed.txt` in the copy: which version installed which release): a launcher
+that is still the same version afterwards is offered that release again and does not install it
+by itself again, or it would at every start.
+
+`SB4_UPDATE_AS=<n.n.n>` makes the launcher take its copy for that version, to try an update
+without an older copy at hand; `--check-updates` and `--install-update` do the same work from a
+terminal.
+
+### The HD texture pack
+
+The Graphics page's *HD textures* row and the Updates screen's *HD Pack* line (beside the
+*HD Texture Pack* on and off, which says only whether an update makes it) install, rebuild
+and uninstall the pack (`src/hdpack.rs`, with the decisions in `crates/hd/src/manage.rs`).
+The rows say what is there (not installed; installed with its textures and size, and an
+older recipe's pack told apart; not finished, with the textures made of all, from the file
+`hd/pack.progress` the builder keeps) and, before anything starts, what making it takes: the
+time, the room on the drive, and the models it downloads with their size. A build, a rebuild
+and an uninstall each ask first, in the launcher's own box; the box says what it takes.
+
+- **Building** runs the pack builder (`tools/hd-pack`) on a thread, with the Cargo that
+  updates build with (`updates::git::cargo_places`, so a Cargo that setup downloaded is found
+  the same way), at a lower priority, first building the builder (the first time takes a
+  while) and then running it on the extracted game folder of the settings. It works from a
+  checkout and from a copy the setup program made (it has the source and no history); a
+  copy with no source can hold a pack and take it away but not make one. The bar shows the
+  textures done of all and the time left, as the builder works them out
+  (`[hd-pack] done/of textures` lines), and the launcher goes on being used meanwhile. *Stop*
+  ends the builder and everything it started (a Windows job object, a process group
+  elsewhere); so does closing the launcher; *Continue* goes on where it stopped. A pack made
+  before is kept in use until the new one is whole (`--again`: the new one is made in
+  `hd/pack.next`, and put in place when whole, as the builder always did for another recipe).
+  When the game runs, the question offers to wait until it has ended (the build and the game
+  use the same graphics card); one started later is warned of in the row and by Play. A build
+  that fails says why in plain words (no room, no network, no Cargo, no game files, another
+  build at work, no C++ tools or compiler, no usable graphics card) and keeps its log in
+  `hd-pack.log` beside the settings. `SB4_HD_LIMIT=<n>` makes only the first `n` textures,
+  for trying things out.
+- **Adding a version's textures.** One pack serves every version of the game. When the pack
+  is of the recipe made now and the game files chosen are of a version it lacks textures of
+  (the builder's `missing` count, kept while the files and the pack stay as they are; the pack's
+  manifest `versions` when the builder is not built), the row says "The pack lacks 165
+  textures of the version for Europe", what adding them takes (about 5 min, a fraction of a
+  GB), and its button is *Add Textures*, which builds in place without `--again` and keeps
+  what is there. When a build is done, a game that is running is told to be started again to
+  show it. A swap of the pack's folders cut off by a power cut is finished at the next look.
+  A build is given a pipe on its input and ends when the launcher does, however abruptly.
+- **Uninstalling** removes `hd/pack`, `hd/pack.next` and what a removal left, and, if asked
+  (a second question, only when the models are there), the models the builder downloaded.
+  It touches nothing outside `hd/` of the checkout and takes a link away as a link, never
+  following it, so a player's own texture pack folder and texture dumps are never touched.
+  It writes `hd = no` in `hd/choices.txt` first, so updates do not bring the pack back, and
+  the pack stops counting as one at once (its manifest goes first), so the launcher and a
+  running game go on with the game's own textures even if a file is held open; what could
+  not be deleted is counted, and goes with the next removal or build. It is refused while a
+  build holds the pack's lock.
+
+`--page graphics|updates --hd-state <name>` shows the rows in any state, for screenshots.
+
 `sb4-launcher --check-updates` and `sb4-launcher --install-update` do the same without a window,
 printing each step (`--settings <file>` names the settings). `--page updates --updates-state
-<name>` shows the screen in a state that is hard to reach, for screenshots.
+<name>` shows the screen in a state that is hard to reach, for screenshots. `--version-state <name>`
+(mismatch, asking, running, running-quick, done, failed) shows the game's program as built for
+another version than the files are, and the question or the change under way or failed.
+
+## The game's versions
+
+One build of the game is of one version: its program holds the code made from that version's own
+files, and refuses the files of another. The launcher takes the files of any of the four versions (a
+disc image or an extracted folder; Korea's is recognised and said not to be supported yet), says which
+version they are ("Game found: SB4P01, Europe"), and shows the Game page's language row with that
+version's languages (Japan's and Asia's have one: the row says so and is not a choice; a language chosen
+for another version is not written over, and is there again when its version is). When the program is
+built for another version than the files are, Home's plate says so ("Game built for North America: Play
+changes it"), the Game Files screen and the Updates screen have a Change Version line, and Play does not
+start the game: it asks. A program kept for the version from an earlier build of the same sources is put
+in place at once (a second, without a question, never while the game runs: Windows cannot write over its
+program, and the launcher does not move a running game aside); else the launcher asks, and runs
+`sb4 build <game folder> --game-only` the way an update's build runs (the same lock, `update.log`, steps
+and question when closing, after `cargo build -p sb4` for the build tool; some minutes the first time for
+each version). A build that fails leaves the old program, and says which version it is of; one that ends
+with a program of another version than asked for is a failure too. It is refused while an update, the HD
+pack or the game runs, and in a copy without the project's folders or Cargo it says what to do. On a Mac
+it always goes through `sb4 build --game-only`, which makes the app again.
 
 ## Saves
 
 The game keeps its save in the console's internal storage as the port has it: `game/nand` in a
-checkout, else `nand` beside the game program, file
+checkout, else `nand` beside the game program, each version's in the folder of its own title
+(`53423445` North America, `53423450` Europe, `5342344a` Japan, `53423457` Asia; the Game Files
+screen works on the one of the version of the game files chosen), file
 `title/00010000/53423445/data/GameData.bin` (12,448 bytes, as on a Wii or in Dolphin) with
 `banner.bin` beside it, which the game will not take a save without (a save put there by hand
 without one gets a plain one when the game starts, and the real one at its next save). The Game Files screen shows
 that save in its "Save data" part: where it is, when it was last written, and for each of the
 three files "empty" or the stars and the date of its last save, as the game's own file select
-shows them. All of it is in `src/saves.rs`, which says how the file is laid out and checked.
+shows them. All of it is in `src/saves.rs`, which says how the file is laid out and checked. A save of
+any version works in the others (the file is the same), so Import Save offers, beside Dolphin's, the
+save of each other version found in the launcher's own storage ("Bring my save from the North American
+game"), and says of any save it reads which game it is from and that it works here too. Each version's
+backups are kept apart: North America's in `saves`, as they always were, the others' in `saves/SB4P01`,
+`saves/SB4J01` and `saves/SB4W01` (the game puts the backups it makes there too).
 
 - **Import Save** lists Dolphin's save (found in the folder Dolphin's registry entry or its
   `Config/Dolphin.ini` (`NANDRootPath`) name, in the system's Documents folder wherever it has been
@@ -256,8 +390,8 @@ shows them. All of it is in `src/saves.rs`, which says how the file is laid out 
   into Dolphin first (Tools, Import Wii Save) and choose the `GameData.bin` Dolphin keeps. A save is
   also looked for in the folders below the one you pick, nearest first. A save that passes is
   shown beside the one now in place and "Replace your save?" is asked, starting on "Keep mine"; a
-  European, Japanese or Korean save (from the folder it is in, 53423450, 5342344A, 5342344B)
-  says it may not work: its file is read the same way, but it has not been tried in this game. The save that was there is always copied to a
+  save of another version (from the folder it is in) says which it is from, and that it works in this version too;
+  only a Korean one (5342344B), a version that is not supported yet, says it may not be taken. The save that was there is always copied to a
   dated backup first, a file marked read-only included. If there was no save, the folders the
   game expects are made, with the `banner.bin` found beside the imported save, or made from the
   game's own files (its title lines from the system messages, the banner picture and the icon of
@@ -289,7 +423,9 @@ set CARGO_BUILD_BUILD_DIR=C:\b\sb4
 ```
 
 On a first run from a development checkout the launcher starts with `<checkout>/extracted` as
-the game folder when it holds a valid game.
+the game folder when it holds a valid game. A copy made by the setup program with more than one version's game files
+(`extracted/` and `extracted-<game ID>/`) is told the folder of the version just set up, through
+the settings.
 
 Play saves the settings and starts `sb4-game --settings <path to settings.toml>`, or brings the
 game to the front when it already runs, also one that an earlier launcher started. The game
@@ -317,10 +453,17 @@ program is looked for beside the launcher, then in a development checkout at
 --updates-state <name>         show the Updates screen in one state (uptodate, norelease,
                                available, changes, checking, updating, done, failed, offline,
                                signin, interrupted, notcheckout)
+--version-state <name>         show the program as built for another version than the files
+                               (mismatch, asking, running, running-quick, done, failed)
 --check-updates  --install-update
                                look for a new version, or look and install it, without a window
 --play  --open-list <name>  --size <w>x<h>  --pointer <x>,<y>  --pointer-held
                                set up the window for a scripted screenshot
+--frame-log <file.csv>  --tour <seconds>  --start hd-build|check
+                               development aids for timing the frames: write each frame's time
+                               (and which parts of its work took long) to a file, walk through
+                               the screens unattended, start the HD pack's build or an update
+                               check as if asked; off unless given
 --nand <folder>  --dolphin <folder>  --save-list import|options|restore
 --import-save <file>  --own-game-only
                                show the save screens in a screenshot: keep the save in another
@@ -378,6 +521,8 @@ open = "SE_SY_PAUSE_ON"        # the settings menu popping up over the game (the
 | `crates/look/src/page.rs` (shared with the game) | Settings rows, drop-down lists, short messages, key hints, the VR page |
 | `crates/look/src/monitors.rs` (shared with the game) | Real monitor modes, for the Display page |
 | `src/pages.rs` | Home, Game Files and Music, and the launcher's side of Settings |
+| `src/hdpack.rs` | The HD texture pack's rows, questions and buttons: installing, rebuilding, stopping, going on, uninstalling |
+| `src/updates/change.rs` | Changing the game's program to another version's (see "The game's versions") |
 | `src/updates/` | Updating from GitHub: `logic.rs` (versions, what is new, the build's progress, programs moved aside), `git.rs` (asking GitHub through git, the refusals), `update.rs` (installing, the way back, the lock, the saved state), `screen.rs` (the Updates screen and its questions), `mod.rs` (the state and its threads) |
 | `src/saves.rs` | The game's save: its layout and checks, finding, importing, backing up, restoring, exporting and deleting it, and the lists and questions of the Game Files screen |
 | `src/state.rs` | What the screens edit: settings, focus, sky rotation, auto-save |

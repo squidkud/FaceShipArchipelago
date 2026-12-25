@@ -153,6 +153,9 @@ pub fn parse_build_line(line: &str) -> BuildLine {
 pub struct Progress {
     pub step: u32,
     pub steps: u32,
+    /// The steps that come before the build command's own headings: the update's, or a change
+    /// of version's.
+    pub own: u32,
     pub what: String,
     pub news: String,
 }
@@ -160,6 +163,8 @@ pub struct Progress {
 /// Steps the update has of its own before the project's build command starts: checking this
 /// copy, getting the new version, and building the build command itself.
 pub const OWN_STEPS: u32 = 3;
+/// The one step of a change of version before the build command's: the build tool.
+pub const CHANGE_OWN_STEPS: u32 = 1;
 /// Steps of the project's own build command, with and without the HD texture pack: recompiling,
 /// the launcher with the game's code (the upscaler kits are fetched during it), the icons (on
 /// Windows built into both programs, which takes a step more; on Linux pictures beside them; a
@@ -179,7 +184,14 @@ const APP_STEP: u32 = cfg!(target_os = "macos") as u32;
 impl Progress {
     pub fn new(no_hd: bool) -> Progress {
         let build = if no_hd { BUILD_STEPS_WITHOUT_HD } else { BUILD_STEPS_WITH_HD };
-        Progress { step: 0, steps: OWN_STEPS + build, what: String::new(), news: String::new() }
+        Progress { step: 0, steps: OWN_STEPS + build, own: OWN_STEPS, what: String::new(), news: String::new() }
+    }
+
+    /// A change of the game's version: the build tool first, then `sb4 build --game-only`, which has
+    /// one step where it brings a program built before back and two where it builds one (the number
+    /// of the last is told by its first heading).
+    pub fn for_change() -> Progress {
+        Progress { step: 0, steps: CHANGE_OWN_STEPS + 2, own: CHANGE_OWN_STEPS, what: String::new(), news: String::new() }
     }
 
     /// One of the update's own steps.
@@ -193,8 +205,8 @@ impl Progress {
     pub fn feed(&mut self, line: &BuildLine) {
         match line {
             BuildLine::Step { number, of, what } => {
-                self.step = OWN_STEPS + number;
-                self.steps = OWN_STEPS + of;
+                self.step = self.own + number;
+                self.steps = self.own + of;
                 // What a heading ends with in brackets (its folders, the SDL version) is for
                 // the terminal: the screen says what the step does.
                 let what = match what.strip_suffix(')').and_then(|w| w.rsplit_once(" (")) {

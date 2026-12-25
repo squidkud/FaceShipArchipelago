@@ -171,7 +171,7 @@ pub(crate) fn current() -> Option<&'static Arc<PromptTextures>> {
 /// `sb4_input::prompts`). Called by the window as it runs.
 pub(crate) fn follow_input() {
     if let Some(textures) = CURRENT.get() {
-        textures.show(sb4_input::prompts(), sb4_input::second_prompts(), &sb4_input::settings());
+        textures.show(sb4_input::prompts(), sb4_input::second_prompts(), &sb4_input::prompt_settings());
     }
 }
 

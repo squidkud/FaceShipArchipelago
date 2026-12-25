@@ -171,12 +171,14 @@ impl JointAnim {
     /// animation does not cover keep their rest pose.
     pub fn pose(&self, model: &Model, frame: f64) -> Vec<Mtx> {
         let f = self.looping.frame(frame, self.duration);
-        let mut pose = model.rest_pose();
-        for (j, tracks) in self.joints.iter().enumerate().take(pose.len()) {
-            let v = |k: usize| tracks[k].at(f);
-            pose[j] = math::from_srt([v(0), v(3), v(6)], [v(1), v(4), v(7)], [v(2), v(5), v(8)]);
-        }
-        pose
+        let one = |(j, joint): (usize, &crate::model::Joint)| match self.joints.get(j) {
+            Some(tracks) => {
+                let v = |k: usize| tracks[k].at(f);
+                math::from_srt([v(0), v(3), v(6)], [v(1), v(4), v(7)], [v(2), v(5), v(8)])
+            }
+            None => math::from_srt(joint.scale, joint.rotation, joint.translation),
+        };
+        model.joints.iter().enumerate().map(one).collect()
     }
 }
 

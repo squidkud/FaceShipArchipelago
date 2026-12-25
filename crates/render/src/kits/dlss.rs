@@ -41,6 +41,8 @@ use std::cell::{Cell, OnceCell, UnsafeCell};
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::ManuallyDrop;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The program the game loads.
 pub(crate) const PROGRAM: &str = "sl.interposer.dll";
@@ -76,7 +78,7 @@ fn feature_name(feature: u32) -> &'static str {
 const OPTICAL_FLOW: &CStr = c"VK_NV_optical_flow";
 
 /// Without an application id from NVIDIA, Streamline asks for the engine and a project id: the
-/// engine is "custom" (Starship's own renderer), and this the project's id.
+/// engine is "custom" (FaceShip's own renderer), and this the project's id.
 const PROJECT_ID: &CStr = c"0b6f1c52-8e3d-4a7b-9f21-5c8e4d2a7f63";
 const ENGINE_VERSION: &CStr = c"sb4-render";
 
@@ -777,7 +779,7 @@ pub(crate) struct Dlss {
     ray_reconstruction: OnceCell<DlssdFunctions>,
     ray_reconstruction_needs_met: Cell<bool>,
     /// Started and not yet shut down.
-    running: Cell<bool>,
+    running: Arc<AtomicBool>,
     /// What `slInit` was given to look for its plugins in (kept, should it keep the pointers).
     _plugins: Box<[u16]>,
     _plugin_list: Box<[usize; 1]>,
@@ -820,7 +822,7 @@ impl Dlss {
                 optical_flow: Box::new(UnsafeCell::new(vk::PhysicalDeviceOpticalFlowFeaturesNV::default())),
                 ray_reconstruction: OnceCell::new(),
                 ray_reconstruction_needs_met: Cell::new(false),
-                running: Cell::new(false),
+                running: Arc::default(),
                 _plugins: plugins,
                 _plugin_list: plugin_list,
                 _library: ManuallyDrop::new(library),
@@ -854,7 +856,7 @@ impl Dlss {
             unsafe { (dlss.shutdown)() };
             return Err(format!("Streamline could not be started: {}", said(code)));
         }
-        dlss.running.set(true);
+        dlss.running.store(true, Ordering::Relaxed);
         Ok(dlss)
     }
 
@@ -1512,16 +1514,22 @@ impl Dlss {
     /// the GPU done with it.
     pub(crate) fn free(&self, context: &mut Context) {
         if let Some((_, _, denoise)) = context.ready.take() {
-            if self.running.get() {
+            if self.running.load(Ordering::Relaxed) {
                 let viewport = ViewportHandle::new(context.viewport);
                 unsafe { (self.free_resources)(if denoise { FEATURE_DLSS_RR } else { FEATURE_DLSS }, &viewport) };
             }
         }
     }
 
+    /// Whether it runs, for who calls Vulkan through it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn running(&self) -> Arc<AtomicBool> {
+        self.running.clone()
+    }
+
     /// Shuts Streamline down: with the swapchain gone, before the device is (said once).
     pub(crate) fn shut_down(&self) {
-        if self.running.replace(false) {
+        if self.running.swap(false, Ordering::Relaxed) {
             let code = unsafe { (self.shutdown)() };
             if code != OK {
                 eprintln!("[render] Streamline did not shut down cleanly: {}", said(code));

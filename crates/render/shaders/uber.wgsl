@@ -31,7 +31,9 @@ struct Blocks {
     native_lod: u32,
     native_x: u32,
     native_y: u32,
-    // Samples a pixel of the render target.
+    // Samples a pixel of the render target (the low eight bits). Bit 8: what the alpha test cuts
+    // out of this draw, which is mixed in by its alpha, is cut softly (see `soft_cut`). Bit 9: the
+    // scene is a world map (see `TRACED_FADE`).
     samples: u32,
     // A console pixel's width in framebuffer pixels across (an f32's bits): 1, or less where the
     // picture is wider than the console's and the framebuffer is stretched over it.
@@ -58,6 +60,13 @@ struct Blocks {
     jitter: u32,
     view_x: u32,
     view_y: u32,
+    // VR's immersive view (0: none): where the eye's words start in `consts` (the low 31 bits).
+    // A 3x4 matrix by rows, from the game's view to the eye's, then the eye's lens as the first
+    // four projection parameters, then the interface's panel: half its width and height and how
+    // far in front it is, in the game's units (and more for the panel: `EYE_WORDS` in the
+    // renderer). A draw in perspective is seen through them; with bit 31, a draw of the game's
+    // interface is put on the panel.
+    eye: u32,
 }
 
 //#if !PATHTRACE
@@ -520,14 +529,37 @@ fn attenuation(k: vec3<f32>, c: f32) -> f32 {
     return sum;
 }
 
+fn whole_viewport() -> bool {
+    return abs(xrf(0x1Au)) * 2.0 >= WHOLE_VIEWPORT.x && abs(xrf(0x1Bu)) * 2.0 >= WHOLE_VIEWPORT.y;
+}
+
+// VR's full dive, the window from a camera of its own (bit 28 of `Blocks::eye`): the vertex and
+// its normal in that camera's space, for the lights that go with the camera.
+var<private> own_camera: bool = false;
+var<private> own_pos: vec3<f32>;
+var<private> own_normal: vec3<f32>;
+
+fn see_own_camera(pos: vec3<f32>, n: vec3<f32>) {
+    own_camera = (pc.eye >> 28u & 1u) != 0u && (sp_xmisc() & 2u) == 0u && whole_viewport();
+    if (own_camera) {
+        let e = pc.eye & 0x0FFFFFFFu;
+        own_pos = eye_turned(e, pos);
+        own_normal = eye_turned(e, n) - eye_turned(e, vec3<f32>(0.0));
+    }
+}
+
 // The light i's share of a lighting channel.
 fn light_term(i: u32, diffuse: u32, attn_fn: u32, pos: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     return light_factor(i, diffuse, attn_fn, pos, n) * rgba(word(pc.lights + i * 16u + 3u));
 }
 
 // What the light i's colour is multiplied by: its attenuation and how it falls on the surface.
-fn light_factor(i: u32, diffuse: u32, attn_fn: u32, pos: vec3<f32>, n: vec3<f32>) -> f32 {
+fn light_factor(i: u32, diffuse: u32, attn_fn: u32, at: vec3<f32>, facing: vec3<f32>) -> f32 {
     let b = pc.lights + i * 16u;
+    // (A light the game marked as going with the camera: see its `second_player::lights`.)
+    let own = own_camera && word(b) != 0u;
+    let pos = select(at, own_pos, own);
+    let n = select(facing, own_normal, own);
     let cosatt = vec3<f32>(float(b + 4u), float(b + 5u), float(b + 6u));
     let distatt = vec3<f32>(float(b + 7u), float(b + 8u), float(b + 9u));
     let lpos = vec3<f32>(float(b + 10u), float(b + 11u), float(b + 12u));
@@ -717,26 +749,105 @@ fn eye_position(position: vec3<f32>, pm: u32) -> vec3<f32> {
 }
 
 // Where a place in eye space goes in Vulkan's clip space.
-fn clip_position(pos: vec3<f32>) -> vec4<f32> {
+fn clip_position(at: vec3<f32>) -> vec4<f32> {
     // Projection: perspective or orthographic, six parameters.
-    let p0 = xrf(0x20u);
-    let p1 = xrf(0x21u);
-    let p2 = xrf(0x22u);
-    let p3 = xrf(0x23u);
-    let p4p = xrf(0x24u);
-    let p5 = xrf(0x25u);
+    var pos = at;
+    var p0 = xrf(0x20u);
+    var p1 = xrf(0x21u);
+    var p2 = xrf(0x22u);
+    var p3 = xrf(0x23u);
+    var p4p = xrf(0x24u);
+    var p5 = xrf(0x25u);
+    let perspective = (sp_xmisc() & 2u) == 0u;
+    // VR's immersive view (see `Blocks::eye`): the world seen from the eye, through its own lens
+    // (the game's depth range kept); the game's interface on a panel in front of the player.
+    let e = pc.eye & 0x0FFFFFFFu;
+    let panel = pc.eye != 0u && (pc.eye >> 31u) != 0u;
+    // (The first player's cursor while it aims at the world: on a panel as wide as the game's own
+    // view, so that it is seen where the world it points at is.)
+    let panel_words = select(16u, 20u, (pc.eye >> 30u & 1u) != 0u);
+    // (Only the world as the picture shows it, over the whole framebuffer: a model drawn into a
+    // corner of it to be copied (the file select's planets, Mario's shadow) is drawn as the game
+    // draws it, the viewport's half width and height being 0x1A and 0x1B.)
+    let whole = whole_viewport();
+    if (pc.eye != 0u && perspective && !panel && whole) {
+        pos = eye_turned(e, pos);
+        p0 = float(e + 12u);
+        p1 = float(e + 13u);
+        p2 = float(e + 14u);
+        p3 = float(e + 15u);
+        // The eye's own near plane, the game's far one: the game's near is a metre out, which cut
+        // through what is close to the eyes. (p4 = -near / (far - near), p5 = far times that.)
+        let near = float(e + 19u);
+        if (near > 0.0 && p4p != 0.0) {
+            let far = p5 / p4p;
+            if (far > near) {
+                p4p = -near / (far - near);
+                p5 = far * p4p;
+            }
+        }
+    }
     var clip: vec4<f32>;
-    if ((sp_xmisc() & 2u) == 0u) {
+    if (perspective) {
         clip = vec4<f32>(p0 * pos.x + p1 * pos.z, p2 * pos.y + p3 * pos.z, p4p * pos.z + p5, -pos.z);
     } else {
         clip = vec4<f32>(p0 * pos.x + p1, p2 * pos.y + p3, p4p * pos.z + p5, 1.0);
     }
+    // VR's immersive view, a cover (a fade, or a wipe's pieces: bit 30 without the panel's, see
+    // `cover_draws` in the renderer): flat over all the eye sees, as the game draws it over all
+    // its picture. Its middle is where the eye looks straight ahead, so that the hole of a wipe is
+    // in one place for both eyes, whose lenses are off centre each its own way; and it is as
+    // round as the game draws it on its picture of 16 by 9, stretched no further than it takes to
+    // reach every edge of the eye's own picture from there.
+    if (pc.eye != 0u && (pc.eye >> 30u) == 1u && !perspective) {
+        let lens = vec4<f32>(float(e + 12u), float(e + 13u), float(e + 14u), float(e + 15u));
+        let ahead = vec2<f32>(-lens.y, -lens.w);
+        let wider = (16.0 / 9.0) * lens.x / max(lens.z, 1e-6);
+        let up = max((1.0 + abs(ahead.x)) / max(wider, 1e-6), 1.0 + abs(ahead.y));
+        clip = vec4<f32>(ahead * clip.w + vec2<f32>(wider * up, up) * clip.xy, clip.z, clip.w);
+    }
     // Window depth is farZ + zRange * (z / w) in 24-bit units; Vulkan wants 0..1 times w.
     let zrange = xrf(0x1Cu);
     let zfar = xrf(0x1Fu);
-    let depth = (zfar * clip.w + zrange * clip.z) / 16777216.0;
+    var depth = (zfar * clip.w + zrange * clip.z) / 16777216.0;
+    if (panel) {
+        // Where it falls on the game's picture (-1 to 1 across and up), at that place on the
+        // panel, which stands straight ahead of where the view was put straight.
+        let w = select(clip.w, 1e-6, abs(clip.w) < 1e-6);
+        var on = clip.xy / w;
+        // (The first player's cursor aiming at the world: drawn smaller about where it points.)
+        if ((pc.eye >> 29u & 1u) != 0u) {
+            let aim = vec2<f32>(float(e + 23u), float(e + 24u));
+            on = aim + (on - aim) * float(e + 25u);
+        }
+        let flat = vec3<f32>(on.x * float(e + panel_words), on.y * float(e + panel_words + 1u), -float(e + panel_words + 2u));
+        var seen = eye_turned(e, flat);
+        // (Full dive's interface panel goes with the head as it is now: straight ahead of it, seen
+        // from the eye's place beside the middle. See `vr::immersive_eye`.)
+        if (panel_words == 16u && float(e + 29u) != 0.0) {
+            seen = flat - vec3<f32>(float(e + 26u), float(e + 27u), float(e + 28u));
+        }
+        let lens = vec4<f32>(float(e + 12u), float(e + 13u), float(e + 14u), float(e + 15u));
+        let out = vec4<f32>(lens.x * seen.x + lens.y * seen.z, lens.z * seen.y + lens.w * seen.z, 0.0, -seen.z);
+        return vec4<f32>(out.x, -out.y, depth / w * out.w, out.w);
+    }
     // The game's y axis points up; Vulkan's framebuffer y points down.
     return vec4<f32>(clip.x, -clip.y, depth, clip.w);
+}
+
+// VR's immersive view: a viewport this large or larger (framebuffer pixels across and down; the
+// picture is 640 by 456) shows the world, and is seen from the eye.
+const WHOLE_VIEWPORT: vec2<f32> = vec2<f32>(600.0, 400.0);
+
+// VR's immersive view: a place in the game's view space as the eye sees it (the eye's 3x4
+// matrix at `e` in `consts`, by rows).
+fn eye_turned(e: u32, p: vec3<f32>) -> vec3<f32> {
+    let p4 = vec4<f32>(p, 1.0);
+    return vec3<f32>(
+        dot(vec4<f32>(float(e), float(e + 1u), float(e + 2u), float(e + 3u)), p4),
+        dot(vec4<f32>(float(e + 4u), float(e + 5u), float(e + 6u), float(e + 7u)), p4),
+        dot(vec4<f32>(float(e + 8u), float(e + 9u), float(e + 10u), float(e + 11u)), p4),
+    );
 }
 
 // Where the vertex was in clip space in the picture shown before: through the matrices and
@@ -784,6 +895,7 @@ fn transform(v: VertexIn) -> Varyings {
     }
 
     // Lighting: two channels, colour and alpha controlled separately.
+    see_own_camera(pos, n);
     var colors: array<vec4<f32>, 2>;
     for (var c = 0u; c < 2u; c++) {
         var vcolor = v.color0;
@@ -799,6 +911,10 @@ fn transform(v: VertexIn) -> Varyings {
             // channel's colour is the surface's own, which the traced light multiplies; a
             // specular channel gives no highlights there. Alpha is lit as ever.
             rgb = select(select(mat, vcolor, (ctrl & 1u) != 0u).rgb, vec3<f32>(0.0), ((ctrl >> 9u) & 3u) == 1u);
+        } else if ((pc.native_lod & 0x800000u) != 0u && chan_has_lights(ctrl) && ((ctrl >> 9u) & 3u) == 1u) {
+            // (Bit 23: the path tracer gives the surface its highlights, by what it is made of:
+            // none of the console's own, from a specular channel, under them.)
+            rgb = vec3<f32>(0.0);
         } else {
             rgb = light_channel(ctrl, mat, amb, vcolor, pos, n).rgb;
         }
@@ -1012,7 +1128,7 @@ fn project(t: vec3<f32>) -> vec2<f32> {
 // The alpha of map `map` at mip level `lod`.
 fn sample_alpha_at(map: u32, uv: vec2<f32>, lod: f32) -> f32 {
 //#if PATHTRACE
-    return textureSampleLevel(textures[unit_tex[map]], samplers[unit_smp[map]], uv, lod).a;
+    return textureSampleLevel(textures[unit_tex_of(map)], samplers[unit_smp_of(map)], uv, lod).a;
 //#else
     var a: f32;
     switch map {
@@ -1057,7 +1173,7 @@ fn sample_map(map: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f
     }
     var c: vec4<f32>;
 //#if PATHTRACE
-    c = textureSampleGrad(textures[unit_tex[map]], samplers[unit_smp[map]], uv, dx, dy);
+    c = textureSampleGrad(textures[unit_tex_of(map)], samplers[unit_smp_of(map)], uv, dx, dy);
 //#else
     switch map {
         case 0u: { c = textureSampleGrad(tex0, smp0, uv, dx, dy); }
@@ -1095,10 +1211,10 @@ fn sample_seen_color(map: u32, uv: vec2<f32>, size: vec2<f32>, otherwise: vec3<f
     var b: vec4<f32>;
     var a: vec4<f32>;
 //#if PATHTRACE
-    r = textureGather(0, textures[unit_tex[map]], samplers[unit_smp[map]], uv);
-    g = textureGather(1, textures[unit_tex[map]], samplers[unit_smp[map]], uv);
-    b = textureGather(2, textures[unit_tex[map]], samplers[unit_smp[map]], uv);
-    a = textureGather(3, textures[unit_tex[map]], samplers[unit_smp[map]], uv);
+    r = textureGather(0, textures[unit_tex_of(map)], samplers[unit_smp_of(map)], uv);
+    g = textureGather(1, textures[unit_tex_of(map)], samplers[unit_smp_of(map)], uv);
+    b = textureGather(2, textures[unit_tex_of(map)], samplers[unit_smp_of(map)], uv);
+    a = textureGather(3, textures[unit_tex_of(map)], samplers[unit_smp_of(map)], uv);
 //#else
     switch map {
         case 0u: {
@@ -1552,21 +1668,22 @@ fn fs_ztex(in: Varyings) -> FragOutDepth {
 }
 
 // For the upscalers that work over time: beside its colour a pixel writes how far what it shows
-// has moved since the picture before (location 1: from where it is to where it was, in
+// has moved since the picture before (location 2: from where it is to where it was, in
 // render-target pixels, x right and y down) and how little to trust the pictures before there
-// (location 2: 0 to trust them, up to 1 for not at all; the interface, which moves on its own,
+// (location 3: 0 to trust them, up to 1 for not at all; the interface, which moves on its own,
 // writes `INTERFACE_REACTIVE`). Each with a
-// weight in alpha, which the blend mixes them in by: 0 keeps what is there.
+// weight in alpha, which the blend mixes them in by: 0 keeps what is there. (Location 1 is left
+// empty: see `MOTION_SLOT` in the renderer.)
 struct FragOutMotion {
     @location(0) color: vec4<f32>,
-    @location(1) motion: vec4<f32>,
-    @location(2) reactive: vec4<f32>,
+    @location(2) motion: vec4<f32>,
+    @location(3) reactive: vec4<f32>,
 }
 
 struct FragOutMotionDepth {
     @location(0) color: vec4<f32>,
-    @location(1) motion: vec4<f32>,
-    @location(2) reactive: vec4<f32>,
+    @location(2) motion: vec4<f32>,
+    @location(3) reactive: vec4<f32>,
     @builtin(frag_depth) depth: f32,
 }
 
@@ -1577,14 +1694,27 @@ struct MotionOut {
 
 // What a draw writes of motion, by bits 1-3 of `pc.motion`: 1, a solid surface in the scene: its
 // own movement; 2, a solid flat picture: none; 3, the interface, drawn over the scene with
-// alpha: none, and little trust in the pictures before, as much as it covers; else nothing
-// (what is drawn through, added on or multiplied in moves with what it is drawn over).
+// alpha: none, and little trust in the pictures before, as much as it covers; 4, glints on water
+// and their like (`soft_cut`): what they are over keeps its movement, and has little trust; 5, a
+// particle (a spark, a flame, a drop of lava: see `particle` in the renderer): what it is over keeps
+// its movement, and where it shows, the pictures before are not to be trusted at all, as it moves
+// on its own; else nothing (what is drawn through, added on or multiplied in moves with what it is
+// drawn over).
 // The interface's mask goes up to 0.9, not 1: FSR's guide finds values near 1 rarely look good
 // and asks for about 0.9 at most (XeSS holds its own at 0.8; DLSS takes 1 as no history).
 const INTERFACE_REACTIVE: f32 = 0.9;
 // That of a solid surface that was not where its motion says (bit 4: it is new, or has jumped, as
 // Mario does in a spin): a little more, by which `moved.wgsl` tells it from the interface.
 const JUMPED_REACTIVE: f32 = 0.95;
+// A particle's mark (see `particle` in the renderer, for why), where its alpha is at least
+// `PARTICLE_SHOWS`: no trust at all, by which `moved.wgsl` takes it from the picture drawn, where it
+// is now, and also tells where the last picture had one, which has moved on.
+// (At least half there: a spark's or a glow's faint rim is left to what it is over, and stays with
+// it in a picture moved on. Marked from a tenth, each was a disc many times its bright middle's
+// size, and in the pictures moved on the wall behind showed in every disc as it is drawn, not as
+// the upscaler makes it: paler and coarser round each spark, in two pictures of three.)
+const PARTICLE_REACTIVE: f32 = 1.0;
+const PARTICLE_SHOWS: f32 = 0.5;
 fn motion_out(in: Varyings, alpha: f32) -> MotionOut {
     var out: MotionOut;
     let mode = (pc.motion >> 1u) & 7u;
@@ -1602,6 +1732,12 @@ fn motion_out(in: Varyings, alpha: f32) -> MotionOut {
     } else if (mode == 3u) {
         out.motion = vec4<f32>(0.0, 0.0, 0.0, a);
         out.reactive = vec4<f32>(INTERFACE_REACTIVE, 0.0, 0.0, a);
+    } else if (mode == 4u) {
+        out.motion = vec4<f32>(0.0);
+        out.reactive = vec4<f32>(INTERFACE_REACTIVE, 0.0, 0.0, a);
+    } else if (mode == 5u) {
+        out.motion = vec4<f32>(0.0);
+        out.reactive = vec4<f32>(PARTICLE_REACTIVE, 0.0, 0.0, select(0.0, 1.0, a >= PARTICLE_SHOWS));
     } else {
         out.motion = vec4<f32>(0.0);
         out.reactive = vec4<f32>(0.0);
@@ -1649,7 +1785,13 @@ fn fs_ztex_motion(in: Varyings) -> FragOutMotionDepth {
 // more outputs) are drawn a second time for their motion alone: the colour is not written.
 @fragment
 fn fs_motion_pass(in: Varyings) -> FragOutMotion {
-    let s = shade(in);
+    var s: Shaded;
+    if (((pc.motion >> 1u) & 7u) == 4u) {
+        s = shade_untested(in);
+        s.color.a = soft_cut_reactive(s.color.a * 255.0);
+    } else {
+        s = shade(in);
+    }
     var out: FragOutMotion;
     out.color = vec4<f32>(0.0);
     let m = motion_out(in, s.color.a);
@@ -1716,7 +1858,7 @@ fn cutout_out(inside: InsideVaryings) -> FragOutCutout {
     let s = shade_untested(in);
     let alpha = s.color.a * 255.0;
     let covered = cutout_coverage(alpha, length(vec2<f32>(dpdx(alpha), dpdy(alpha))));
-    let n = pc.samples;
+    let n = pc.samples & 255u;
     let count = u32(round(covered * f32(n)));
     if (count == 0u) {
         discard;
@@ -1759,9 +1901,43 @@ fn cutout_coverage(a: f32, slope: f32) -> f32 {
     let at = alpha_test_word();
     let side0 = cutout_side((at >> 16u) & 7u, a, f32(at & 255u), slope);
     let side1 = cutout_side((at >> 19u) & 7u, a, f32((at >> 8u) & 255u), slope);
-    // Both halves must pass, or either (the only ways of joining them cut-outs are drawn with).
-    let side = select(min(side0, side1), max(side0, side1), ((at >> 22u) & 3u) == 1u);
+    // Both halves must pass, or either, or one alone, or both or none (what does not pass by
+    // some pixels is past the edge by as many the other way).
+    var side = min(side0, side1);
+    switch (at >> 22u) & 3u {
+        case 1u: { side = max(side0, side1); }
+        case 2u: { side = max(min(side0, 1.0 - side1), min(1.0 - side0, side1)); }
+        case 3u: { side = max(side, min(1.0 - side0, 1.0 - side1)); }
+        default: {}
+    }
     return clamp(side, 0.0, 1.0);
+}
+
+// Glints on water and their like: shapes the alpha test cuts out of patterns that slide over each
+// other, mixed in by their alpha. They are another shape in each of the game's frames, with edges
+// a whole pixel hard, which crawl and break up at a window's size, and an upscaler that works over
+// time tore them (it is given no word of them, see `motion_out`). So the edge is taken across a
+// pixel, as a cut-out's is, and fades the alpha they are mixed in by: a pixel of the console's,
+// which is as sharp as its picture of them was, and lets the small ones come and go by fading.
+fn soft_cut(alpha: f32) -> f32 {
+    return cutout_coverage(alpha, console_slope(alpha));
+}
+
+// How much `alpha` changes from one of the console's pixels to the next.
+fn console_slope(alpha: f32) -> f32 {
+    return length(vec2<f32>(dpdx(alpha) * bitcast<f32>(pc.native_x), dpdy(alpha) * bitcast<f32>(pc.native_y)));
+}
+
+// How little an upscaler is to trust the pictures before where such a shape is, or was a picture
+// ago: as much as it can be mixed in here, its alpha being this or what it is a few pixels off.
+fn soft_cut_reactive(alpha: f32) -> f32 {
+    let reach = 2.0 * console_slope(alpha) + 4.0;
+    var most = 0.0;
+    for (var i = -2; i <= 2; i++) {
+        let a = clamp(alpha + reach * 0.5 * f32(i), 0.0, 255.0);
+        most = max(most, a * cutout_coverage(a, reach));
+    }
+    return most / 255.0;
 }
 
 // The factor the console blends by for alpha `a`: 0 to 256 in 256ths, 128 and above one more than
@@ -1806,7 +1982,15 @@ fn written(color: vec4<f32>) -> vec4<f32> {
 //#if !PATHTRACE
 // Colour and depth after the alpha test.
 fn shade(in: Varyings) -> Shaded {
-    let s = shade_untested(in);
+    var s = shade_untested(in);
+    if ((pc.samples & 256u) != 0u) {
+        let covered = soft_cut(s.color.a * 255.0);
+        if (covered <= 0.0) {
+            discard;
+        }
+        s.color.a *= covered;
+        return s;
+    }
     let a = i32(round(s.color.a * 255.0));
     let at = alpha_test_word();
     let pass0 = alpha_compare((at >> 16u) & 7u, a, i32(at & 255u));
@@ -2014,68 +2198,75 @@ fn tev_combine(color0: vec4<f32>, color1: vec4<f32>) -> vec4<i32> {
     coords = genmode & 15u;
     ind_stages = (genmode >> 16u) & 7u;
 
-    // The loops are written out for the specialised pipelines, where nothing is left to decide.
-    if (spec_generic != 0u) {
-        for (var i = 0u; i < 4u; i++) {
-            ind_lookup(i);
-        }
-        for (var s = 0u; s < stages; s++) {
-            tev_stage(s);
-        }
-    } else {
-        ind_lookup(0u);
-        ind_lookup(1u);
-        ind_lookup(2u);
-        ind_lookup(3u);
-        if (stages > 0u) {
-            tev_stage(0u);
-        }
-        if (stages > 1u) {
-            tev_stage(1u);
-        }
-        if (stages > 2u) {
-            tev_stage(2u);
-        }
-        if (stages > 3u) {
-            tev_stage(3u);
-        }
-        if (stages > 4u) {
-            tev_stage(4u);
-        }
-        if (stages > 5u) {
-            tev_stage(5u);
-        }
-        if (stages > 6u) {
-            tev_stage(6u);
-        }
-        if (stages > 7u) {
-            tev_stage(7u);
-        }
-        if (stages > 8u) {
-            tev_stage(8u);
-        }
-        if (stages > 9u) {
-            tev_stage(9u);
-        }
-        if (stages > 10u) {
-            tev_stage(10u);
-        }
-        if (stages > 11u) {
-            tev_stage(11u);
-        }
-        if (stages > 12u) {
-            tev_stage(12u);
-        }
-        if (stages > 13u) {
-            tev_stage(13u);
-        }
-        if (stages > 14u) {
-            tev_stage(14u);
-        }
-        if (stages > 15u) {
-            tev_stage(15u);
-        }
+    // The loops are written out for the specialised pipelines, where nothing is left to decide. Each
+    // call is a copy of the stage in what the driver compiles, which it throws away only after
+    // it has taken them all in: so each build of this shader has only what its pipelines run (see
+    // `shaders` in tools/shaders). With all of it in every one, a pipeline took AMD's driver
+    // 400 MB and two seconds, and the path tracer, which calls this from many places, gigabytes
+    // and half a minute.
+//#if LOOPS
+    for (var i = 0u; i < 4u; i++) {
+        ind_lookup(i);
     }
+    for (var s = 0u; s < stages; s++) {
+        tev_stage(s);
+    }
+//#else
+    ind_lookup(0u);
+    ind_lookup(1u);
+    ind_lookup(2u);
+    ind_lookup(3u);
+    if (stages > 0u) {
+        tev_stage(0u);
+    }
+    if (stages > 1u) {
+        tev_stage(1u);
+    }
+    if (stages > 2u) {
+        tev_stage(2u);
+    }
+    if (stages > 3u) {
+        tev_stage(3u);
+    }
+//#if !FEW_STAGES
+    if (stages > 4u) {
+        tev_stage(4u);
+    }
+    if (stages > 5u) {
+        tev_stage(5u);
+    }
+    if (stages > 6u) {
+        tev_stage(6u);
+    }
+    if (stages > 7u) {
+        tev_stage(7u);
+    }
+    if (stages > 8u) {
+        tev_stage(8u);
+    }
+    if (stages > 9u) {
+        tev_stage(9u);
+    }
+    if (stages > 10u) {
+        tev_stage(10u);
+    }
+    if (stages > 11u) {
+        tev_stage(11u);
+    }
+    if (stages > 12u) {
+        tev_stage(12u);
+    }
+    if (stages > 13u) {
+        tev_stage(13u);
+    }
+    if (stages > 14u) {
+        tev_stage(14u);
+    }
+    if (stages > 15u) {
+        tev_stage(15u);
+    }
+//#endif
+//#endif
     return vec4<i32>(regs[last_c].rgb, regs[last_a].a) & vec4<i32>(255);
 }
 
@@ -2097,19 +2288,33 @@ fn to_signal(light: vec3<f32>) -> vec3<f32> {
 // its distance came out as infinite, which matched no surface's, and it was lit as in the open,
 // with no shadow on it.)
 const TRACED_FARTHEST: f32 = 65000.0;
-
+// What is further than this is lit less and less by the light traced, and as in the open from 1.6
+// times this: the light traced on the far clouds of Cloudy Court (sheets of them one behind another,
+// some 200000 off) and on Dig Mine's far layer is noise however it is filtered (averaged over the
+// pixels round it, it flashed all the same), and showed as grain on them. (What matched at the clamp
+// above was lit as in the open before it, as its distance came out infinite.) Not on a world map
+// (bit 9 of `samples`: the game says it is one): the sea under it, which the clamp is for, is up
+// to a million off, and lost the traced shadows that the clamp had given it, in the overview and
+// the zoomed view alike; its shadows are wide, and no clouds lie behind it.
+const TRACED_FADE: f32 = 100000.0;
 // How much a surface the game does not light gives light of its own, by its colour (the display's
 // signal), 0-1: lava and embers, red to orange to yellow with next to no blue, which nothing that
 // is only lit has so bright (wood and sand have a quarter of their red in blue). The crust on
 // it, a darker red with next to no green either, does so mostly: shaded, it lay black between
-// the cracks.
+// the cracks. (Pure red counts too, with no green at all: Bowser's lava walls are that, and the
+// shadow of a tower lay on them in black, as on stone.)
 fn glows_by_color(c: vec3<f32>) -> f32 {
     let green = c.g / max(c.r, 1e-3);
     let blue = c.b / max(c.r, 1e-3);
     let bright = smoothstep(0.7, 0.92, c.r);
     let crust = 0.85 * smoothstep(0.15, 0.4, c.r) * (1.0 - smoothstep(0.35, 0.5, green));
-    return max(bright, crust) * (1.0 - smoothstep(0.1, 0.22, blue)) * smoothstep(0.06, 0.14, green) * (1.0 - smoothstep(0.88, 0.98, green));
+    return max(bright, crust) * (1.0 - smoothstep(0.1, 0.22, blue)) * (1.0 - smoothstep(0.88, 0.98, green));
 }
+
+// How near (in the game's units: Mario is some 150 tall) a surface seen through must be to the
+// nearest one at its pixel, or to the solid surface behind it, to be lit as that is: see
+// `traced_light`.
+const SEEN_THROUGH_NEAR: f32 = 120.0;
 
 //#if !PATHTRACE
 // Path tracing: the surface's colour `a` as the console lights it, times the part of the light
@@ -2140,9 +2345,13 @@ fn traced_light(in: Varyings, a: vec4<i32>) -> vec4<i32> {
         let was = in.before.xy / max(abs(in.before.z), 1e-6) * sign(in.before.z);
         let is = in.here.xy / max(abs(in.here.z), 1e-6) * sign(in.here.z);
         at = vec2<i32>(floor(in.position.xy + (was - is) * vec2<f32>(bitcast<f32>(pc.view_x), bitcast<f32>(pc.view_y))));
-        at = clamp(at, vec2<i32>(0), vec2<i32>(textureDimensions(traced_diffuse)) - 1);
         far = in.before.z;
     }
+    // (The pictures of the light have the rows the scene's camera drew on when it was traced, which
+    // may be fewer than another camera draws on.)
+    at = clamp(at, vec2<i32>(0), vec2<i32>(textureDimensions(traced_diffuse)) - 1);
+    // (How far it is, whatever the pictures say: see `TRACED_FADE`.)
+    let afar = select(smoothstep(TRACED_FADE, TRACED_FADE * 1.6, far), 0.0, (pc.samples & 0x200u) != 0u);
     far = min(far, TRACED_FARTHEST);
     let place = at;
     var light = textureLoad(traced_diffuse, at, 0);
@@ -2176,28 +2385,110 @@ fn traced_light(in: Varyings, a: vec4<i32>) -> vec4<i32> {
         // (as far in front of the camera: `here.z` is w), else as in the open.
         // (Not where it shows a copy of the screen, water or ice, which is given what it
         // reflects alone: bit 22.)
-        let layer = textureLoad(traced_see_through, place, 0);
-        let same = layer.a > 0.0 && abs(layer.a - far) <= far * 0.03 + 0.5 && (pc.native_lod & 0x400000u) == 0u;
-        diffuse = select(vec3<f32>(1.0), layer.rgb, same);
+        // The light of a surface seen through is smooth, and not denoised, so it is gathered here
+        // from the traced pixels round this one that show the same surface (as far in front of the
+        // camera), the nearer the more. The stipple of the edges of shadows on it (a sea of clouds
+        // under floating planks: each picture's was another) is a smooth edge that way. Not every
+        // pixel is traced (see `cs_layer`): one in four, and the others where the four round them
+        // do not agree; the rest of them have none (alpha 0) and are given what is round them, as
+        // those that are traced take their own and that of the pixels beside them.
+        let size = vec2<i32>(textureDimensions(traced_diffuse));
+        // (No more than the 3% for a surface seen edge-on, whose rows are further apart than that.
+        // Given what its slant puts between two rows as well, the light of other sheets came in.)
+        let near = far * 0.03 + 0.5;
+        // (How near the nearest surface seen through another behind it must be to be lit as that
+        // one is: gathered alongside, for the surfaces that are not the nearest. See below.)
+        let nearby = SEEN_THROUGH_NEAR + far * 0.05;
+        var sum = vec3<f32>(0.0);
+        var weights = 0.0;
+        var sum_nearby = vec3<f32>(0.0);
+        var weights_nearby = 0.0;
+        for (var i = 0; i < 9; i++) {
+            let q = place + vec2<i32>(i % 3 - 1, i / 3 - 1);
+            if (any(q < vec2<i32>(0)) || any(q >= size)) {
+                continue;
+            }
+            let l = textureLoad(traced_see_through, q, 0);
+            if (l.a > 0.0 && abs(l.a - far) <= nearby) {
+                let d = vec2<f32>(q - place);
+                let w = exp(-0.35 * dot(d, d));
+                sum_nearby += l.rgb * w;
+                weights_nearby += w;
+                if (abs(l.a - far) <= near) {
+                    sum += l.rgb * w;
+                    weights += w;
+                }
+            }
+        }
+        let lit_here = (pc.native_lod & 0x400000u) == 0u;
+        let same = weights > 0.0 && lit_here;
+        diffuse = select(vec3<f32>(1.0), sum / max(weights, 1e-6), same);
+        if (!same && lit_here) {
+            // Another surface seen through, behind the nearest: no light was traced for it. One
+            // that is near the nearest (a blade of grass behind another, a puff of smoke in a
+            // cloud of them) is lit as that one; or, near the solid surface behind it (grass on
+            // the ground), half as that is, as the light traced for such a surface is (see
+            // `see_through_light`). Else as in the open. (All of them as in the open, grass in
+            // the shadow of a wall was lit but for its nearest blades.) The nearest one's light
+            // is gathered from the traced pixels round this one as that surface's own is above,
+            // with more room in how far in front of the camera it may be.
+            if (weights_nearby > 0.0) {
+                diffuse = sum_nearby / weights_nearby;
+            } else if (light.a > 0.0 && light.a - far >= -give && light.a - far <= nearby) {
+                // (Behind it: one in front of it at the pixel's middle is another thing's.)
+                diffuse = mix(vec3<f32>(1.0), light.rgb, 0.5);
+            }
+        }
         specular = vec3<f32>(0.0);
         // And what it reflects, if it is the surface that does (as far in front of the camera),
         // as much as its alpha lets it cover what is behind (as smoke does: divided by the
-        // alpha, faint water and spray came out milky).
+        // alpha, faint water and spray came out milky). Its own where this pixel was traced (its
+        // alpha is not 0: negative where it reflects nothing); else between those round it.
         let across = textureDimensions(traced_see_through).x / 2u;
         if (across >= textureDimensions(traced_diffuse).x) {
-            let shine = textureLoad(traced_see_through, place + vec2<i32>(i32(across), 0), 0);
-            if (shine.a > 0.0 && abs(shine.a - far) <= far * 0.03 + 0.5) {
-                specular = shine.rgb;
+            let own = textureLoad(traced_see_through, place + vec2<i32>(i32(across), 0), 0);
+            if (own.a != 0.0) {
+                if (own.a > 0.0 && abs(own.a - far) <= near) {
+                    specular = own.rgb;
+                }
+            } else {
+                var shine = vec3<f32>(0.0);
+                var shine_weights = 0.0;
+                for (var i = 0; i < 9; i++) {
+                    let q = place + vec2<i32>(i % 3 - 1, i / 3 - 1);
+                    if (i == 4 || any(q < vec2<i32>(0)) || any(q >= size)) {
+                        continue;
+                    }
+                    let l = textureLoad(traced_see_through, q + vec2<i32>(i32(across), 0), 0);
+                    if (l.a > 0.0 && abs(l.a - far) <= near) {
+                        let d = vec2<f32>(q - place);
+                        let w = exp(-0.35 * dot(d, d));
+                        shine += l.rgb * w;
+                        shine_weights += w;
+                    }
+                }
+                specular = shine / max(shine_weights, 1e-6);
             }
         }
     }
+    diffuse = mix(diffuse, vec3<f32>(1.0), afar);
+    specular *= 1.0 - afar;
     let lit = to_linear(vec3<f32>(a.rgb) / 255.0);
-    if (!lit0 && !lit1 && (pc.native_lod & 0x100000u) == 0u) {
-        // (What glows is not shaded: lava under a bridge went dark.)
+    if (!lit0 && !lit1 && (pc.native_lod & 0x100000u) == 0u && (pc.samples & 0x400u) != 0u) {
+        // (What glows is not shaded: lava under a bridge went dark. Only what flows, its
+        // textures moving over it, or is seen through: told by its colour alone, a machine's
+        // deck painted yellow took no shadow at all, as lava takes none.)
         diffuse = mix(diffuse, max(diffuse, vec3<f32>(1.0)), glows_by_color(lit));
     }
     let own = to_linear(vec3<f32>(b.rgb) / 255.0);
-    let signal = to_signal(own + max(lit - own, vec3<f32>(0.0)) * diffuse + specular);
+    let shaded = own + max(lit - own, vec3<f32>(0.0)) * diffuse;
+    if ((pc.native_lod & 0x100000u) != 0u) {
+        // What water reflects takes the place of its own colour, it does not come on top: added to
+        // a bright shallow sea, the palm and the flowers on its shore were white cut-outs in it. So
+        // it counts as far as there is room to white, all of it on dark water.
+        specular *= clamp(vec3<f32>(1.0) - shaded, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let signal = to_signal(shaded + specular);
     // What is over white stays with an HDR target, as a framebuffer copy's does (see `outputs`).
     hdr_gain = max(signal, vec3<f32>(1.0));
     return vec4<i32>(vec3<i32>(round(min(signal, vec3<f32>(1.0)) * 255.0)), a.a);

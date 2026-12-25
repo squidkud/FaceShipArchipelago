@@ -36,6 +36,13 @@ struct Copy {
     out_scale: f32,
     // How much of the source one texel covers, in the same units.
     texel: vec2<f32>,
+    // VR's comfort vignette on a display copy: how strong (0: none), and the middle it darkens
+    // away from, across and down the copied region (in 65535ths, packed 16 bits each).
+    vignette: f32,
+    vignette_middle: u32,
+    // How much of a display copy's picture is shown: 1, all of it; less as VR's picture goes to
+    // black and comes back (see `Fade` in `vr.rs`).
+    fade: f32,
 }
 
 var<immediate> copy: Copy;
@@ -258,6 +265,19 @@ fn fs_copy_color(in: Varyings) -> @location(0) vec4<f32> {
     return vec4<f32>(made.rgb * texel_gain(in.uv) * copy.out_scale, made.a);
 }
 
+// VR's comfort vignette: how much of the picture's colour is left at `uv`. Nothing goes within
+// a ring round the middle that closes in as the vignette grows, and it fades to black past it.
+fn vignette_at(uv: vec2<f32>) -> f32 {
+    if (copy.vignette <= 0.0) {
+        return 1.0;
+    }
+    let size = copy.source.zw - copy.source.xy;
+    let at = (uv - copy.source.xy) / select(size, vec2<f32>(1.0), abs(size) < vec2<f32>(1e-6));
+    let middle = vec2<f32>(f32(copy.vignette_middle & 0xFFFFu), f32(copy.vignette_middle >> 16u)) / 65535.0;
+    let inner = mix(0.8, 0.2, clamp(copy.vignette, 0.0, 1.0));
+    return 1.0 - smoothstep(inner, inner + 0.25, length(at - middle));
+}
+
 // A copy to the display: the picture through the copy filter, then brightened by the copy's
 // gamma, each channel raised to the power 1 / gamma (1.7 or 2.2; 1.0 changes nothing).
 @fragment
@@ -273,6 +293,7 @@ fn fs_show(in: Varyings) -> @location(0) vec4<f32> {
     if (gamma != 1.0) {
         shown = vec4<f32>(pow(c.rgb, vec3<f32>(1.0 / gamma)), c.a);
     }
+    shown = vec4<f32>(shown.rgb * vignette_at(in.uv) * copy.fade, shown.a);
     if (copy.in_scale == 0.0) {
         return shown;
     }

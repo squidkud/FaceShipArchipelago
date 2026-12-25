@@ -468,6 +468,9 @@ pub struct TextureCache {
     next_id: u64,
     /// The keys of the textures the HD pack has, when it is used.
     hd_pack: Option<Arc<HashSet<u64>>>,
+    /// Each texture's key is worked out for the renderer, pack or no pack (see
+    /// [`TextureCache::set_material_keys`]).
+    material_keys: bool,
     /// The player's own texture pack, when one is used: its copies come before the HD pack's.
     community: Option<Arc<Pack>>,
     /// A pack to use from the next frame on (`Some(None)`: none), and, once it is in use, the
@@ -519,13 +522,14 @@ fn decode_upload(
     data: &[u8],
     palette: &[u8],
     hd: Option<HdCopy>,
+    content: Option<u64>,
     repaint: Option<(&dyn Replacements, u64)>,
 ) -> TextureUpload {
     let (mut rgba, painted_mips) = decode_levels(key, data, palette);
     if let Some((replacements, content)) = repaint {
         replacements.repaint(content, key.width, key.height, key.levels, &mut rgba);
     }
-    TextureUpload { id, width: key.width, height: key.height, levels: key.levels, painted_mips, rgba, hd }
+    TextureUpload { id, width: key.width, height: key.height, levels: key.levels, painted_mips, rgba, hd, content }
 }
 
 type TextureLog = Option<std::sync::Mutex<(std::fs::File, HashSet<(u64, u32, bool)>)>>;
@@ -583,6 +587,13 @@ impl TextureCache {
         self.hd_pack = keys;
     }
 
+    /// Works out the key the HD pack knows each texture by, whether or not its copies are shown:
+    /// the renderer tells what a texture's surface is made of by it (see `sb4_hd::materials`).
+    /// For the textures decoded from now on.
+    pub fn set_material_keys(&mut self, wanted: bool) {
+        self.material_keys = wanted;
+    }
+
     /// The HD pack switched on (its keys) or off (`None`) while the game runs, from the next
     /// frame on: as for another texture pack, every texture is let go of at the start of the
     /// next frame and decided afresh as it is used, so a frame's textures are all with the
@@ -629,10 +640,11 @@ impl TextureCache {
         self.replacements = replacements;
     }
 
-    /// The key the HD pack and the replacements know a texture by, when either is in use.
+    /// The key the HD pack and the replacements know a texture by, when either is in use, or
+    /// the materials are told by it (see [`TextureCache::set_material_keys`]).
     fn content_key(&self, key: &TextureKey, data: &[u8]) -> Option<u64> {
         // (The texture log names textures by it too, pack or no pack.)
-        if self.hd_pack.is_none() && self.replacements.is_none() && texture_log().is_none() {
+        if self.hd_pack.is_none() && self.replacements.is_none() && !self.material_keys && texture_log().is_none() {
             return None;
         }
         // The pack keys paletted textures by the palette stored with them, which TMEM does not
@@ -727,7 +739,7 @@ impl TextureCache {
                 let id = self.next_id;
                 e.ids[variant] = Some(id);
                 let repaint = replacements.as_deref().zip(e.content.filter(|_| e.repainted));
-                uploads.push(decode_upload(id, &key, data, palette, hd, repaint));
+                uploads.push(decode_upload(id, &key, data, palette, hd, e.content, repaint));
                 return id;
             }
             evictions.extend(e.ids.iter().flatten());
@@ -779,7 +791,7 @@ impl TextureCache {
         let (variant, hd) = copies.pick(hd_copy);
         let mut ids = [None; 3];
         ids[variant] = Some(id);
-        uploads.push(TextureUpload { id, width: key.width, height: key.height, levels: key.levels, painted_mips, rgba, hd });
+        uploads.push(TextureUpload { id, width: key.width, height: key.height, levels: key.levels, painted_mips, rgba, hd, content });
         self.entries.insert(key, Entry { hash, ids, hd: hd_copy, content, repainted, generation, checked: frame, used: frame });
         id
     }

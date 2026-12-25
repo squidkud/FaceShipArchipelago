@@ -11,6 +11,8 @@ sb4-gx = { path = "../gx" }
 sb4-hd = { path = "../hd" }
 sb4-audio = { path = "../audio" }
 sb4-perf = { path = "../perf" }
+# Riivolution's XML, for the mods turned on (`src/riivolution.rs`).
+roxmltree = "0.21"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time"] }

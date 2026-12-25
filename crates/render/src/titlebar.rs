@@ -365,7 +365,7 @@ pub struct Art {
 
 /// The textures of the first model in an archive under the game's `files` folder.
 fn model_textures(files: &Path, rel: &str) -> Vec<Image> {
-    let Some(archive) = std::fs::read(files.join(rel)).ok().and_then(Archive::open) else { return Vec::new() };
+    let Some(archive) = std::fs::read(sb4_look::gamefiles::replaced_in(files, rel)).ok().and_then(Archive::open) else { return Vec::new() };
     let Some(model) = archive.with_extension("bdl").next().or_else(|| archive.with_extension("bmd").next()) else { return Vec::new() };
     bti::decode_model_textures(archive.bytes(model), model.name())
 }
@@ -494,7 +494,7 @@ impl Layout {
     }
 }
 
-/// The window's title split into its name and the rest ("Starship", "60 fps - Vulkan on ...").
+/// The window's title split into its name and the rest ("FaceShip", "60 fps - Vulkan on ...").
 fn split_title(title: &str) -> (&str, &str) {
     title.split_once(" - ").unwrap_or((title, ""))
 }
@@ -1051,8 +1051,8 @@ mod tests {
 
     #[test]
     fn the_title_keeps_whole_parts_that_fit() {
-        assert_eq!(split_title("Starship - 60 fps - Vulkan on GPU"), ("Starship", "60 fps - Vulkan on GPU"));
-        assert_eq!(split_title("Starship"), ("Starship", ""));
+        assert_eq!(split_title("FaceShip - 60 fps - Vulkan on GPU"), ("FaceShip", "60 fps - Vulkan on GPU"));
+        assert_eq!(split_title("FaceShip"), ("FaceShip", ""));
         let lettering = lettering();
         // Every letter of the test font is 8 font pixels wide, 12 tall: at size 12, 8 pixels.
         let info = "60 fps - Vulkan on GPU";
@@ -1129,7 +1129,7 @@ mod tests {
         assert!(art.sky.is_some(), "the first world's sky");
         assert!(art.marks.iter().all(Option::is_some) && art.ship.is_none());
         let layout = Layout { width: 320.0, height: 38.0, scale: 1.0 };
-        let plain = compose(&art, &layout, "Starship - 60 fps", State::default());
+        let plain = compose(&art, &layout, "FaceShip - 60 fps", State::default());
         assert_eq!((plain.width, plain.height), (320, 38));
         // The sky is the world's blue, deepened for the title to read on, and the close mark is
         // the launcher's pale blue.
@@ -1138,9 +1138,9 @@ mod tests {
         let mark = plain.pixels[19 * 320 + 295];
         assert!(close(mark[0], SKY_DIM[0]) && close(mark[2], SKY_DIM[2]), "{mark:?}");
         // Under the pointer it turns red; in the background it dims towards the sky.
-        let hot = compose(&art, &layout, "Starship", State { hot: Some(Button::Close), inactive: false });
+        let hot = compose(&art, &layout, "FaceShip", State { hot: Some(Button::Close), inactive: false });
         assert!(close(hot.pixels[19 * 320 + 295][0], DANGER[0]) && hot.pixels[19 * 320 + 295][1] < 0.5);
-        let dim = compose(&art, &layout, "Starship", State { hot: None, inactive: true });
+        let dim = compose(&art, &layout, "FaceShip", State { hot: None, inactive: true });
         assert!(dim.pixels[19 * 320 + 295][0] < mark[0] - 0.05);
         // The name is written in the font's letters: something lighter than the sky left of the buttons.
         assert!(plain.pixels.iter().enumerate().any(|(i, p)| i % 320 < 160 && p[0] > sky[0] + 0.2));
@@ -1178,7 +1178,7 @@ mod tests {
         let texels = |m: &Mipped| format!("{}x{} texels for {}x{}", m.levels[0].width, m.levels[0].height, m.width(), m.height());
         eprintln!("starfield {}; sky {:?}; ship {:?}", texels(&art.stars), art.sky.as_ref().map(texels), art.ship.as_ref().map(texels));
         eprintln!("marks {:?}; letters {:?}", art.marks.iter().map(|m| m.as_ref().map(texels)).collect::<Vec<_>>(), art.lettering.sheets.first().map(|s| s.as_ref().map(texels)));
-        let title = "Starship - 60 fps - Vulkan on NVIDIA GeForce RTX 5090";
+        let title = "FaceShip - 60 fps - Vulkan on NVIDIA GeForce RTX 5090";
         for (name, width, scale, state) in [
             ("bar-100", 1280.0, 1.0, State::default()),
             ("bar-100-hot", 1280.0, 1.0, State { hot: Some(Button::Close), inactive: false }),

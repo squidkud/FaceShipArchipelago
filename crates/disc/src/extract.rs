@@ -93,17 +93,47 @@ pub fn extract_image(
     out_dir: &Path,
     progress: impl FnMut(usize, usize, &str) -> Result<()>,
 ) -> Result<ExtractSummary> {
-    let mut image = open_image(image_path)?;
-    let header = DiscHeader::read(image.as_mut())?;
-    let entries = read_partition_table(image.as_mut())?;
+    extract_opened(open_image(image_path)?.as_mut(), common_key, out_dir, progress)
+}
+
+/// The disc's header and its game partition.
+fn game_partition(image: &mut dyn DiscImage) -> Result<(DiscHeader, PartitionInfo)> {
+    let header = DiscHeader::read(image)?;
+    let entries = read_partition_table(image)?;
     let entry = entries
         .iter()
         .find(|e| e.kind == PartitionKind::Data)
         .ok_or_else(|| Error::Format("no game data partition found".into()))?;
-    let info = PartitionInfo::read(image.as_mut(), *entry)?;
-    let system = system_files(image.as_mut(), &info)?;
+    let info = PartitionInfo::read(image, *entry)?;
+    Ok((header, info))
+}
+
+/// How many bytes [`extract_image`] writes for this image, read from the game partition's own
+/// tables. Checks the key as it does.
+pub fn extracted_size(image: &mut dyn DiscImage, common_key: Option<&[u8; 16]>) -> Result<u64> {
+    let (header, info) = game_partition(image)?;
+    let mut part = PartitionReader::open(image, &header, &info, common_key)?;
+    let boot = BootInfo::read(&mut part)?;
+    let fst = Fst::read(&mut part, &boot)?;
+    let apploader = part.read_vec(0x2440, 0x20)?;
+    let dol = part.read_vec(boot.dol_offset, 0x100)?;
+    let files: u64 = fst.files.iter().map(|f| f.size as u64).sum();
+    let system = 0x100 + 0x20 + 0x2A4 + info.tmd_size as u64 + info.cert_size as u64 + H3_SIZE as u64;
+    let loader = 0x20 + be32(&apploader, 0x14) as u64 + be32(&apploader, 0x18) as u64;
+    Ok(files + boot.fst_size + 0x2440 + loader + dol_size(&dol) + system)
+}
+
+/// [`extract_image`], for an image that is open already.
+pub fn extract_opened(
+    image: &mut dyn DiscImage,
+    common_key: Option<&[u8; 16]>,
+    out_dir: &Path,
+    progress: impl FnMut(usize, usize, &str) -> Result<()>,
+) -> Result<ExtractSummary> {
+    let (header, info) = game_partition(image)?;
+    let system = system_files(image, &info)?;
     // Opening the partition checks the key: nothing is written with a wrong one.
-    let mut part = PartitionReader::open(image.as_mut(), &header, &info, common_key)?;
+    let mut part = PartitionReader::open(image, &header, &info, common_key)?;
     for (path, bytes) in &system {
         let path = out_dir.join(path);
         if let Some(dir) = path.parent() {

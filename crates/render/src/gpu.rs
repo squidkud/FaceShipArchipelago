@@ -37,6 +37,9 @@ pub struct Allocation {
 }
 
 const BLOCK_SIZE: u64 = 64 << 20;
+/// What is larger gets memory of its own, where no block has room: the pictures of a 1920x1080
+/// render target (16 MB and up) left a fifth of each block they were put in unused.
+const OWN_MEMORY: u64 = 8 << 20;
 
 /// [`HostBuffer::write_many`]: a thread for each this many bytes, up to this many threads.
 const PER_THREAD: usize = 8 << 20;
@@ -101,7 +104,7 @@ impl Allocator {
         }
         // Large images (render targets at high resolutions) get a block of their own size, given
         // back when they go: in shared blocks they would leave holes too small for the next.
-        let size = if req.size > BLOCK_SIZE / 2 { req.size } else { BLOCK_SIZE };
+        let size = if req.size > OWN_MEMORY { req.size } else { BLOCK_SIZE };
         let info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(type_index);
         let memory = unsafe { gpu.device.allocate_memory(&info, None) }.map_err(vk_err("allocate image memory"))?;
         let mut free = Vec::new();
@@ -163,6 +166,16 @@ impl Allocator {
         }
     }
 }
+
+impl Gpu {
+    /// The renderer's pipeline cache, or none (see `window_cache`).
+    pub(crate) fn pipeline_cache(&self) -> vk::PipelineCache {
+        vk::Handle::from_raw(self.window_cache.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// `VK_EXT_metal_objects`, which ash names no module for.
+const METAL_OBJECTS: &CStr = c"VK_EXT_metal_objects";
 
 pub struct Image {
     pub image: vk::Image,
@@ -256,9 +269,18 @@ fn create_host_buffer(device: &ash::Device, memory: &vk::PhysicalDeviceMemoryPro
             }
         },
     };
-    unsafe { device.bind_buffer_memory(buffer, memory, 0) }.map_err(vk_err("bind buffer memory"))?;
-    let ptr = unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(vk_err("map buffer memory"))? as *mut u8;
-    Ok(HostBuffer { buffer, memory, size, ptr })
+    let bound = unsafe { device.bind_buffer_memory(buffer, memory, 0) }.map_err(vk_err("bind buffer memory"));
+    let mapped = bound.and_then(|()| unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(vk_err("map buffer memory")));
+    match mapped {
+        Ok(ptr) => Ok(HostBuffer { buffer, memory, size, ptr: ptr as *mut u8 }),
+        Err(e) => {
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+            }
+            Err(e)
+        }
+    }
 }
 
 fn destroy_host_buffer(device: &ash::Device, b: &mut HostBuffer) {
@@ -317,10 +339,15 @@ impl StagingAhead {
             return;
         }
         // One being made that is too small gives way to this one, which does for both frames.
-        let smaller = made.making.take();
+        // (Shared with the thread, not given to it: where no thread is to be had, the smaller
+        // one stays the one in the making, to be taken or given back as ever. Dropped with the
+        // thread's work, its buffer would never have been given back.)
+        let smaller = std::sync::Arc::new(std::sync::Mutex::new(made.making.take()));
+        let theirs = smaller.clone();
         let maker = self.maker.clone();
         let size = (bytes + self.extra.load(std::sync::atomic::Ordering::Relaxed)).next_power_of_two();
         let make = move || {
+            let smaller = theirs.lock().unwrap().take();
             if let Some((_, handle)) = smaller
                 && let Ok(Ok(mut buffer)) = handle.join()
             {
@@ -328,7 +355,10 @@ impl StagingAhead {
             }
             maker.create(size, vk::BufferUsageFlags::TRANSFER_SRC)
         };
-        made.making = std::thread::Builder::new().name("staging".into()).spawn(make).ok().map(|handle| (size, handle));
+        made.making = match std::thread::Builder::new().name("staging".into()).spawn(make) {
+            Ok(handle) => Some((size, handle)),
+            Err(_) => smaller.lock().unwrap().take(),
+        };
     }
 
     /// The buffer made ahead, once it is made, if it holds `bytes`.
@@ -359,9 +389,17 @@ impl HostBuffer {
         HostBuffer { buffer: vk::Buffer::null(), memory: vk::DeviceMemory::null(), size: 0, ptr: std::ptr::null_mut() }
     }
 
+    /// Whether `len` bytes from `offset` lie inside the buffer. (A sum that overflows is not
+    /// inside: in a release build it would wrap to a small number and pass.)
+    fn holds(&self, offset: usize, len: usize) -> bool {
+        offset.checked_add(len).is_some_and(|end| end as u64 <= self.size)
+    }
+
     /// Copies `data` to the start of the buffer, which must be large enough.
     pub fn write(&mut self, offset: usize, data: &[u8]) {
-        assert!(offset + data.len() <= self.size as usize);
+        assert!(self.holds(offset, data.len()), "a write of {} bytes at {offset} is outside the buffer", data.len());
+        // SAFETY: the range is inside the mapping (checked above), and `data` is host memory
+        // that cannot overlap the GPU's mapping.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset), data.len()) };
     }
 
@@ -370,7 +408,7 @@ impl HostBuffer {
     /// bandwidth.
     pub fn write_many(&mut self, copies: &[(usize, &[u8])]) {
         for &(offset, data) in copies {
-            assert!(offset + data.len() <= self.size as usize);
+            assert!(self.holds(offset, data.len()), "a write of {} bytes at {offset} is outside the buffer", data.len());
         }
         let total: usize = copies.iter().map(|c| c.1.len()).sum();
         let threads = (total / PER_THREAD).clamp(1, MAX_THREADS);
@@ -386,6 +424,7 @@ impl HostBuffer {
         unsafe impl Sync for Target {}
         impl Target {
             fn write(&self, offset: usize, data: &[u8]) {
+                // SAFETY: inside the mapping (see above); the ranges the threads write do not overlap.
                 unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.0.add(offset), data.len()) };
             }
         }
@@ -406,14 +445,21 @@ impl HostBuffer {
     }
 
     pub fn read(&self, len: usize) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, len.min(self.size as usize)) }
+        let len = len.min(self.size as usize);
+        // (A buffer that was never made has no mapping: a null pointer is not a slice, not even
+        // an empty one.)
+        if len == 0 || self.ptr.is_null() {
+            return &[];
+        }
+        // SAFETY: inside the mapping, which lives as long as the buffer.
+        unsafe { std::slice::from_raw_parts(self.ptr, len) }
     }
 
     /// `words` 32-bit words of the buffer from byte `offset` (a multiple of four) on, to be
     /// written: the buffer must be large enough. This is the GPU's memory, which may be slow to
     /// read back and to write out of order: write each word once, in order, and read none.
     pub fn words_mut(&mut self, offset: usize, words: usize) -> &mut [u32] {
-        assert!(offset % 4 == 0 && offset + 4 * words <= self.size as usize);
+        assert!(offset % 4 == 0 && words.checked_mul(4).is_some_and(|bytes| self.holds(offset, bytes)));
         if words == 0 {
             return &mut [];
         }
@@ -513,7 +559,7 @@ pub fn pick_format(offered: &[vk::SurfaceFormatKHR], wanted: Wanted, scrgb_first
 
 /// How many images a swapchain asks for, from the least and most the surface allows (`max` 0:
 /// no most). One more than the least, so that the game need not wait for the screen to let an
-/// image go; with `fewest` (the Mac's low latency), two where the surface allows, so that no
+/// image go; with `fewest` (the game's own low latency), two where the surface allows, so that no
 /// frame waits in a queue behind the one on screen.
 pub(crate) fn swapchain_image_count(min: u32, max: u32, fewest: bool) -> u32 {
     let count = if fewest { min.max(2) } else { min + 1 };
@@ -532,15 +578,20 @@ pub struct Swapchain {
     pub readable: bool,
     pub extent: vk::Extent2D,
     pub mode: vk::PresentModeKHR,
+    /// The compositor turns the picture to the panel (see `Gpu::create_swapchain`).
+    pub turned_by_compositor: bool,
     /// Signalled when rendering to image i is done; waited on by presentation.
     pub rendered: Vec<vk::Semaphore>,
     /// How many images have been presented, each given its number as its present id.
     pub presented: u64,
     /// Made with Reflex Low Latency on.
     pub low_latency: bool,
-    /// Made for the Mac's low latency: the fewest images the surface allows, and each frame
+    /// Made for the game's own low latency (see [`Gpu::paces_just_in_time`]): the fewest images the surface allows, and each frame
     /// started once the one before is on screen (see `present_to_wait_for` in the renderer).
     pub just_in_time: bool,
+    /// Its pictures may be presented from the presenter's queue (see [`crate::presenter`]): the
+    /// images are shared by the two queues' families, and there are some more of them.
+    pub apart: bool,
     /// FSR frame generation's swapchain, if it is that: `handle` is then its stand-in, used only
     /// through the functions it gave (see [`crate::kits::ffx`]), never Vulkan's own.
     pub fsr: Option<FsrChain>,
@@ -680,6 +731,9 @@ pub(crate) enum NativeWindow {
     /// A Wayland surface (`wl_surface*`) on its connection (`wl_display*`).
     #[cfg(not(any(windows, target_os = "macos")))]
     Wayland { display: usize, surface: usize },
+    /// An Android window (`ANativeWindow*`).
+    #[cfg(target_os = "android")]
+    Android { window: usize },
 }
 
 // The layer is only handed to Vulkan, which may make a surface from it on any thread. The window
@@ -699,6 +753,8 @@ impl NativeWindow {
             NativeWindow::Xlib { .. } => ash::khr::xlib_surface::NAME,
             #[cfg(not(any(windows, target_os = "macos")))]
             NativeWindow::Wayland { .. } => ash::khr::wayland_surface::NAME,
+            #[cfg(target_os = "android")]
+            NativeWindow::Android { .. } => ash::khr::android_surface::NAME,
         }
     }
 
@@ -724,6 +780,11 @@ impl NativeWindow {
             NativeWindow::Wayland { display, surface } => {
                 let info = vk::WaylandSurfaceCreateInfoKHR::default().display(display as *mut vk::wl_display).surface(surface as *mut vk::wl_surface);
                 unsafe { ash::khr::wayland_surface::Instance::new(entry, instance).create_wayland_surface(&info, None) }
+            }
+            #[cfg(target_os = "android")]
+            NativeWindow::Android { window } => {
+                let info = vk::AndroidSurfaceCreateInfoKHR::default().window(window as *mut vk::ANativeWindow);
+                unsafe { ash::khr::android_surface::Instance::new(entry, instance).create_android_surface(&info, None) }
             }
         };
         made.map_err(vk_err("create window surface"))
@@ -754,7 +815,27 @@ fn loader_places() -> Vec<std::path::PathBuf> {
     places
 }
 
-/// The app's `Frameworks` folder (`Starship.app/Contents/Frameworks`, beside the program's own
+/// Where MoltenVK is looked for on macOS when there is no loader, in order: what the player
+/// names, beside the game, in the app's frameworks, and where Homebrew puts it.
+#[cfg(target_os = "macos")]
+fn moltenvk_places() -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut places = Vec::new();
+    if let Some(named) = std::env::var_os("SB4_MOLTENVK_LIB").filter(|v| !v.is_empty()) {
+        places.push(PathBuf::from(named));
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)) {
+        places.push(dir.join("libMoltenVK.dylib"));
+    }
+    if let Some(frameworks) = frameworks_dir() {
+        places.push(frameworks.join("libMoltenVK.dylib"));
+    }
+    places.push(PathBuf::from("/opt/homebrew/lib/libMoltenVK.dylib"));
+    places.push(PathBuf::from("/usr/local/lib/libMoltenVK.dylib"));
+    places
+}
+
+/// The app's `Frameworks` folder (`FaceShip.app/Contents/Frameworks`, beside the program's own
 /// `MacOS` folder), where the bundle keeps its Vulkan loader, MoltenVK and SDL.
 #[cfg(target_os = "macos")]
 fn frameworks_dir() -> Option<std::path::PathBuf> {
@@ -906,14 +987,68 @@ fn load_vulkan() -> Result<Loader> {
                 return Ok(Loader { entry, driver });
             }
         }
-        unsafe { ash::Entry::load() }
-            .map(|entry| Loader { entry, driver: None })
-            .map_err(|e| format!("the Vulkan loader (libvulkan.1.dylib) is not available: {e}; install it with: brew install vulkan-loader molten-vk"))
+        let loader_error = match unsafe { ash::Entry::load() } {
+            Ok(entry) => return Ok(Loader { entry, driver: None }),
+            Err(e) => e,
+        };
+        // No Vulkan loader on the Mac (it has no Homebrew): MoltenVK, which exports the whole of
+        // Vulkan itself, is used directly. It is the only driver there is on a Mac, so nothing is
+        // lost by the loader's absence.
+        for place in moltenvk_places() {
+            if let Ok(entry) = unsafe { ash::Entry::load_from(&place) } {
+                eprintln!("[render] no Vulkan loader: MoltenVK is used directly ({})", place.display());
+                return Ok(Loader { entry, driver: None });
+            }
+        }
+        Err(format!(
+            "neither the Vulkan loader (libvulkan.1.dylib: {loader_error}) nor MoltenVK (libMoltenVK.dylib) was found: run FaceShip's setup again, which downloads MoltenVK, or `brew install molten-vk`"
+        ))
+    }
+    #[cfg(target_os = "android")]
+    match android_driver() {
+        Ok(Some(entry)) => return Ok(Loader { entry }),
+        Ok(None) => {}
+        Err(e) => eprintln!("[render] the custom Vulkan driver did not load ({e}): the system's is used"),
     }
     #[cfg(not(target_os = "macos"))]
     {
         let loader = if cfg!(windows) { "vulkan-1.dll" } else { "libvulkan.so.1" };
         unsafe { ash::Entry::load() }.map(|entry| Loader { entry }).map_err(|e| format!("the Vulkan loader ({loader}) is not available: {e}"))
+    }
+}
+
+/// A Vulkan driver of the player's choosing (Mesa's Turnip) in place of the system's, opened
+/// through libadrenotools (`libsb4_adrenotools.so`, see `android/adrenotools`). The app names it
+/// with `SB4_ADRENOTOOLS_DRIVER` (the app-private folder that holds it, ending in `/`) and
+/// `SB4_ADRENOTOOLS_NAME` (its file), and gives the app's library folder, where the hooks are,
+/// as `SB4_NATIVE_LIB_DIR`, and a folder of its own as `SB4_ADRENOTOOLS_TMP`. None unless named.
+#[cfg(target_os = "android")]
+fn android_driver() -> Result<Option<ash::Entry>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    type Open = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char) -> *mut c_void;
+    let Some(dir) = std::env::var_os("SB4_ADRENOTOOLS_DRIVER") else { return Ok(None) };
+    let var = |name: &str| -> Result<CString> {
+        let value = std::env::var_os(name).ok_or_else(|| format!("{name} is not set"))?;
+        CString::new(value.as_bytes()).map_err(|e| format!("{name}: {e}"))
+    };
+    let (name, hooks, tmp) = (var("SB4_ADRENOTOOLS_NAME")?, var("SB4_NATIVE_LIB_DIR")?, var("SB4_ADRENOTOOLS_TMP")?);
+    let dir = CString::new(dir.as_bytes()).map_err(|e| format!("SB4_ADRENOTOOLS_DRIVER: {e}"))?;
+    // SAFETY: the shim's one function, declared as `shim.c` defines it; the driver's
+    // `vkGetInstanceProcAddr` is Vulkan's. Both libraries stay loaded for the program's life.
+    unsafe {
+        let shim = libloading::Library::new("libsb4_adrenotools.so").map_err(|e| e.to_string())?;
+        let open = shim.get::<Open>(b"sb4_adrenotools_open\0").map_err(|e| e.to_string())?;
+        let handle = open(tmp.as_ptr(), hooks.as_ptr(), dir.as_ptr(), name.as_ptr());
+        if handle.is_null() {
+            return Err(format!("libadrenotools could not open {}", name.to_string_lossy()));
+        }
+        let driver = libloading::os::unix::Library::from_raw(handle);
+        let get_instance_proc_addr = *driver.get::<vk::PFN_vkGetInstanceProcAddr>(b"vkGetInstanceProcAddr\0").map_err(|e| e.to_string())?;
+        std::mem::forget(driver);
+        std::mem::forget(shim);
+        eprintln!("[render] Vulkan driver: {} (through libadrenotools)", name.to_string_lossy());
+        Ok(Some(ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr })))
     }
 }
 
@@ -936,16 +1071,31 @@ pub struct Gpu {
     /// `vkDeviceWaitIdle` through the kit's `vkGetDeviceProcAddr` (Streamline's, whose frame
     /// generation presents from a thread of its own and waits for it there), while the kit runs.
     kit_wait_idle: Option<vk::PFN_vkDeviceWaitIdle>,
-    kit_running: std::sync::atomic::AtomicBool,
+    /// Whether it does: the kit's own word where it has one ([`KitNeeds::running`]), so that one that
+    /// went by itself (a start that failed) is not called either.
+    kit_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// FSR frame generation's swapchain while there is one: its kit and its context's id, to
     /// wait for its presents before the device is waited on.
     fsr_presenting: std::sync::Mutex<Option<(std::sync::Arc<crate::kits::ffx::Ffx>, usize)>>,
     /// The kit presents pictures of its own between the game's, paced itself (Streamline's
     /// frame generation): without vsync, they are handed to the screen at once.
     kit_presents: bool,
+    /// Hands pictures to the screen at even times, from a queue of its own (see
+    /// [`crate::presenter`]): on a Radeon, where the game presents itself.
+    pub(crate) presenter: Option<crate::presenter::Presenter>,
     pub push_fn: ash::khr::push_descriptor::Device,
     /// Waiting until a presented image is on screen, if the GPU offers it.
     pub present_wait: Option<ash::khr::present_wait::Device>,
+    /// On a Mac, MoltenVK hands over the Metal objects behind Vulkan's (`VK_EXT_metal_objects`),
+    /// and timeline semaphores are on: what MetalFX is run with ([`crate::metalfx`]).
+    pub metal_objects: bool,
+    /// The renderer's pipeline cache (the one `pipelines.bin` keeps), as a raw handle, 0 before
+    /// there is one and once it is gone: what the upscaler's own passes are made with, so that
+    /// they are kept from one run to the next like the game's own pipelines. (Made with no
+    /// cache, the eight passes of the game's own FSR were compiled anew at every start and
+    /// every change of the picture's format: on a Mac, where the cache is all that keeps a
+    /// shader's translation to Metal, a wait each time.)
+    pub(crate) window_cache: std::sync::atomic::AtomicU64,
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
     /// Bits of a timestamp the graphics queue writes (0: it cannot).
@@ -954,6 +1104,12 @@ pub struct Gpu {
     pub memory_budget: bool,
     /// The GPU samples BC7-compressed textures (the HD texture pack's format).
     pub bc7: bool,
+    /// Each pipeline needs a shader module with only its own entry points (Adreno: see
+    /// `crate::entry_split`).
+    pub one_entry_modules: bool,
+    /// A pixel shader may write the sample mask beside dual-source colours. Adreno's driver
+    /// fails such a pipeline, so its alpha-tested edges are not smoothed by the samples.
+    pub mask_with_dual_source: bool,
     /// Pixel shaders can write to storage buffers (`fragmentStoresAndAtomics`): how HDR keeps
     /// the interface's coverage of each pixel.
     pub fragment_atomics: bool,
@@ -964,12 +1120,22 @@ pub struct Gpu {
     pub hdr_metadata: Option<ash::ext::hdr_metadata::Device>,
     /// NVIDIA Reflex Low Latency (`VK_NV_low_latency2`), if the GPU and its driver have it.
     pub low_latency: Option<ash::nv::low_latency2::Device>,
+    /// AMD Anti-Lag (`VK_AMD_anti_lag`), on Linux, if the driver has it: low latency there.
+    pub anti_lag: Option<crate::anti_lag::AntiLag>,
     /// Attachments may be blended each their own way (`independentBlend`), which an
     /// upscaler's motion vectors need.
     pub independent_blend: bool,
     /// Blending can be a logic operation (`logicOp`). Without it, the draws that ask for one are
     /// drawn as plain copies.
     pub logic_op: bool,
+    /// Compute shaders can write images of the formats beyond the mandatory few
+    /// (`shaderStorageImageExtendedFormats`: one and two 16-bit channels, one 8-bit channel), which
+    /// the port's own FSR upscaler keeps its working images in.
+    pub storage_extended_formats: bool,
+    /// The depth test is on in the pipelines whose pixel shader writes depth, not dynamic state,
+    /// and a draw there without one passes every fragment (`ALWAYS`) and writes none, which comes
+    /// to the same: for RADV in Mesa 26.3.0 and 26.3.1, whose dynamic depth test crashes there.
+    pub static_depth_test: bool,
     /// Samplers can bias the level of detail (`mipLodBias`), which every full Vulkan device can
     /// and a subset one (MoltenVK) says. Without it the bias is left out.
     pub sampler_lod_bias: bool,
@@ -987,6 +1153,24 @@ pub struct Gpu {
     pub cache_id: [u8; 24],
     /// Hardware ray tracing (ray queries in compute shaders), for path tracing, if the GPU has it.
     pub ray_tracing: Option<RayTracing>,
+    /// What an AMD driver says of the shaders it compiled (registers, scratch memory, the code),
+    /// with `SB4_PT_STATS` set: a development aid, see `trace::compile`.
+    pub shader_info: Option<ash::amd::shader_info::Device>,
+    /// The GPU is on the processor's chip, and shares its memory.
+    pub integrated: bool,
+    /// The blend state of the game's draws is set as they are drawn, not made into their
+    /// pipelines (`VK_EXT_extended_dynamic_state3`, with `VK_EXT_extended_dynamic_state2` for the
+    /// logic operation), where the GPU has it: one pipeline serves every blend mode, so none is
+    /// made while the game runs for a blend mode not seen before. `SB4_DYNAMIC_BLEND=off` leaves
+    /// it out.
+    pub dynamic_blend: Option<DynamicBlend>,
+}
+
+/// The functions that set blend state while drawing (see [`Gpu::dynamic_blend`]).
+pub struct DynamicBlend {
+    pub eds3: ash::ext::extended_dynamic_state3::Device,
+    /// The logic operation itself, where the GPU has logic operations.
+    pub eds2: Option<ash::ext::extended_dynamic_state2::Device>,
 }
 
 /// What path tracing takes of the device: acceleration structures, built on the GPU, and ray
@@ -1049,6 +1233,11 @@ pub trait KitNeeds {
     fn optional_compute(&self) -> bool {
         false
     }
+    /// It may run a neural network whose shaders use more than that, on the cards made for it (FSR 4
+    /// on a Radeon RX 9000: see [`crate::kits::ffx::NetworkFeatures`]).
+    fn network(&self) -> bool {
+        false
+    }
     /// Queues of its own it asks for beside the game's, asked before the device is made (of
     /// `families`, the card's).
     fn queues(&self, _instance: &ash::Instance, _physical: vk::PhysicalDevice, _families: &[vk::QueueFamilyProperties]) -> KitQueues {
@@ -1077,6 +1266,10 @@ pub trait KitNeeds {
     fn instance_proc_addr(&self) -> Option<vk::PFN_vkGetInstanceProcAddr> {
         None
     }
+    /// What the kit keeps true for as long as those two may be called.
+    fn running(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
 }
 
 impl KitNeeds for crate::kits::xess::Xess {
@@ -1100,6 +1293,10 @@ impl KitNeeds for crate::kits::ffx::Ffx {
 
     fn optional_compute(&self) -> bool {
         true
+    }
+
+    fn network(&self) -> bool {
+        self.wants_four()
     }
 }
 
@@ -1125,11 +1322,17 @@ impl KitNeeds for crate::kits::dlss::Dlss {
     }
 
     fn device_proc_addr(&self) -> Option<vk::PFN_vkGetDeviceProcAddr> {
-        Some(self.device_proc_addr())
+        // (Streamline's on Windows; none on Linux, where the swapchain stays the game's own.)
+        self.device_proc_addr().into()
     }
 
     fn instance_proc_addr(&self) -> Option<vk::PFN_vkGetInstanceProcAddr> {
         self.surface_proc_addr()
+    }
+
+    #[cfg(windows)]
+    fn running(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.running())
     }
 }
 
@@ -1309,20 +1512,22 @@ impl Gpu {
             }
         }
         let validation_layer = c"VK_LAYER_KHRONOS_validation";
+        // The layers installed, said once: the loader puts those that other programs installed
+        // as implicit (an overlay's, a recorder's) into the game's Vulkan without being asked,
+        // where a crash inside one of them looks like the driver's.
+        let installed = unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
+        let names: Vec<String> = installed.iter().map(|l| unsafe { CStr::from_ptr(l.layer_name.as_ptr()) }.to_string_lossy().into_owned()).collect();
+        if !names.is_empty() {
+            eprintln!("[render] Vulkan layers installed: {}", names.join(", "));
+        }
         // On macOS the layer comes with the Vulkan SDK, which Homebrew's loader does without: a
         // run asked to validate goes on without it.
         let mut validation = validation;
-        if cfg!(target_os = "macos")
-            && validation
-            && !unsafe { entry.enumerate_instance_layer_properties() }
-            .unwrap_or_default()
-            .iter()
-            .any(|l| unsafe { CStr::from_ptr(l.layer_name.as_ptr()) } == validation_layer)
-        {
+        if cfg!(target_os = "macos") && validation && !installed.iter().any(|l| unsafe { CStr::from_ptr(l.layer_name.as_ptr()) } == validation_layer) {
             eprintln!("[render] the Khronos validation layer is not installed: going on without it");
             validation = false;
         }
-        let layers: Vec<*const i8> = if validation { vec![validation_layer.as_ptr()] } else { vec![] };
+        let layers: Vec<*const c_char> = if validation { vec![validation_layer.as_ptr()] } else { vec![] };
         // MoltenVK compiles its shaders for Metal with fast math, which the shaders' exact
         // rounding (NoContraction) cannot have: it is turned off, unless the player has set it.
         let fast_math_off: vk::Bool32 = vk::FALSE;
@@ -1369,7 +1574,15 @@ impl Gpu {
         sb4_perf::milestone("Vulkan instance made");
         let surface_fn = ash::khr::surface::Instance::new(&entry, &instance);
         // (Moved by the kit's own surface where there is one: see below.)
-        let mut surface = window.make_surface(&entry, &instance)?;
+        let mut surface = match window.make_surface(&entry, &instance) {
+            Ok(surface) => surface,
+            Err(e) => {
+                unsafe { instance.destroy_instance(None) };
+                return Err(e);
+            }
+        };
+        // Until the device is made, a step that fails lets go of the instance and the surface.
+        let unmade = Unmade { instance: instance.clone(), surface_fn: surface_fn.clone(), surface };
 
         // Pick a Vulkan 1.3 device that can present to the window, preferring a discrete GPU;
         // in VR, the one the headset is on.
@@ -1453,6 +1666,16 @@ impl Gpu {
         let mut timeline = vk::PhysicalDeviceVulkan12Features::default();
         unsafe { instance.get_physical_device_features2(physical, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut timeline)) };
         let low_latency = has(ash::nv::low_latency2::NAME) && present_wait && timeline.timeline_semaphore == vk::TRUE;
+        // AMD Anti-Lag, on Linux, where the driver has it (Mesa's RADV, 26.3 and newer).
+        let anti_lag = cfg!(target_os = "linux") && has(crate::anti_lag::NAME) && {
+            let mut has_anti_lag = crate::anti_lag::Features::default();
+            let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut has_anti_lag);
+            unsafe { instance.get_physical_device_features2(physical, &mut query) };
+            has_anti_lag.anti_lag == vk::TRUE
+        };
+        let mut anti_lag_on = crate::anti_lag::Features::on();
+        // MetalFX on a Mac: Metal's objects behind Vulkan's, and a timeline semaphore shared with Metal.
+        let metal_objects = cfg!(target_os = "macos") && has(METAL_OBJECTS) && timeline.timeline_semaphore == vk::TRUE;
         // A kit's own queues (Streamline's, for DLSS frame generation); a kit that does the
         // frame's Reflex work itself (also Streamline, then) has it in place of the game's.
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
@@ -1462,12 +1685,14 @@ impl Gpu {
         };
 
         // Ray tracing, unless `SB4_RAY_TRACING=off`: the extensions, the features, and room for
-        // the path tracer's arrays of textures and samplers.
+        // the path tracer's arrays of textures and samplers. (On Android only with `=on`: some
+        // phones' cards trace rays, none fast enough for this, and it was never tried on one.)
         let mut rt_accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
         let mut rt_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
         let mut rt12 = vk::PhysicalDeviceVulkan12Features::default();
         let rt_extensions = [ash::khr::acceleration_structure::NAME, ash::khr::ray_query::NAME, ash::khr::deferred_host_operations::NAME];
-        let rt_wanted = !std::env::var("SB4_RAY_TRACING").is_ok_and(|v| v.eq_ignore_ascii_case("off"));
+        let rt_said = std::env::var("SB4_RAY_TRACING").unwrap_or_default();
+        let rt_wanted = if cfg!(target_os = "android") { rt_said.eq_ignore_ascii_case("on") } else { !rt_said.eq_ignore_ascii_case("off") };
         if rt_wanted && rt_extensions.iter().all(|&n| has(n)) {
             let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut rt_accel).push_next(&mut rt_query).push_next(&mut rt12);
             unsafe { instance.get_physical_device_features2(physical, &mut query) };
@@ -1482,8 +1707,8 @@ impl Gpu {
             && supported.shader_storage_buffer_array_dynamic_indexing == vk::TRUE
             && props.limits.max_per_stage_descriptor_sampled_images >= TRACED_TEXTURES + 16
             && props.limits.max_per_stage_descriptor_samplers >= TRACED_SAMPLERS + 16
-            && props.limits.max_per_stage_descriptor_storage_buffers >= 40
-            && props.limits.max_per_stage_descriptor_storage_images >= 9
+            && props.limits.max_per_stage_descriptor_storage_buffers >= crate::trace::STORAGE_BUFFERS
+            && props.limits.max_per_stage_descriptor_storage_images >= 12
             // A geometry buffer is read whole (the largest, some 140 MB: see the renderer's heap).
             && props.limits.max_storage_buffer_range >= 1 << 28;
 
@@ -1494,10 +1719,43 @@ impl Gpu {
         let independent_blend = supported.independent_blend == vk::TRUE;
         // Blending that is a logic operation: not on every GPU (not Apple's).
         let logic_op = supported.logic_op == vk::TRUE;
+        let storage_extended_formats = supported.shader_storage_image_extended_formats == vk::TRUE;
+        let (driver, driver_id, static_depth_test) = static_depth_test(&instance, physical, props.driver_version);
+        let adreno = adreno_workarounds(props.vendor_id, driver_id);
+        // The card and its driver, at every start: a crash report has the log's last lines, and
+        // a crash in a driver (as RADV's of Mesa 26.3.0 and 26.3.1) is known by this one.
+        eprintln!("{}", driver_line(&device_name, &driver.0, &driver.1));
+        // Blend state set while drawing (see `Gpu::dynamic_blend`): blending, its equation and the
+        // colours written, and with logic operations, whether one is on and which.
+        let mut eds2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
+        let mut eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+        let dynamic_wanted = !std::env::var("SB4_DYNAMIC_BLEND").is_ok_and(|v| v.eq_ignore_ascii_case("off"));
+        if dynamic_wanted && has(ash::ext::extended_dynamic_state3::NAME) && (!logic_op || has(ash::ext::extended_dynamic_state2::NAME)) {
+            let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut eds3);
+            if logic_op {
+                query = query.push_next(&mut eds2);
+            }
+            unsafe { instance.get_physical_device_features2(physical, &mut query) };
+        }
+        let dynamic_blend = eds3.extended_dynamic_state3_color_blend_enable == vk::TRUE
+            && eds3.extended_dynamic_state3_color_blend_equation == vk::TRUE
+            && eds3.extended_dynamic_state3_color_write_mask == vk::TRUE
+            && (!logic_op || (eds3.extended_dynamic_state3_logic_op_enable == vk::TRUE && eds2.extended_dynamic_state2_logic_op == vk::TRUE));
+        let eds3_features = |f: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>| {
+            f.extended_dynamic_state3_color_blend_enable(true)
+                .extended_dynamic_state3_color_blend_equation(true)
+                .extended_dynamic_state3_color_write_mask(true)
+                .extended_dynamic_state3_logic_op_enable(logic_op)
+        };
+        let mut eds3_on = eds3_features(vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default());
+        let mut eds2_on = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default().extended_dynamic_state2_logic_op(true);
+        let mut kit_eds3 = eds3_features(vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default());
+        let mut kit_eds2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default().extended_dynamic_state2_logic_op(true);
         let features = vk::PhysicalDeviceFeatures::default()
             .texture_compression_bc(bc7)
             .independent_blend(independent_blend)
             .logic_op(logic_op)
+            .shader_storage_image_extended_formats(storage_extended_formats)
             .dual_src_blend(true)
             .sampler_anisotropy(true)
             .fragment_stores_and_atomics(fragment_atomics)
@@ -1516,7 +1774,22 @@ impl Gpu {
         } else {
             None
         };
-        let (wanted_queues, kit_places) = plan_queues(&families, queue_family, fg_picked.as_ref().map_or(&[][..], |p| &p[..]), kit_queues);
+        // (And one more to present from, for pictures shown at even times: see `crate::presenter`. On
+        // AMD's cards on Windows, which it was measured on. `SB4_PRESENT_APART`, a development aid:
+        // 0 leaves it out, 1 has it anywhere there is a queue for it.)
+        let evenly = match std::env::var("SB4_PRESENT_APART").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => cfg!(windows) && props.vendor_id == 0x1002,
+        };
+        let apart = (evenly && fg_picked.is_none() && host.is_none())
+            .then(|| {
+                let presents = |f: u32| unsafe { surface_fn.get_physical_device_surface_support(physical, f, surface) }.unwrap_or(false);
+                frame_generation_queues(&families, queue_family, presents).map(|[present, _]| present)
+            })
+            .flatten();
+        let beside: Vec<(u32, u32)> = fg_picked.into_iter().flatten().chain(apart).collect();
+        let (wanted_queues, kit_places) = plan_queues(&families, queue_family, &beside, kit_queues);
         if kit_places.is_none() {
             eprintln!("[render] {device_name} has too few queues for the {:?} the upscaler's kit asks for", kit_queues);
         }
@@ -1538,6 +1811,10 @@ impl Gpu {
         if memory_budget {
             device_exts.push(ash::ext::memory_budget::NAME.as_ptr());
         }
+        let shader_info = has(ash::amd::shader_info::NAME) && std::env::var_os("SB4_PT_STATS").is_some();
+        if shader_info {
+            device_exts.push(ash::amd::shader_info::NAME.as_ptr());
+        }
         let mut id_on = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
         let mut wait_on = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
         let mut info = vk::DeviceCreateInfo::default()
@@ -1557,21 +1834,36 @@ impl Gpu {
         if hdr_metadata {
             device_exts.push(ash::ext::hdr_metadata::NAME.as_ptr());
         }
+        if anti_lag {
+            device_exts.push(crate::anti_lag::NAME.as_ptr());
+            info = info.push_next(&mut anti_lag_on);
+        }
         let ray_tracing_12 = |f: vk::PhysicalDeviceVulkan12Features<'static>| {
             f.buffer_device_address(ray_tracing)
                 .shader_sampled_image_array_non_uniform_indexing(ray_tracing)
                 .shader_storage_buffer_array_non_uniform_indexing(ray_tracing)
                 .descriptor_binding_partially_bound(ray_tracing)
         };
-        let mut features12 = ray_tracing_12(vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(low_latency));
+        let mut features12 = ray_tracing_12(vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(low_latency || metal_objects));
         if low_latency {
             device_exts.push(ash::nv::low_latency2::NAME.as_ptr());
         }
-        if low_latency || ray_tracing {
+        if metal_objects {
+            device_exts.push(METAL_OBJECTS.as_ptr());
+        }
+        if low_latency || ray_tracing || metal_objects {
             info = info.push_next(&mut features12);
         }
         let mut accel_on = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
         let mut query_on = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+        if dynamic_blend {
+            device_exts.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
+            info = info.push_next(&mut eds3_on);
+            if logic_op {
+                device_exts.push(ash::ext::extended_dynamic_state2::NAME.as_ptr());
+                info = info.push_next(&mut eds2_on);
+            }
+        }
         if ray_tracing {
             device_exts.extend(rt_extensions.map(CStr::as_ptr));
             info = info.push_next(&mut accel_on).push_next(&mut query_on);
@@ -1582,13 +1874,14 @@ impl Gpu {
         let mut kit_exts = device_exts.clone();
         let mut kit_features = vk::PhysicalDeviceFeatures2::default().features(features);
         let mut kit_features13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
-        let mut kit_features12 = ray_tracing_12(vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(low_latency));
+        let mut kit_features12 = ray_tracing_12(vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(low_latency || metal_objects));
         let mut kit_accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
         let mut kit_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
         let mut kit_id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
         let mut kit_wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
         let mut kit_features11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut kit_derivatives = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
+        let mut kit_network = None;
         let mut kit_ready = false;
         if let Some(needs) = kit {
             // Linked from the end, each before a pointer to it is taken.
@@ -1618,26 +1911,53 @@ impl Gpu {
                 // Shaders made for a subgroup size of their own (wave64 on AMD's cards).
                 kit_features13.subgroup_size_control = has13.subgroup_size_control;
                 kit_features13.compute_full_subgroups = has13.compute_full_subgroups;
+                // FSR 4's network, on an AMD card, and that of FSR's frame generation, which FidelityFX
+                // picks by the card too, whatever upscaler is on. What they use on the newest ones is
+                // asked for only where they have it: the others keep the device they had.
+                if (needs.network() || fg_picked.is_some()) && (props.vendor_id == 0x1002 || crate::kits::ffx::NetworkFeatures::forced()) {
+                    kit_features13.shader_integer_dot_product = has13.shader_integer_dot_product;
+                    kit_network = crate::kits::ffx::NetworkFeatures::of(&instance, physical, has);
+                }
+                let mut rest = kit_features12.p_next;
+                if let Some(network) = &mut kit_network {
+                    kit_features11.variable_pointers = has11.variable_pointers;
+                    kit_features11.variable_pointers_storage_buffer = has11.variable_pointers_storage_buffer;
+                    kit_features12.vulkan_memory_model = has12.vulkan_memory_model;
+                    kit_features12.vulkan_memory_model_device_scope = has12.vulkan_memory_model_device_scope;
+                    kit_exts.extend(network.names().map(CStr::as_ptr));
+                    rest = network.link(rest);
+                }
                 if derivatives {
                     kit_derivatives.compute_derivative_group_linear = has_derivatives.compute_derivative_group_linear;
                     kit_derivatives.compute_derivative_group_quads = has_derivatives.compute_derivative_group_quads;
-                    kit_derivatives.p_next = kit_features12.p_next;
-                    kit_features11.p_next = &mut kit_derivatives as *mut _ as *mut c_void;
+                    kit_derivatives.p_next = rest;
+                    rest = &mut kit_derivatives as *mut _ as *mut c_void;
                     kit_exts.push(COMPUTE_DERIVATIVES.as_ptr());
-                } else {
-                    kit_features11.p_next = kit_features12.p_next;
                 }
+                kit_features11.p_next = rest;
                 kit_features12.p_next = &mut kit_features11 as *mut _ as *mut c_void;
             }
             kit_features13.p_next = &mut kit_features12 as *mut _ as *mut c_void;
             kit_features.p_next = &mut kit_features13 as *mut _ as *mut c_void;
+            if dynamic_blend {
+                kit_eds3.p_next = kit_features.p_next;
+                kit_features.p_next = &mut kit_eds3 as *mut _ as *mut c_void;
+                if logic_op {
+                    kit_eds2.p_next = kit_features.p_next;
+                    kit_features.p_next = &mut kit_eds2 as *mut _ as *mut c_void;
+                }
+            }
             if ray_tracing {
                 kit_query.p_next = kit_features.p_next;
                 kit_accel.p_next = &mut kit_query as *mut _ as *mut c_void;
                 kit_features.p_next = &mut kit_accel as *mut _ as *mut c_void;
             }
             let mut chain = &mut kit_features as *mut _ as *mut c_void;
-            match needs.device(&instance, physical, &mut chain) {
+            let asked = needs.device(&instance, physical, &mut chain);
+            // (Each step of the kit's own start is said: a crash report ends with the log's last
+            // lines, and one in the middle of them was known only to come after the card's.)
+            sb4_perf::milestone("the upscaler kit's needs of the device read");
+            match asked {
                 Ok(names) if !lacking(&names, &exts).is_empty() => {
                     eprintln!("[render] the upscaler needs {}'s {}: drawn without it", device_name, lacking(&names, &exts).join(", "));
                 }
@@ -1654,6 +1974,10 @@ impl Gpu {
             Some(host) => host.create_device(&entry, &instance, physical, &info)?,
             None => unsafe { instance.create_device(physical, &info, None) }.map_err(vk_err("create Vulkan device"))?,
         };
+        if kit_ready {
+            sb4_perf::milestone("Vulkan device created by the driver");
+        }
+        std::mem::forget(unmade);
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let fg_queues = fg_picked.map(|[present, acquire]| {
             let get = |(f, q): (u32, u32)| (f, unsafe { device.get_device_queue(f, q) });
@@ -1661,7 +1985,9 @@ impl Gpu {
         });
         let mut swapchain_through = None;
         if let Some(needs) = kit.filter(|_| kit_ready) {
-            match needs.device_made(instance.handle(), physical, device.handle(), queue_family, kit_places.as_ref()) {
+            let told = needs.device_made(instance.handle(), physical, device.handle(), queue_family, kit_places.as_ref());
+            sb4_perf::milestone("the upscaler kit told of the device");
+            match told {
                 Ok(()) => swapchain_through = needs.device_proc_addr(),
                 Err(e) => {
                     eprintln!("[render] {e}: drawn without it");
@@ -1713,13 +2039,26 @@ impl Gpu {
             }
             None => ash::khr::swapchain::Device::new(&instance, &device),
         };
+        let presenter = apart.filter(|_| !kit_presents).and_then(|(family, index)| {
+            let queue = unsafe { device.get_device_queue(family, index) };
+            let seen = std::env::var_os("SB4_PRESENT_SEEN").filter(|_| present_wait).map(|_| ash::khr::present_wait::Device::new(&instance, &device));
+            crate::presenter::Presenter::new(&instance, &device, family, queue, seen)
+                .map_err(|e| eprintln!("[render] {e}: pictures are shown as the card is done with them"))
+                .ok()
+        });
         let push_fn = ash::khr::push_descriptor::Device::new(&instance, &device);
         let present_wait = present_wait.then(|| ash::khr::present_wait::Device::new(&instance, &device));
         let hdr_metadata = hdr_metadata.then(|| ash::ext::hdr_metadata::Device::new(&instance, &device));
         // The game's own Reflex, unless the kit does the frame's Reflex work (Streamline, with its
         // frame generation ready): the device has it either way, for a kit that ends up not.
         let low_latency = (low_latency && !kit_presents).then(|| ash::nv::low_latency2::Device::new(&instance, &device));
+        // (Not with a kit's device, whose chain of features has no Anti-Lag in it.)
+        let anti_lag = (anti_lag && !kit_ready).then(|| crate::anti_lag::AntiLag::new(&instance, &device)).flatten();
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
+        let dynamic_blend = dynamic_blend.then(|| DynamicBlend {
+            eds3: ash::ext::extended_dynamic_state3::Device::new(&instance, &device),
+            eds2: logic_op.then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device)),
+        });
         let ray_tracing = ray_tracing.then(|| {
             let mut accel_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
             unsafe { instance.get_physical_device_properties2(physical, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut accel_props)) };
@@ -1728,6 +2067,8 @@ impl Gpu {
                 scratch_align: u64::from(accel_props.min_acceleration_structure_scratch_offset_alignment.max(1)),
             }
         });
+
+        let shader_info = shader_info.then(|| ash::amd::shader_info::Device::new(&instance, &device));
 
         Ok(Gpu {
             _entry: entry,
@@ -1742,22 +2083,30 @@ impl Gpu {
             queue_family,
             swapchain_fn,
             kit_wait_idle,
-            kit_running: std::sync::atomic::AtomicBool::new(true),
+            kit_running: kit.filter(|_| kit_ready).and_then(|needs| needs.running()).unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))),
             fsr_presenting: std::sync::Mutex::new(None),
             kit_presents,
+            presenter,
             push_fn,
             present_wait,
+            metal_objects,
+            window_cache: std::sync::atomic::AtomicU64::new(0),
             memory,
             limits: props.limits,
             timestamp_bits,
             memory_budget,
             bc7,
+            one_entry_modules: adreno,
+            mask_with_dual_source: !adreno,
             fragment_atomics,
             exclusive_control,
             hdr_metadata,
             low_latency,
+            anti_lag,
             independent_blend,
             logic_op,
+            storage_extended_formats,
+            static_depth_test,
             sampler_lod_bias,
             kit_ready,
             fg_queues,
@@ -1766,7 +2115,16 @@ impl Gpu {
             nvidia,
             cache_id,
             ray_tracing,
+            shader_info,
+            integrated: props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU,
+            dynamic_blend,
         })
+    }
+
+    /// Android: the window draws on another surface from now on ([`Gpu::remake_surface`] takes it).
+    #[cfg(target_os = "android")]
+    pub fn set_window(&mut self, window: NativeWindow) {
+        self.window = window;
     }
 
     /// Makes the window's surface again after it was lost (the monitor went away, a driver came
@@ -1850,6 +2208,8 @@ impl Gpu {
             .min_luminance(0.0)
             .max_content_light_level(tone.peak)
             .max_frame_average_light_level(tone.average());
+        // (Where the presenter's thread may be showing a picture on it: one thread at a time.)
+        let _using = self.presenter.as_ref().filter(|_| swapchain.apart).map(|presenter| presenter.using());
         match &swapchain.fsr {
             // (FSR passes it on, and makes its own pictures for the screen's brightness.)
             Some(chain) => unsafe { (chain.functions.set_hdr_metadata)(self.device.handle(), 1, &swapchain.handle, &data) },
@@ -1857,8 +2217,15 @@ impl Gpu {
         }
     }
 
-    /// Whether this GPU's driver lets low latency be done by pacing alone, with no Reflex: on a
-    /// Mac, wherever present wait works.
+    /// Whether the window is a Wayland one.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn on_wayland(&self) -> bool {
+        matches!(self.window, NativeWindow::Wayland { .. })
+    }
+
+    /// Whether low latency is done by the game's own pacing, with no Reflex: on a Mac, wherever
+    /// present wait works. (On Linux it is NVIDIA's Reflex or AMD's Anti-Lag, where the driver
+    /// has one.)
     pub fn paces_just_in_time(&self) -> bool {
         cfg!(target_os = "macos") && self.present_wait.is_some()
     }
@@ -1942,9 +2309,22 @@ impl Gpu {
         if extent.width == 0 || extent.height == 0 {
             return Ok(None);
         }
+        // Android reports a turned panel's rotation (the AYN Thor's is portrait). The picture is
+        // drawn upright and the compositor turns it, which Android calls suboptimal at every
+        // image: that is not a reason to make the swapchain again.
+        let turned_by_compositor = cfg!(target_os = "android")
+            && caps.current_transform != vk::SurfaceTransformFlagsKHR::IDENTITY
+            && caps.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY);
+        let pre_transform = if turned_by_compositor { vk::SurfaceTransformFlagsKHR::IDENTITY } else { caps.current_transform };
         let readable = caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
         let read = if readable { vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::empty() };
-        let count = swapchain_image_count(caps.min_image_count, caps.max_image_count, just_in_time);
+        let presenter = self
+            .presenter
+            .as_ref()
+            .filter(|_| !through_fsr && reflex.is_none() && !just_in_time && matches!(mode, vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX));
+        let least = caps.min_image_count + if presenter.is_some() { crate::presenter::EXTRA_IMAGES } else { 0 };
+        let count = swapchain_image_count(least, caps.max_image_count, just_in_time);
+        let families = [self.queue_family, presenter.map_or(self.queue_family, |p| p.family)];
         // Covering the whole monitor, the window stays one the desktop composes: a driver taking
         // the screen for itself (exclusive fullscreen) blacks it out for a moment and stalls each
         // time the game goes to the background and back. A framed window is left to the driver:
@@ -1959,11 +2339,19 @@ impl Gpu {
             .image_array_layers(1)
             .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT | read)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(caps.current_transform)
-            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .pre_transform(pre_transform)
+            // Android's surfaces offer only INHERIT.
+            .composite_alpha(if caps.supported_composite_alpha.contains(vk::CompositeAlphaFlagsKHR::OPAQUE) {
+                vk::CompositeAlphaFlagsKHR::OPAQUE
+            } else {
+                vk::CompositeAlphaFlagsKHR::INHERIT
+            })
             .present_mode(mode)
             .clipped(true)
             .old_swapchain(old_handle);
+        if families[0] != families[1] {
+            info = info.image_sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families);
+        }
         if covers_monitor && self.exclusive_control {
             info = info.push_next(&mut composed);
         }
@@ -2024,10 +2412,12 @@ impl Gpu {
             readable,
             extent,
             mode,
+            turned_by_compositor,
             rendered: Vec::new(),
             presented,
             low_latency: reflex_on,
             just_in_time,
+            apart: presenter.is_some(),
             fsr: fsr_chain,
         };
         // What it holds, each as it is made: on a failure, what was made is let go with it
@@ -2062,6 +2452,10 @@ impl Gpu {
     /// Lets go of `s`, with the GPU done with it: its views and semaphores, and the swapchain
     /// itself unless another took it over (see [`Gpu::create_swapchain`]).
     pub fn destroy_swapchain(&self, mut s: Swapchain) {
+        if let Some(presenter) = self.presenter.as_ref().filter(|_| s.apart) {
+            presenter.drain();
+            presenter.forget_outcome();
+        }
         unsafe {
             for &sem in &s.rendered {
                 self.device.destroy_semaphore(sem, None);
@@ -2101,13 +2495,18 @@ impl Gpu {
                     e => Err(e),
                 }
             }
-            None => unsafe { self.swapchain_fn.acquire_next_image(sc.handle, u64::MAX, acquired, vk::Fence::null()) },
+            None => match self.presenter.as_ref().filter(|_| sc.apart) {
+                Some(presenter) => presenter.acquire(sc.handle, acquired),
+                None => unsafe { self.swapchain_fn.acquire_next_image(sc.handle, u64::MAX, acquired, vk::Fence::null()) },
+            }
+            .map(|(index, suboptimal)| (index, suboptimal && !sc.turned_by_compositor)),
         }
     }
 
-    /// Hands `info`'s image of `sc` to the screen from the game's queue: whether the swapchain
-    /// should be made again (suboptimal).
-    pub fn present(&self, sc: &Swapchain, info: &vk::PresentInfoKHR) -> std::result::Result<bool, vk::Result> {
+    /// Hands `info`'s image (`index`) of `sc` to the screen from the game's queue: whether the swapchain
+    /// should be made again (suboptimal). With `apart`, where the swapchain is made for it, by
+    /// the presenter instead, that long after the picture before at the soonest.
+    pub fn present(&self, sc: &Swapchain, index: u32, info: &vk::PresentInfoKHR, apart: Option<std::time::Duration>) -> std::result::Result<bool, vk::Result> {
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| sb4_perf::milestone("first picture handed to the screen"));
         match &sc.fsr {
@@ -2116,7 +2515,12 @@ impl Gpu {
                 vk::Result::SUBOPTIMAL_KHR => Ok(true),
                 e => Err(e),
             },
-            None => unsafe { self.swapchain_fn.queue_present(self.queue, info) },
+            None => match (self.presenter.as_ref().filter(|_| sc.apart), apart) {
+                (Some(presenter), Some(apart)) => presenter.hand(self.queue, sc.handle, index, sc.rendered[index as usize], apart),
+                (Some(presenter), None) => presenter.at_once(self.queue, info),
+                (None, _) => unsafe { self.swapchain_fn.queue_present(self.queue, info) },
+            }
+            .map(|suboptimal| suboptimal && !sc.turned_by_compositor),
         }
     }
 
@@ -2209,10 +2613,25 @@ impl Gpu {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { self.device.create_buffer(&info, None) }.map_err(vk_err("create buffer"))?;
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        let type_index = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no device-local memory type")?;
-        let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(type_index);
-        let memory = unsafe { self.device.allocate_memory(&alloc, None) }.map_err(vk_err("allocate geometry memory"))?;
-        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }.map_err(vk_err("bind geometry memory"))?;
+        // (What was made before a step that fails is let go of.)
+        let memory = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or_else(|| "no device-local memory type".to_string()).and_then(|type_index| {
+            let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(type_index);
+            unsafe { self.device.allocate_memory(&alloc, None) }.map_err(vk_err("allocate geometry memory"))
+        });
+        let memory = match memory {
+            Ok(memory) => memory,
+            Err(e) => {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(e);
+            }
+        };
+        if let Err(e) = unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }.map_err(vk_err("bind geometry memory")) {
+            unsafe {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(e);
+        }
         Ok(Arena { buffer, memory, bytes: req.size, units, free: vec![(0, units)] })
     }
 
@@ -2304,6 +2723,10 @@ impl Gpu {
         if let Some((ffx, id)) = &*self.fsr_presenting.lock().unwrap_or_else(|e| e.into_inner()) {
             ffx.wait_for_presents_of(*id);
         }
+        // (The presenter's queue too.)
+        if let Some(presenter) = &self.presenter {
+            presenter.drain();
+        }
         match self.kit_wait_idle.filter(|_| self.kit_running.load(std::sync::atomic::Ordering::Relaxed)) {
             Some(wait) => unsafe { wait(self.device.handle()) }.result(),
             None => unsafe { self.device.device_wait_idle() },
@@ -2332,8 +2755,28 @@ impl Gpu {
     }
 }
 
+/// The instance and the window's surface while the device is not made yet: let go of if a step
+/// of making it fails (see [`Gpu::new`]), kept (forgotten) once it is made.
+struct Unmade {
+    instance: ash::Instance,
+    surface_fn: ash::khr::surface::Instance,
+    surface: vk::SurfaceKHR,
+}
+
+impl Drop for Unmade {
+    fn drop(&mut self) {
+        unsafe {
+            self.surface_fn.destroy_surface(self.surface, None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
+        if let Some(presenter) = &mut self.presenter {
+            presenter.end();
+        }
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_device(None);
@@ -2343,9 +2786,115 @@ impl Drop for Gpu {
     }
 }
 
+/// Whether the depth test has to stay out of the pipelines' dynamic state. RADV in Mesa 26.3.0
+/// and 26.3.1 crashes in the first draw whose pipeline takes the depth test's on and off as
+/// dynamic state while its pixel shader writes depth, as the Z-texture draws' do: the crash is in
+/// `vkCmdDrawIndexed`, goes with 26.3.2, and is the one its release notes list as fixed ("radv:
+/// segfault in radv_shader_part_cache_get when depth test enable is dynamic and the FS writes
+/// depth"). Tried on a Radeon 660M: 26.3.1 crashed within 3 seconds of the title screen in every
+/// run, and with the depth test kept in the pipelines played on.
+/// `SB4_STATIC_DEPTH_TEST=1` or `0` forces it either way.
+/// It is returned with the driver's name and what the driver says of itself (its version), and
+/// which driver it is, which come from the same question to the card.
+fn static_depth_test(instance: &ash::Instance, physical: vk::PhysicalDevice, driver_version: u32) -> ((String, String), vk::DriverId, bool) {
+    let forced = std::env::var("SB4_STATIC_DEPTH_TEST").ok();
+    let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
+    unsafe { instance.get_physical_device_properties2(physical, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut v12)) };
+    let text = |chars: &[std::ffi::c_char]| unsafe { CStr::from_ptr(chars.as_ptr()) }.to_string_lossy().into_owned();
+    let driver = (text(&v12.driver_name), text(&v12.driver_info));
+    let affected = radv_dynamic_depth_crash(v12.driver_id, driver_version);
+    let on = match forced.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        Some(other) => {
+            eprintln!("[render] SB4_STATIC_DEPTH_TEST={other} is neither 1 nor 0: left out of account");
+            affected
+        }
+        None => affected,
+    };
+    if on {
+        let why = if affected { "RADV from Mesa 26.3.0 or 26.3.1, whose dynamic depth test crashes (fixed in Mesa 26.3.2)" } else { "SB4_STATIC_DEPTH_TEST is set" };
+        eprintln!("[render] the depth test is kept in the pipelines that write depth: {why}");
+    } else if affected {
+        eprintln!("[render] RADV from Mesa 26.3.0 or 26.3.1 with SB4_STATIC_DEPTH_TEST off: the game may crash at the title");
+    }
+    (driver, v12.driver_id, on)
+}
+
+/// Whether the pipelines are made as Qualcomm's own Adreno driver needs them
+/// (`Gpu::one_entry_modules`, and no sample mask beside dual-source colours): on a Qualcomm card
+/// with Qualcomm's driver, also one that does not say which it is; not with Mesa's (Turnip),
+/// which does not have the faults. `SB4_ONE_ENTRY_MODULES=1` or `0` forces it either way.
+fn adreno_workarounds(vendor: u32, driver: vk::DriverId) -> bool {
+    let affected = qualcomm_driver(vendor, driver);
+    let on = match std::env::var("SB4_ONE_ENTRY_MODULES").ok().map(|v| v.to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        Some(other) => {
+            eprintln!("[render] SB4_ONE_ENTRY_MODULES={other} is neither 1 nor 0: left out of account");
+            affected
+        }
+        None => affected,
+    };
+    if on {
+        let why = if affected { "Qualcomm's Adreno driver" } else { "SB4_ONE_ENTRY_MODULES is set" };
+        eprintln!("[render] each pipeline gets a shader module with only its entry points, and alpha-tested edges are not smoothed by the samples: {why}");
+    }
+    on
+}
+
+/// A Qualcomm card (`entry_split::QUALCOMM`) whose driver is Qualcomm's own, or says nothing of
+/// itself (a driver older than Vulkan 1.2 gives no driver ID).
+fn qualcomm_driver(vendor: u32, driver: vk::DriverId) -> bool {
+    vendor == crate::entry_split::QUALCOMM && (driver == vk::DriverId::QUALCOMM_PROPRIETARY || driver.as_raw() == 0)
+}
+
+/// The graphics card and its driver, as the log's line says them. A driver gives its name
+/// ("radv", "NVIDIA") and a line of its own with its version ("Mesa 26.3.1", "566.36"); one
+/// that gives neither is left out.
+fn driver_line(card: &str, driver: &str, info: &str) -> String {
+    let driver = [driver.trim(), info.trim()].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" ");
+    if driver.is_empty() { format!("[render] graphics card: {card}") } else { format!("[render] graphics card: {card}, driver: {driver}") }
+}
+
+/// RADV from Mesa 26.3.0 or 26.3.1, whose driver version is Mesa's own version made as Vulkan's
+/// (`VK_MAKE_VERSION`).
+fn radv_dynamic_depth_crash(driver: vk::DriverId, version: u32) -> bool {
+    driver == vk::DriverId::MESA_RADV && (vk::make_api_version(0, 26, 3, 0)..vk::make_api_version(0, 26, 3, 2)).contains(&version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_buffer_never_made_reads_as_empty_and_takes_no_write_that_overflows() {
+        let mut none = HostBuffer::null();
+        assert!(none.read(16).is_empty());
+        assert!(none.holds(0, 0) && !none.holds(0, 1));
+        // The sum wraps to 0 in a release build, which the old check let through.
+        assert!(!none.holds(usize::MAX, 1) && !none.holds(1, usize::MAX));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| none.write(usize::MAX, &[1])));
+        assert!(caught.is_err(), "a write past the end must be refused");
+    }
+
+    #[test]
+    fn the_log_names_the_card_and_its_driver() {
+        assert_eq!(driver_line("AMD Radeon 660M (RADV REMBRANDT)", "radv", "Mesa 26.3.1"), "[render] graphics card: AMD Radeon 660M (RADV REMBRANDT), driver: radv Mesa 26.3.1");
+        assert_eq!(driver_line("NVIDIA GeForce RTX 5090", "NVIDIA", "566.36"), "[render] graphics card: NVIDIA GeForce RTX 5090, driver: NVIDIA 566.36");
+        assert_eq!(driver_line("Apple M2", "", " "), "[render] graphics card: Apple M2");
+    }
+
+    #[test]
+    fn radv_versions_with_the_dynamic_depth_crash() {
+        let radv = vk::DriverId::MESA_RADV;
+        let mesa = |minor, patch| vk::make_api_version(0, 26, minor, patch);
+        assert!(radv_dynamic_depth_crash(radv, mesa(3, 0)));
+        assert!(radv_dynamic_depth_crash(radv, mesa(3, 1)));
+        assert!(!radv_dynamic_depth_crash(radv, mesa(3, 2)));
+        assert!(!radv_dynamic_depth_crash(radv, mesa(2, 8)));
+        assert!(!radv_dynamic_depth_crash(vk::DriverId::AMD_PROPRIETARY, mesa(3, 1)));
+    }
 
     #[test]
     fn swapchain_asks_for_one_image_over_the_least_unless_it_is_to_be_the_fewest() {
@@ -2519,5 +3068,17 @@ mod tests {
         a.free(60, 30);
         // Everything freed is one range again.
         assert_eq!(a.free, vec![(0, 100)]);
+    }
+
+    /// The Adreno workarounds are for Qualcomm's own driver: not Mesa's Turnip on the same card,
+    /// nor another vendor's card.
+    #[test]
+    fn the_adreno_workarounds_are_for_qualcomms_driver() {
+        use crate::entry_split::QUALCOMM;
+        assert!(qualcomm_driver(QUALCOMM, vk::DriverId::QUALCOMM_PROPRIETARY));
+        assert!(qualcomm_driver(QUALCOMM, vk::DriverId::from_raw(0)));
+        assert!(!qualcomm_driver(QUALCOMM, vk::DriverId::MESA_TURNIP));
+        assert!(!qualcomm_driver(0x10DE, vk::DriverId::NVIDIA_PROPRIETARY));
+        assert!(!qualcomm_driver(0x1002, vk::DriverId::QUALCOMM_PROPRIETARY));
     }
 }

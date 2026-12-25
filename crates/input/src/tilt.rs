@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn the_star_ball_reads_back_what_the_stick_says() {
-        for stick in [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0], [0.3, -0.6], [0.7071, 0.7071], [-0.05, 0.02]] {
+        for stick in [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0], [0.3, -0.6], [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2], [-0.05, 0.02]] {
             let read = ball_reads(acceleration(Ride::StarBall, stick));
             assert!(close(read[0], stick[0] * BALL_RIGHT) && close(read[1], stick[1]), "{stick:?} read as {read:?}");
         }

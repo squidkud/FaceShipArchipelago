@@ -118,8 +118,14 @@ impl Renderer {
         let silence = T::from_sample(0.0);
         out.fill(silence);
         for (i, chunk) in out.chunks_exact_mut(self.channels).enumerate() {
-            chunk[0] = T::from_sample(self.frames[i][0]);
-            chunk[1] = T::from_sample(self.frames[i][1]);
+            let [left, right] = self.frames[i];
+            if self.channels == 1 {
+                // One speaker, or a headset in its call mode: both sides on it.
+                chunk[0] = T::from_sample((left + right) * 0.5);
+                continue;
+            }
+            chunk[0] = T::from_sample(left);
+            chunk[1] = T::from_sample(right);
             if self.rear {
                 chunk[REAR_CHANNELS[0]] = T::from_sample(self.behind[i][0]);
                 chunk[REAR_CHANNELS[1]] = T::from_sample(self.behind[i][1]);
@@ -137,6 +143,14 @@ struct Stream {
     /// name it was opened for, and a device that turned the sound down, and when.
     wanted: String,
     refused: Option<(String, Instant)>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // cpal's stream on a device chosen by name holds on to itself (its watch for the device
+        // going away has a copy of it), and would play on, silent, until the program ends.
+        let _ = self._stream.pause();
+    }
 }
 
 enum Ended {
@@ -186,29 +200,30 @@ impl Stream {
         let device = choose_device(wanted)?;
         let name = device.name().unwrap_or_else(|_| "unnamed device".into());
         let mix = device.default_output_config().map_err(|e| format!("reading the device's format: {e}"))?;
-        let rate = mix.sample_rate().0;
-        let behind = rear && mix.channels() >= REAR_NEEDS;
+        let device_rate = mix.sample_rate().0;
+        let rate = device_rate.max(crate::output::GAME_RATE);
+        // As many channels as the device has, no more and no fewer, or it refuses the stream: one
+        // (a headset in its call mode), two, or those of all its outputs (an interface), which the
+        // format above gives only for the first of them. The front pair, and the rear one where
+        // `behind`, are written, and the rest are silent.
+        let ranges: Vec<_> = device.supported_output_configs().map_err(|e| format!("reading the device's formats: {e}"))?.collect();
+        let channels = ranges.first().map_or(mix.channels(), |range| range.channels()).max(1);
+        let behind = rear && channels >= REAR_NEEDS;
         if rear {
             match behind {
                 true => eprintln!("[audio] the console's surround: the sounds behind on {name}'s rear speakers"),
                 false => eprintln!("[audio] the console's surround: {name} has no rear speakers, so the sounds behind are folded into the front"),
             }
         }
-        // As many channels as the device has (a television or an interface may have more than
-        // two, and takes no fewer): the front pair, and the rear one where `behind`, are written,
-        // and the rest are silent.
-        let channels = mix.channels().max(2);
-        let ranges: Vec<_> =
-            device.supported_output_configs().map_err(|e| format!("reading the device's formats: {e}"))?.filter(|r| r.channels() == channels).collect();
         let takes = |format: SampleFormat| {
-            ranges.iter().find(|r| r.sample_format() == format && (r.min_sample_rate().0..=r.max_sample_rate().0).contains(&rate))
+            ranges.iter().find(|r| r.channels() == channels && r.sample_format() == format && (r.min_sample_rate().0..=r.max_sample_rate().0).contains(&device_rate))
         };
         let (range, format) = match (takes(SampleFormat::F32), takes(SampleFormat::I16)) {
             (Some(range), _) => (range, SampleFormat::F32),
             (None, Some(range)) => (range, SampleFormat::I16),
-            _ => return Err(format!("{STARTING_A_STREAM}: the device takes neither 32-bit float nor 16-bit sound at {rate} Hz with {channels} channels")),
+            _ => return Err(format!("{STARTING_A_STREAM}: the device takes neither 32-bit float nor 16-bit sound at {device_rate} Hz with {channels} channels")),
         };
-        let wanted_frames = rate * BUFFER_MS / 1000;
+        let wanted_frames = device_rate * BUFFER_MS / 1000;
         let buffer_size = match range.buffer_size() {
             SupportedBufferSize::Range { min, max } if min <= max => BufferSize::Fixed(wanted_frames.clamp(*min, *max)),
             _ => BufferSize::Default,
@@ -306,7 +321,7 @@ pub fn run(shared: Arc<Shared>, settings: Settings, ready: Sender<Result<String,
                         }
                         Ok(new) => {
                             eprintln!("[audio] moving from {} to {}", stream.name, new.name);
-                            shared.drop_waiting();
+                            shared.drop_stale();
                             next = Some(new);
                         }
                         Err(e) => {
@@ -317,8 +332,9 @@ pub fn run(shared: Arc<Shared>, settings: Settings, ready: Sender<Result<String,
                     },
                     Ended::Lost(e) => {
                         eprintln!("[audio] lost {}: {e}; opening it again", stream.name);
-                        // Start the new stream from current sound, not what piled up.
-                        shared.drop_waiting();
+                        // The sound the game makes meanwhile waits for the new stream, which
+                        // catches up with it; the small sounds that would come late are let go.
+                        shared.drop_stale();
                         std::thread::sleep(Duration::from_millis(300));
                     }
                 }

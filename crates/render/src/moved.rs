@@ -17,7 +17,7 @@ struct Params {
     detail: f32,
     near: f32,
     far: f32,
-    unused: f32,
+    relit: f32,
 }
 
 /// What the pass reads: this picture as it was drawn (`drawn` of it, from the images' corner),
@@ -31,11 +31,19 @@ pub(crate) struct Inputs<'a> {
     pub last: &'a Image,
     /// The depth of the last upscaled picture, as it was drawn.
     pub last_depth: &'a Image,
+    /// And its colour, as it was drawn.
+    pub last_picture: &'a Image,
+    /// And its mask.
+    pub last_mask: &'a Image,
     pub drawn: vk::Extent2D,
     /// The colour channels hold the signal times this.
     pub signal: f32,
     /// What the depths are of.
     pub camera: Camera,
+    /// The picture drawn is in another light than the upscaled one: the game's own, where the
+    /// upscaled pictures are of light traced that DLSS Ray Reconstruction makes the picture of
+    /// (drawn between two of those, a surface has no traced light to be shown in).
+    pub relit: bool,
 }
 
 pub(crate) struct MovedPass {
@@ -49,7 +57,7 @@ pub(crate) struct MovedPass {
 }
 
 impl MovedPass {
-    pub(crate) fn new(d: &ash::Device, format: vk::Format) -> Result<MovedPass, String> {
+    pub(crate) fn new(d: &ash::Device, cache: vk::PipelineCache, format: vk::Format) -> Result<MovedPass, String> {
         let mut pass = MovedPass {
             set_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
@@ -58,17 +66,17 @@ impl MovedPass {
             pipeline: vk::Pipeline::null(),
             format,
         };
-        let made = pass.make(d);
+        let made = pass.make(d, cache);
         if made.is_err() {
             pass.destroy(d);
         }
         made.map(|()| pass)
     }
 
-    fn make(&mut self, d: &ash::Device) -> Result<(), String> {
+    fn make(&mut self, d: &ash::Device, cache: vk::PipelineCache) -> Result<(), String> {
         let fragment = vk::ShaderStageFlags::FRAGMENT;
         let binding = |n: u32, kind| vk::DescriptorSetLayoutBinding::default().binding(n).descriptor_type(kind).descriptor_count(1).stage_flags(fragment);
-        let bindings = [0, 1, 2, 3, 4, 5, 6].map(|n| binding(n, if n == 4 { vk::DescriptorType::SAMPLER } else { vk::DescriptorType::SAMPLED_IMAGE }));
+        let bindings = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| binding(n, if n == 4 { vk::DescriptorType::SAMPLER } else { vk::DescriptorType::SAMPLED_IMAGE }));
         let pushed = vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR;
         self.set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(pushed).bindings(&bindings), None) }
             .map_err(vk_err("create the moved picture's descriptor set layout"))?;
@@ -113,7 +121,7 @@ impl MovedPass {
             .layout(self.layout)
             .push_next(&mut rendering);
         self.pipeline =
-            unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }.map_err(|(_, e)| format!("create the moved picture's pipeline: {e}"))?[0];
+            unsafe { d.create_graphics_pipelines(cache, &[info], None) }.map_err(|(_, e)| format!("create the moved picture's pipeline: {e}"))?[0];
         Ok(())
     }
 
@@ -129,7 +137,7 @@ impl MovedPass {
             .store_op(vk::AttachmentStoreOp::STORE)];
         let info = vk::RenderingInfo::default().render_area(whole).layer_count(1).color_attachments(&color);
         let read = |image: &Image| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: image.view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }];
-        let images = [inputs.picture, inputs.depth, inputs.motion, inputs.last, inputs.mask, inputs.last_depth].map(read);
+        let images = [inputs.picture, inputs.depth, inputs.motion, inputs.last, inputs.mask, inputs.last_depth, inputs.last_picture, inputs.last_mask].map(read);
         let sampler = [vk::DescriptorImageInfo { sampler: self.sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }];
         let image = |binding: u32, n: usize| vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[n]);
         let writes = [
@@ -140,9 +148,11 @@ impl MovedPass {
             vk::WriteDescriptorSet::default().dst_binding(4).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler),
             image(5, 4),
             image(6, 5),
+            image(7, 6),
+            image(8, 7),
         ];
         let size = |e: vk::Extent2D| [e.width as f32, e.height as f32];
-        let params = Params { shown: size(target.extent), drawn: size(inputs.drawn), detail: DETAIL * inputs.signal, near: inputs.camera.near, far: inputs.camera.far, unused: 0.0 };
+        let params = Params { shown: size(target.extent), drawn: size(inputs.drawn), detail: DETAIL * inputs.signal, near: inputs.camera.near, far: inputs.camera.far, relit: if inputs.relit { 1.0 } else { 0.0 } };
         let bytes: &[u8] = unsafe { std::slice::from_raw_parts((&params as *const Params).cast(), size_of::<Params>()) };
         unsafe {
             d.cmd_begin_rendering(cmd, &info);

@@ -11,6 +11,9 @@
 //! ```
 //!
 //! A hooked function is still generated, as `orig_fn_<address>`, so the hook can call it.
+//!
+//! The addresses are those of the American version of the game; for another region's they are moved
+//! as its map says (see `region.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,6 +63,17 @@ impl Config {
             }
         }
         Ok(config)
+    }
+
+    /// The same for another region's version of the game, where `map` says its addresses are.
+    pub fn moved(&self, map: &crate::RegionMap) -> Result<Config, String> {
+        let at = |addr: &u32| map.to(*addr).ok_or_else(|| format!("{addr:08x} has no counterpart in {}", map.game));
+        Ok(Config {
+            entries: self.entries.iter().map(at).collect::<Result<_, _>>()?,
+            noreturn: self.noreturn.iter().map(at).collect::<Result<_, _>>()?,
+            idle: self.idle.iter().map(at).collect::<Result<_, _>>()?,
+            hooks: self.hooks.iter().map(|(addr, name)| Ok((at(addr)?, name.clone()))).collect::<Result<_, String>>()?,
+        })
     }
 }
 

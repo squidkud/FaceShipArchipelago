@@ -88,6 +88,10 @@ pub struct Info {
     pub gpu_usage: Option<f32>,
     pub vram: Option<(u64, u64)>,
     pub internal: (u32, u32),
+    /// The picture's size on screen.
+    pub shown: (u32, u32),
+    /// The upscaler at work, by its short name, if one is.
+    pub upscaler: Option<&'static str>,
     pub msaa: u32,
     pub present: &'static str,
     pub draws: u32,
@@ -274,7 +278,13 @@ impl Geometry {
 
 /// The frame-rate counter: gold numerals and "FPS" in the game's lettering, in the top left
 /// corner: above the place the game's star counter has there, so it is small.
-pub fn fps_counter(art: &Art, view: &View, fps: f32) -> Vec<Instance> {
+/// What the upscaler does, for the counters: "FSR 3.1  1280x720 to 1920x1080".
+pub fn upscaling_words(info: &Info) -> Option<String> {
+    let (drawn, shown) = (info.internal, info.shown);
+    info.upscaler.map(|name| format!("{name}  {}x{} to {}x{}", drawn.0, drawn.1, shown.0, shown.1))
+}
+
+pub fn fps_counter(art: &Art, view: &View, fps: f32, info: &Info) -> Vec<Instance> {
     let mut q = Quads::new(art);
     let [px0, py0, _, py1] = view.picture;
     let k = (py1 - py0) / 720.0;
@@ -295,6 +305,11 @@ pub fn fps_counter(art: &Art, view: &View, fps: f32) -> Vec<Instance> {
         q.text(digits, &shown, x + field - digits_width + dx, y + dy, ns, Align::Left, white, black, true);
         let base_y = y + digits.baseline * ns - label.baseline * ls;
         q.text(label, "FPS", x + field + gap + dx, base_y + dy, ls, Align::Left, white, black, false);
+        // Under it, the upscaler at work and the sizes it takes the picture from and to.
+        if let Some(words) = upscaling_words(info) {
+            let below = y + (digits.cell_height * ns).max(1.0) + 2.0 * k;
+            q.text(label, &words, x + dx, below + dy, ls * 0.8, Align::Left, white, black, true);
+        }
     }
     q.out
 }
@@ -393,7 +408,10 @@ pub fn dev_panel(art: &Art, view: &View, info: &Info) -> Vec<Instance> {
     };
     single(&mut q, &mut y, if cfg!(target_os = "macos") { "Mac memory" } else { "PC memory" }, &system);
     rule(&mut q, &mut y);
-    single(&mut q, &mut y, &format!("{}x{}", info.internal.0, info.internal.1), &format!("{}x MSAA, {}", info.msaa, info.present));
+    match upscaling_words(info) {
+        Some(words) => single(&mut q, &mut y, &words, info.present),
+        None => single(&mut q, &mut y, &format!("{}x{}", info.internal.0, info.internal.1), &format!("{}x MSAA, {}", info.msaa, info.present)),
+    }
     pair(&mut q, &mut y, ("Draws", count(u64::from(info.draws)), LABEL), ("Triangles", count(info.triangles), LABEL));
     q.out
 }
@@ -435,12 +453,13 @@ pub fn dev_graph(art: &Art, view: &View, frames: &[f32], refresh_ms: Option<f32>
     if let Some(r) = refresh_ms.filter(|r| (r - sixty).abs() > sixty * 0.04 && *r < top) {
         lines.push((r, [214, 176, 255, 255]));
     }
-    // The labels are pushed apart where two lines are close, the 60 frames one up.
+    // The labels are pushed apart where two lines are close, the upper one up.
     let label_height = font.cell_height * scale;
     let ys: Vec<f32> = lines.iter().map(|(ms, _)| (y1 - (ms / top).clamp(0.0, 1.0) * h - thickness / 2.0).round()).collect();
     let mut label_ys = ys.clone();
-    if ys.len() == 2 && ys[1] - ys[0] < label_height {
-        label_ys[0] = ys[1] - label_height;
+    if ys.len() == 2 && (ys[1] - ys[0]).abs() < label_height {
+        let (upper, lower) = if ys[0] <= ys[1] { (0, 1) } else { (1, 0) };
+        label_ys[upper] = ys[lower] - label_height;
     }
     for (i, (ms, color)) in lines.into_iter().enumerate() {
         let y = ys[i];
@@ -519,6 +538,8 @@ mod tests {
             gpu_usage: Some(100.0),
             vram: Some((24 << 30, 24 << 30)),
             internal: (3440, 1440),
+            shown: (3440, 1440),
+            upscaler: None,
             msaa: 8,
             present: "Immediate",
             draws: 99_999,
@@ -600,7 +621,7 @@ mod tests {
             let v = view(w, h);
             let mut spans = Vec::new();
             for fps in [7.0, 60.0, 175.0, 1234.0] {
-                let q = fps_counter(&art, &v, fps);
+                let q = fps_counter(&art, &v, fps, &info());
                 let x1 = q.iter().map(|i| i.rect[2]).fold(0.0f32, f32::max);
                 let label_right = q.iter().filter(|i| i.white == [255; 4] || i.white[3] == 255).map(|i| i.rect[2]).fold(0.0f32, f32::max);
                 spans.push((x1, label_right));
@@ -610,6 +631,19 @@ mod tests {
             assert!(spans[..3].windows(2).all(|p| p[0] == p[1]), "the label moves with the number: {spans:?}");
             assert!(spans[3] > spans[2], "a fourth digit has room of its own: {spans:?}");
         }
+    }
+
+    #[test]
+    fn the_counters_say_what_the_upscaler_takes_the_picture_from_and_to() {
+        let mut i = info();
+        assert_eq!(upscaling_words(&i), None);
+        (i.upscaler, i.internal, i.shown) = (Some("FSR 3.1"), (1280, 720), (1920, 1080));
+        assert_eq!(upscaling_words(&i).as_deref(), Some("FSR 3.1  1280x720 to 1920x1080"));
+        let art = fake_art();
+        let v = view(1920.0, 1080.0);
+        let with = fps_counter(&art, &v, 60.0, &i);
+        assert!(with.len() > fps_counter(&art, &v, 60.0, &info()).len(), "a line under the number");
+        assert!(with.iter().all(|q| q.rect[3] < 1080.0 * 0.1), "still in the corner");
     }
 
     #[test]

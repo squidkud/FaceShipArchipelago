@@ -62,7 +62,7 @@ impl Others {
             // Sony's and Nintendo's own pads are never XInput's. Another maker's pad with the
             // Switch's layout may be (in its XInput mode), whatever it calls itself.
             let xinputs = match kind {
-                PadKind::Xbox => true,
+                PadKind::Xbox | PadKind::Steam => true,
                 PadKind::Switch => !PadKind::nintendos_own(gamepad.vendor_id()),
                 PadKind::PlayStation => false,
             };

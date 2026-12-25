@@ -4,6 +4,7 @@
 //!
 //! Every reader is bounds-checked and returns `None` on data it does not understand; none of them
 //! panics on a malformed file.
+#![forbid(unsafe_code)]
 
 pub use sb4_assets::archive;
 pub mod ast;

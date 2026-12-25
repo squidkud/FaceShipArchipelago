@@ -271,6 +271,18 @@ pub mod tests {
     }
 
     #[test]
+    fn furigana_are_codes_and_never_part_of_the_text() {
+        // Japanese: the furigana code (the bytes of the kanji, of the reading, the reading), then
+        // the kanji it goes over, in the middle of a name.
+        let mut text: Vec<u16> = Vec::new();
+        text.extend_from_slice(&[0x0E, 0, 0, 10, 4, 6, 0x3075, 0x308f, 0x3075]);
+        text.extend("左右".encode_utf16());
+        text.extend("の星".encode_utf16());
+        let bytes = build_units(&[("Name", text)]);
+        assert_eq!(find(&decode(&bytes).unwrap(), "Name"), Some("左右の星"));
+    }
+
+    #[test]
     fn other_files_are_refused() {
         assert!(decode(b"MsgStdBn").is_none());
         assert!(decode(b"RARC and more bytes than that").is_none());

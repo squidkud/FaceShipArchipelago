@@ -1,5 +1,6 @@
 //! The console behind the recompiled code: guest threads, interrupts, timers, hardware
 //! registers, and the system-software services the game's SDK calls.
+#![deny(unsafe_op_in_unsafe_fn)]
 
 #[macro_use(eprintln)]
 extern crate sb4_runtime;
@@ -17,6 +18,8 @@ mod irq;
 mod nand;
 pub mod report;
 pub mod saves;
+pub mod mods;
+mod riivolution;
 pub mod sched;
 mod timers;
 
@@ -184,8 +187,8 @@ fn raise_timer_resolution() {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetCurrentProcess() -> isize;
-        fn SetProcessInformation(process: isize, class: i32, information: *const PowerThrottling, size: u32) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetProcessInformation(process: *mut core::ffi::c_void, class: i32, information: *const PowerThrottling, size: u32) -> i32;
     }
     /// `PROCESS_POWER_THROTTLING_STATE`: which policies the process decides itself, and what it wants of them.
     #[repr(C)]
@@ -225,7 +228,8 @@ fn raise_timer_resolution() {}
 
 /// What the timer thread and the threads that run the game's code do first: where the system
 /// has a way to ask, they are scheduled ahead of background work, as they must keep their pace
-/// (macOS), and they are given a stack to report a fault from.
+/// (macOS), or woken from a sleep when it is over and not up to 50 microseconds later, put
+/// together with other programs' (Linux), and they are given a stack to report a fault from.
 pub(crate) fn start_thread() {
     crash::prepare_thread();
     #[cfg(target_os = "macos")]
@@ -237,6 +241,11 @@ pub(crate) fn start_thread() {
         const USER_INTERACTIVE: u32 = 0x21;
         // SAFETY: the call only sets the scheduling class of the thread it is made on.
         unsafe { pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) };
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: the call only sets how exactly the calling thread's sleeps end, in nanoseconds.
+    unsafe {
+        libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong);
     }
 }
 
@@ -264,16 +273,117 @@ fn title_environment(paths: &Paths) -> std::io::Result<ios::Environment> {
     }
     // What a crash in the middle of a write left behind: the files are as they were before it.
     ios::fs::remove_unfinished_writes(&paths.nand);
+    // A mod's save of its own, in its folder: the player's is left as it is.
+    let title_data = format!("{}/data", ios::es::Title::dir(id));
+    let mod_save = mods::save().and_then(|save| match mod_save_folder(&paths.nand.join(title_data.trim_start_matches('/')), save) {
+        Ok(()) => {
+            ios::fs::keep_save_in(&title_data, save.dir.clone());
+            eprintln!("[mods] the game's save is kept in {} while {} is on", save.dir.display(), save.from);
+            Some(())
+        }
+        Err(e) => {
+            eprintln!("[mods] the save of {} could not be made ready in {} ({e}): it is not used, and the game is not started on your own save in its place", save.from, save.dir.display());
+            None
+        }
+    });
+    if mods::save().is_some() && mod_save.is_none() {
+        return Err(std::io::Error::other("a mod's own save could not be made ready (see the log)"));
+    }
     Ok(ios::Environment {
         nand: paths.nand.clone(),
         disc: paths.disc.clone(),
         title: std::sync::Arc::new(ios::es::Title { id, tmd, ticket }),
         group_id: u16::from_be_bytes([maker[0], maker[1]]),
+        // (A mod's save is not put among the player's backups, where it could be put back
+        // over the player's own.)
         save_backups: paths
             .save_backups
             .as_ref()
+            .filter(|_| mod_save.is_none())
             .map(|(dir, file)| std::sync::Arc::new(saves::SaveBackups::new(dir.clone(), &format!("{}/data/{file}", ios::es::Title::dir(id))))),
     })
+}
+
+/// Makes `save`'s folder ready: there, with the player's save from `player` copied in first
+/// when the mod asks for that and the folder has no save yet (the whole save, or none of it).
+fn mod_save_folder(player: &std::path::Path, save: &riivolution::SaveFolder) -> std::io::Result<()> {
+    std::fs::create_dir_all(&save.dir)?;
+    // A mod's folder unpacked from an archive made on Windows can have its files and folders
+    // read-only (as the archive kept them, which a Linux unpacker honours): the game could make
+    // no save there. It is the mod's folder, not the player's own save, so it is made writable.
+    for path in std::iter::once(save.dir.clone()).chain(std::fs::read_dir(&save.dir)?.flatten().map(|e| e.path())) {
+        if make_writable(&path)? {
+            eprintln!("[mods] {} was read-only, as the mod's archive had it: made writable for the mod's save", path.display());
+        }
+    }
+    // What a crash in the middle of a write left there, as in the console's own folders.
+    ios::fs::remove_unfinished_writes(&save.dir);
+    let unfinished = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_file()) && e.file_name().to_string_lossy().ends_with(ios::fs::WRITING_SUFFIX);
+    let there = std::fs::read_dir(&save.dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    if save.clone && there.iter().all(unfinished) {
+        // Copied into a folder beside it, which then takes its place: a copy that stops
+        // partway leaves the folder as it was, to be copied whole the next time.
+        let mut name = save.dir.file_name().unwrap_or_default().to_os_string();
+        name.push(".copying");
+        let copying = save.dir.with_file_name(name);
+        if copying.is_dir() {
+            std::fs::remove_dir_all(&copying)?;
+        }
+        std::fs::create_dir(&copying)?;
+        let copied = (|| {
+            match std::fs::read_dir(player) {
+                Ok(files) => {
+                    for entry in files {
+                        let entry = entry?;
+                        if entry.file_type()?.is_file() && !unfinished(&entry) {
+                            std::fs::copy(entry.path(), copying.join(entry.file_name()))?;
+                        }
+                    }
+                }
+                // (No save yet: the mod starts from none.)
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            // (What is left there is unfinished writes into a save that was never made.)
+            for entry in &there {
+                std::fs::remove_file(entry.path())?;
+            }
+            std::fs::remove_dir(&save.dir)?;
+            std::fs::rename(&copying, &save.dir)
+        })();
+        if let Err(e) = copied {
+            let _ = std::fs::remove_dir_all(&copying);
+            let _ = std::fs::create_dir_all(&save.dir);
+            return Err(e);
+        }
+        eprintln!("[mods] your save was copied into {} for the mod to start from", save.dir.display());
+    }
+    // (A save the mod came with, or one put there by hand: as in the console's own folder.)
+    if let Err(e) = nand::stand_in_banner(&save.dir) {
+        eprintln!("[mods] no banner.bin could be put beside the save in {}: {e}", save.dir.display());
+    }
+    Ok(())
+}
+
+/// Makes the file or folder at `path` writable by its owner (a link is left as it is): whether it
+/// was not.
+fn make_writable(path: &std::path::Path) -> std::io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.permissions().readonly() {
+        return Ok(false);
+    }
+    let mut permissions = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // The owner's write (and a folder's way in), nothing for anyone else.
+        permissions.set_mode(permissions.mode() | if meta.is_dir() { 0o700 } else { 0o200 });
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions)?;
+    Ok(true)
 }
 
 /// How the program is ended with an exit code, when not simply by the thread that wants to.
@@ -373,9 +483,27 @@ pub fn request_state_dump() {
     machine().irq.request_attention();
 }
 
+/// VR's full dive: the head's turn the game's camera is turned by now (see
+/// `sb4_gx::frame::set_vr_head`).
+pub fn set_vr_head(head: Option<[f32; 4]>) {
+    sb4_gx::frame::set_vr_head(head);
+}
+
+/// VR's full dive, the window in third person: the game's own camera now (see
+/// `sb4_gx::frame::set_vr_third_person`).
+pub fn set_vr_third_person(third: Option<([f32; 12], f32)>) {
+    sb4_gx::frame::set_vr_third_person(third);
+}
+
 /// Waits until the game has finished a save it is in the middle of, a few seconds at most: ended
 /// there, it would leave half a save behind.
 pub fn finish_saving() {
+    finish_saving_while(|| {});
+}
+
+/// [`finish_saving`] on the thread that draws: `meanwhile` is called again and again, and takes the
+/// frames the game goes on to make.
+pub fn finish_saving_while(mut meanwhile: impl FnMut()) {
     if !ios::fs::saving() {
         return;
     }
@@ -383,6 +511,7 @@ pub fn finish_saving() {
     clock::set_held(false);
     let since = Instant::now();
     while ios::fs::saving() && since.elapsed() < Duration::from_secs(3) {
+        meanwhile();
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -404,6 +533,13 @@ pub fn set_frame_sink(sink: gx::FrameSink) {
 /// `sb4_hd::texture_key`) in their place, or, with `None`, the game's own textures.
 pub fn set_hd_pack(keys: Option<std::sync::Arc<std::collections::HashSet<u64>>>) {
     machine().bus.graphics.lock().unwrap().stream.set_hd_pack(keys);
+}
+
+/// Has each texture's key in the HD pack worked out for the renderer, whether or not the pack's
+/// copies are shown: what the pack says a texture's surface is made of goes by it (see
+/// `sb4_hd::materials`). Before the game draws.
+pub fn set_material_keys(wanted: bool) {
+    machine().bus.graphics.lock().unwrap().stream.set_material_keys(wanted);
 }
 
 /// The HD texture pack switched on (its keys) or off while the game runs: from the next frame,
@@ -456,4 +592,84 @@ pub fn run_main_thread(entry: u32) {
     let mut cpu = Cpu::new(machine().mem);
     sched::adopt_main_thread(&cpu);
     cpu.call_indirect(entry);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mods_save_is_copied_whole_from_the_players_and_never_over_one_it_has() {
+        let dir = std::env::temp_dir().join(format!("sb4-mod-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let player = dir.join("player");
+        std::fs::create_dir_all(&player).unwrap();
+        std::fs::write(player.join("GameData.bin"), b"player's").unwrap();
+        std::fs::write(player.join("banner.bin"), b"banner").unwrap();
+        std::fs::write(player.join("banner.bin.0.writing"), b"half").unwrap();
+        let save = riivolution::SaveFolder { dir: dir.join("mod/SaveData/GameSave"), clone: true, from: "test".into() };
+        let copying = dir.join("mod/SaveData/GameSave.copying");
+        let as_it_is = |folder: &std::path::Path| {
+            let mut names: Vec<String> = std::fs::read_dir(folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        // An unfinished write left in the mod's folder is no save.
+        std::fs::create_dir_all(&save.dir).unwrap();
+        std::fs::write(save.dir.join("GameData.bin.3.writing"), b"half").unwrap();
+
+        // A copy that stops partway (one of the player's files cannot be read) leaves the
+        // folder as it was, to be copied whole later, and the player's save as it is.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(player.join("banner.bin")).unwrap();
+            assert!(mod_save_folder(&player, &save).is_err());
+            drop(held);
+            assert_eq!(as_it_is(&save.dir), ["GameData.bin.3.writing"]);
+            assert!(!copying.exists());
+        }
+        // A file in the way of the folder beside it: nothing is copied.
+        std::fs::write(&copying, b"in the way").unwrap();
+        assert!(mod_save_folder(&player, &save).is_err());
+        assert_eq!(as_it_is(&save.dir), ["GameData.bin.3.writing"]);
+        std::fs::remove_file(&copying).unwrap();
+
+        mod_save_folder(&player, &save).unwrap();
+        assert_eq!(as_it_is(&save.dir), ["GameData.bin", "banner.bin"]);
+        assert!(!copying.exists());
+        assert_eq!(std::fs::read(save.dir.join("GameData.bin")).unwrap(), b"player's");
+        assert_eq!(as_it_is(&player), ["GameData.bin", "banner.bin", "banner.bin.0.writing"]);
+
+        // The mod's own save, once it has one, is never copied over.
+        std::fs::write(save.dir.join("GameData.bin"), b"mod's").unwrap();
+        std::fs::write(player.join("GameData.bin"), b"player's, later").unwrap();
+        mod_save_folder(&player, &save).unwrap();
+        assert_eq!(std::fs::read(save.dir.join("GameData.bin")).unwrap(), b"mod's");
+
+        // No save of the player's yet: the mod starts from none.
+        let fresh = riivolution::SaveFolder { dir: dir.join("other/GameSave"), clone: true, from: "test".into() };
+        mod_save_folder(&dir.join("no-save"), &fresh).unwrap();
+        assert!(as_it_is(&fresh.dir).is_empty());
+
+        // A mod's save folder and files that its archive left read-only are made writable.
+        let shipped = riivolution::SaveFolder { dir: dir.join("shipped/SaveGame"), clone: false, from: "test".into() };
+        std::fs::create_dir_all(&shipped.dir).unwrap();
+        let file = shipped.dir.join("GameData.bin");
+        std::fs::write(&file, b"mod's start").unwrap();
+        let read_only = |path: &std::path::Path| {
+            let mut p = std::fs::metadata(path).unwrap().permissions();
+            p.set_readonly(true);
+            std::fs::set_permissions(path, p).unwrap();
+        };
+        read_only(&file);
+        #[cfg(unix)]
+        read_only(&shipped.dir);
+        mod_save_folder(&dir.join("no-save"), &shipped).unwrap();
+        assert!(!std::fs::metadata(&file).unwrap().permissions().readonly());
+        assert!(!std::fs::metadata(&shipped.dir).unwrap().permissions().readonly());
+        std::fs::write(shipped.dir.join("new.bin"), b"made").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"mod's start");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

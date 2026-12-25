@@ -157,7 +157,7 @@ pub fn cubic(plane: &[f32], w: usize, h: usize, s: usize, wrap: (Wrap, Wrap)) ->
 }
 
 /// A 3x3 binomial blur of one plane, edges as the texture repeats.
-fn blur(plane: &[f32], w: usize, h: usize, wrap: (Wrap, Wrap)) -> Vec<f32> {
+pub(crate) fn blur(plane: &[f32], w: usize, h: usize, wrap: (Wrap, Wrap)) -> Vec<f32> {
     let mut across = vec![0f32; plane.len()];
     for y in 0..h {
         for x in 0..w {

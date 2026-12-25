@@ -30,20 +30,23 @@ use crate::state::State;
 use crate::ui::widgets::{self, Rows, TEXT};
 use crate::ui::{Cx, color};
 use crate::wiisave;
-use eframe::egui::{self, Id, Rect, Ui, pos2, vec2};
+use egui::{self, Id, Rect, Ui, pos2, vec2};
 use sb4_look::page::Popup;
+use sb4_settings::Region as Version;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The folder name of the game's title on the console (`SB4E`, the North American game).
-const GAME_ID: &str = "53423445";
-/// The same title in the other regions: Europe, Japan, Korea.
-const OTHER_REGIONS: [(&str, Region); 3] = [("53423450", Region::Europe), ("5342344A", Region::Japan), ("5342344B", Region::Korea)];
+/// The folder name of the title of Korea's version on the console (`SB4K`), which FaceShip does not
+/// play yet but recognises a save of. The folders of the other versions are `Version::title_folder`.
+const KOREA_TITLE: &str = "5342344b";
 pub const SAVE_FILE: &str = "GameData.bin";
 const BANNER_FILE: &str = "banner.bin";
+/// Where the game keeps the pictures of its save's banner and icon: in `ObjectData`, and in Asia's
+/// version in `LayoutData`.
+pub const SAVE_ICON_ARCHIVES: [&str; 2] = ["ObjectData/SaveIconBanner.arc", "LayoutData/SaveIconBanner.arc"];
 /// The picture file the game keeps beside its save, which it will not use a save without.
 const BANNER_SIZE: usize = 0x72A0;
 /// The save's length, which its header repeats.
@@ -173,7 +176,7 @@ fn local(utc: Stamp) -> Stamp {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn local(utc: Stamp) -> Stamp {
     // SAFETY: `tm` is plain data that the calls fill in; the time zone is the process's own.
     unsafe {
@@ -198,11 +201,6 @@ fn local(utc: Stamp) -> Stamp {
             second: to.tm_sec as u32,
         }
     }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn local(utc: Stamp) -> Stamp {
-    utc
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -495,12 +493,15 @@ pub fn parse(bytes: &[u8]) -> Result<Summary, Problem> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
     pub nand: PathBuf,
+    /// The folder of the backups of this version's save (`Version::backups_in`).
     pub backups: PathBuf,
+    /// The version of the game whose save this is: the storage keeps each in its own title folder.
+    pub version: Version,
 }
 
 impl Place {
     pub fn data_dir(&self) -> PathBuf {
-        self.nand.join("title").join("00010000").join(GAME_ID).join("data")
+        self.nand.join("title").join("00010000").join(self.version.title_folder()).join("data")
     }
 
     pub fn save_file(&self) -> PathBuf {
@@ -512,7 +513,7 @@ impl Place {
     }
 
     fn content_dir(&self) -> PathBuf {
-        self.nand.join("title").join("00010000").join(GAME_ID).join("content")
+        self.nand.join("title").join("00010000").join(self.version.title_folder()).join("content")
     }
 }
 
@@ -584,8 +585,12 @@ fn allow_replacing(path: &Path) {
 }
 
 /// Writes `bytes` as the file `path` whole or not at all: beside it, flushed, read back, then
-/// renamed over it.
+/// renamed over it. Where `path` is a link of the player's (to a synced folder, say) the file it
+/// leads to is the one written, as the game does, and the link stays.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let link = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    let target = link.then(|| fs::canonicalize(path).ok()).flatten();
+    let path = target.as_deref().unwrap_or(path);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".new");
     let beside = path.with_file_name(name);
@@ -768,7 +773,7 @@ pub fn compose_banner(game: &GameDir) -> Option<Vec<u8>> {
     let language = crate::assets::languages(game).into_iter().next()?;
     let messages = crate::assets::open_archive(game, &format!("LocalizeData/{language}/MessageData/SystemMessage.arc"))?;
     let messages = crate::formats::msbt::decode(messages.bytes(messages.find_suffix("Banner.msbt")?))?;
-    let pictures = crate::assets::open_archive(game, "ObjectData/SaveIconBanner.arc")?;
+    let pictures = SAVE_ICON_ARCHIVES.iter().find_map(|archive| crate::assets::open_archive(game, archive))?;
     let banner = pictures.bytes(pictures.find_suffix("SaveBanner.bti")?).get(0x20..0x20 + 0x6000)?;
     let icon = pictures.bytes(pictures.find_suffix("SaveIcon00.bti")?).get(0x20..0x20 + 0x1200)?;
     let mut out = b"WIBN".to_vec();
@@ -896,18 +901,43 @@ pub enum Region {
     NorthAmerica,
     Europe,
     Japan,
+    Asia,
     Korea,
     Unknown,
+}
+
+impl Region {
+    /// The version of the game that is this, where FaceShip plays it.
+    pub fn version(self) -> Option<Version> {
+        match self {
+            Region::NorthAmerica => Some(Version::NorthAmerica),
+            Region::Europe => Some(Version::Europe),
+            Region::Japan => Some(Version::Japan),
+            Region::Asia => Some(Version::Asia),
+            Region::Korea | Region::Unknown => None,
+        }
+    }
+}
+
+impl From<Version> for Region {
+    fn from(version: Version) -> Region {
+        match version {
+            Version::NorthAmerica => Region::NorthAmerica,
+            Version::Europe => Region::Europe,
+            Version::Japan => Region::Japan,
+            Version::Asia => Region::Asia,
+        }
+    }
 }
 
 pub fn region_of(path: &Path) -> Region {
     for part in path.components() {
         let part = part.as_os_str().to_string_lossy();
-        if part.eq_ignore_ascii_case(GAME_ID) {
-            return Region::NorthAmerica;
+        if let Some(version) = Version::ALL.into_iter().find(|v| part.eq_ignore_ascii_case(v.title_folder())) {
+            return version.into();
         }
-        if let Some((_, region)) = OTHER_REGIONS.iter().find(|(id, _)| part.eq_ignore_ascii_case(id)) {
-            return *region;
+        if part.eq_ignore_ascii_case(KOREA_TITLE) {
+            return Region::Korea;
         }
     }
     Region::Unknown
@@ -927,7 +957,7 @@ pub struct Candidate {
 
 /// The game's title as a console names its folder on a memory card or in a save archive: four
 /// letters, for each region.
-const CARD_NAMES: [&str; 4] = ["SB4E", "SB4P", "SB4J", "SB4K"];
+const CARD_NAMES: [&str; 5] = ["SB4E", "SB4P", "SB4J", "SB4W", "SB4K"];
 
 /// The places a folder may keep the console's storage: itself, the `Wii` folder of a Dolphin
 /// user folder, the port's own `nand`, and the same inside the `User` folder of a Dolphin that
@@ -939,9 +969,11 @@ fn storage_bases(root: &Path) -> Vec<PathBuf> {
 
 /// Where a save would be under a Wii-style storage folder.
 fn save_paths_under(root: &Path) -> Vec<PathBuf> {
-    let ids = std::iter::once(GAME_ID).chain(OTHER_REGIONS.iter().map(|(id, _)| *id));
+    // The folder of a title is named in lower case by a console and by Dolphin; some tools write it in
+    // capitals, which a system that tells them apart (Linux) does not find as the other.
+    let ids: Vec<String> = Version::ALL.iter().map(|v| v.title_folder()).chain([KOREA_TITLE]).flat_map(|id| [id.to_string(), id.to_ascii_uppercase()]).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     let mut found = vec![root.join(SAVE_FILE), root.join("data").join(SAVE_FILE)];
-    for id in ids {
+    for id in &ids {
         for base in storage_bases(root) {
             // From the storage's top, from `title`, or from the folder of title 0001 0000.
             for lead in [&["title", "00010000"][..], &["00010000"], &[]] {
@@ -985,24 +1017,37 @@ const SEARCH_FOLDERS: usize = 3000;
 /// The save nearest to the top of `top`, looking folder by folder (the nearest first, in name
 /// order) when it is not in the places it is usually found.
 fn save_below(top: &Path) -> Option<PathBuf> {
-    let mut level = vec![top.to_path_buf()];
+    // The names a save's place can begin with, in a folder: only one that holds any of them is
+    // looked into for all the places there are, which is over a hundred files to ask for.
+    let here = Path::new("");
+    let leads: Vec<std::ffi::OsString> = save_paths_under(here).iter().chain(&locked_paths_under(here)).filter_map(|p| p.components().next()).map(|lead| lead.as_os_str().to_ascii_lowercase()).collect();
+    // Whether `folder` holds one, and the folders in it.
+    let look = |folder: &Path| {
+        let (mut may, mut folders) = (false, Vec::new());
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            may = may || leads.contains(&entry.file_name().to_ascii_lowercase());
+            // (A link is asked for what it leads to.)
+            if entry.file_type().is_ok_and(|kind| kind.is_dir() || kind.is_symlink() && entry.path().is_dir()) {
+                folders.push(entry.path());
+            }
+        }
+        folders.sort();
+        (may, folders)
+    };
+    let mut level = look(top).1;
     let mut seen = 0;
     for _ in 0..SEARCH_DEPTH {
         let mut next = Vec::new();
-        for folder in &level {
-            let Ok(entries) = fs::read_dir(folder) else { continue };
-            let mut folders: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_dir()).collect();
-            folders.sort();
-            for sub in folders {
-                seen += 1;
-                if seen > SEARCH_FOLDERS {
-                    return None;
-                }
-                if let Some(found) = save_in_folder(&sub) {
-                    return Some(found);
-                }
-                next.push(sub);
+        for sub in level {
+            seen += 1;
+            if seen > SEARCH_FOLDERS {
+                return None;
             }
+            let (may, folders) = look(&sub);
+            if may && let Some(found) = save_in_folder(&sub) {
+                return Some(found);
+            }
+            next.extend(folders);
         }
         if next.is_empty() {
             break;
@@ -1052,6 +1097,7 @@ fn region_of_title(title: &[u8; 4]) -> Region {
         b'E' => Region::NorthAmerica,
         b'P' => Region::Europe,
         b'J' => Region::Japan,
+        b'W' => Region::Asia,
         b'K' => Region::Korea,
         _ => Region::Unknown,
     }
@@ -1109,15 +1155,37 @@ fn dolphin_roots() -> Vec<PathBuf> {
     if let Some(data) = var("XDG_DATA_HOME") {
         roots.push(data.join("dolphin-emu"));
     }
+    // Linux: the Flatpak's own.
+    if let Some(home) = var("HOME") {
+        roots.push(home.join(FLATPAK).join("data").join("dolphin-emu"));
+    }
     let mut seen = Vec::new();
     roots.retain(|root| root.is_dir() && !seen.contains(root) && { seen.push(root.clone()); true });
     roots
 }
 
+/// What a Flatpak of Dolphin's keeps, in the home folder.
+const FLATPAK: &str = ".var/app/org.DolphinEmu.dolphin-emu";
+
+/// Where the Dolphin whose user folder is `root` keeps its settings: in it, or, on Linux where the
+/// user folder is the system's place for data (or the Flatpak's), in the place for settings
+/// (`config`, else `.config` in `home`).
+fn dolphin_config(root: &Path, home: Option<&Path>, config: Option<&Path>) -> PathBuf {
+    let own = root.join("Config");
+    let Some(home) = home.filter(|_| !own.is_dir() && root.ends_with("dolphin-emu")) else { return own };
+    let place = match root.starts_with(home.join(FLATPAK)) {
+        true => home.join(FLATPAK).join("config"),
+        false => config.map_or_else(|| home.join(".config"), Path::to_path_buf),
+    };
+    place.join("dolphin-emu")
+}
+
 /// Where a Dolphin user folder keeps its Wii storage: the folder its settings name
-/// (`NANDRootPath` in `Config/Dolphin.ini`), then `Wii` in it.
+/// (`NANDRootPath` in its `Dolphin.ini`), then `Wii` in it.
 fn dolphin_storages(root: &Path) -> Vec<PathBuf> {
-    let named = fs::read_to_string(root.join("Config").join("Dolphin.ini")).ok().and_then(|ini| {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let config = dolphin_config(root, var("HOME").as_deref(), var("XDG_CONFIG_HOME").as_deref());
+    let named = fs::read_to_string(config.join("Dolphin.ini")).ok().and_then(|ini| {
         ini.lines().find_map(|line| {
             let (key, value) = line.split_once('=')?;
             let value = value.trim();
@@ -1127,12 +1195,12 @@ fn dolphin_storages(root: &Path) -> Vec<PathBuf> {
     named.into_iter().chain(std::iter::once(root.join("Wii"))).collect()
 }
 
-/// The game's save in the first of these Dolphin user folders that has one.
-pub fn dolphin_save_in(roots: &[PathBuf]) -> Option<PathBuf> {
+/// The save of the version in the first of these Dolphin user folders that has one.
+pub fn dolphin_save_in(roots: &[PathBuf], version: Version) -> Option<PathBuf> {
     roots
         .iter()
         .flat_map(|root| dolphin_storages(root))
-        .map(|storage| storage.join("title").join("00010000").join(GAME_ID).join("data").join(SAVE_FILE))
+        .map(|storage| storage.join("title").join("00010000").join(version.title_folder()).join("data").join(SAVE_FILE))
         .find(|p| p.is_file())
 }
 
@@ -1352,8 +1420,9 @@ pub fn game_process_running(exe_name: &str) -> bool {
     })
 }
 
-/// Shows a folder in the system's file browser.
-fn open_folder(path: &Path) -> io::Result<()> {
+/// Shows a folder in the system's file browser. (An app on Android has none to show it in: nothing
+/// there offers it.)
+pub(crate) fn open_folder(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     let (program, path) = ("explorer", PathBuf::from(path.to_string_lossy().replace('/', "\\")));
     #[cfg(target_os = "macos")]
@@ -1375,6 +1444,14 @@ enum Pick {
     ExportTo,
     /// The player's key file for a console's locked `data.bin`.
     SaveKey,
+}
+
+/// The copy an app's file picker made.
+fn path_of(picked: Option<crate::host::Picked>) -> Option<PathBuf> {
+    match picked {
+        Some(crate::host::Picked::At(path)) => Some(path),
+        _ => None,
+    }
 }
 
 /// A change waiting for the player's yes.
@@ -1399,6 +1476,8 @@ struct Confirm {
 #[derive(Clone, Debug)]
 enum ImportChoice {
     Dolphin(PathBuf),
+    /// The save of another version in the launcher's own storage.
+    Own(PathBuf),
     File,
     Folder,
 }
@@ -1433,7 +1512,7 @@ pub struct SaveUi {
     pub own_game_only: bool,
     view: Option<View>,
     next_read: f64,
-    dialog: Option<(Pick, Receiver<Option<PathBuf>>)>,
+    dialog: Option<(Pick, Receiver<Result<Option<PathBuf>, String>>)>,
     confirm: Option<Confirm>,
     import_choices: Vec<ImportChoice>,
     restore_choices: Vec<PathBuf>,
@@ -1449,6 +1528,12 @@ impl SaveUi {
     #[cfg(test)]
     pub(crate) fn put_question(&mut self) {
         self.confirm = Some(Confirm { pending: Pending::Delete, title: String::new(), lines: Vec::new(), yes: "Delete", no: "Keep it", focus: 1 });
+    }
+
+    /// Whether a question about the save is up.
+    #[cfg(test)]
+    pub(crate) fn question_up(&self) -> bool {
+        self.confirm.is_some()
     }
 
     /// Takes the question away without answering it.
@@ -1475,12 +1560,24 @@ fn restore_list() -> Id {
     Id::new("save_restore_list")
 }
 
-const OPTIONS: [&str; 6] = ["Back Up Save", "Restore a Backup", "Export Save", "Open Save Folder", "Delete Save", "Save Key File"];
+const OPTIONS: [&str; 6] = ["Back Up Save", "Restore a Backup", "Export Save", OPEN_FOLDER, "Delete Save", "Save Key File"];
+const OPEN_FOLDER: &str = "Open Save Folder";
 
 impl State {
+    /// The version of the game whose save the page works on: the files chosen are of it, and so is the
+    /// game that plays them.
+    pub fn save_version(&self) -> Version {
+        self.files_version.unwrap_or_default()
+    }
+
     fn save_place(&self) -> Place {
-        let nand = self.saves.nand.clone().unwrap_or_else(|| find_nand(&self.game_exe));
-        Place { nand, backups: backups_beside(&self.settings_path) }
+        self.place_of(self.save_version())
+    }
+
+    /// Where the save of `version` is: the same storage, its own title folder.
+    fn place_of(&self, version: Version) -> Place {
+        let nand = self.saves.nand.clone().or_else(|| self.host.as_ref().map(crate::host::Host::nand)).unwrap_or_else(|| find_nand(&self.game_exe));
+        Place { nand, backups: version.backups_in(&backups_beside(&self.settings_path)), version }
     }
 
     /// Looks at the save now and then, answers the lists and file dialogs. Called while the Game
@@ -1501,8 +1598,11 @@ impl State {
             match rx.try_recv() {
                 Ok(picked) => {
                     self.saves.dialog = None;
-                    if let Some(path) = picked {
-                        self.picked(pick, path, now);
+                    match picked {
+                        Ok(Some(path)) => self.picked(pick, path, now),
+                        Ok(None) => {}
+                        Err(why) if pick == Pick::ExportTo => self.show_modal("Couldn't export your save", vec![why]),
+                        Err(why) => self.show_modal("This file can't be used", vec![why]),
                     }
                 }
                 Err(TryRecvError::Disconnected) => self.saves.dialog = None,
@@ -1526,7 +1626,8 @@ impl State {
         }
         if let Some(name) = self.saves.open_list.take() {
             // As if the menu item had been chosen: the cursor is on it.
-            *self.cursor() = if name == "import" { 4 } else { 5 };
+            // (Import Save and Save Options, after Extract Disc and Reload Look.)
+            *self.cursor() = if name == "import" { 5 } else { 6 };
             match name.as_str() {
                 "import" => self.open_import_list(now),
                 "options" => self.open_options_list(now),
@@ -1538,8 +1639,11 @@ impl State {
 
     /// The reason the save must not be touched now, in words for a message, if there is one.
     fn game_is_running(&mut self) -> bool {
-        let exe = crate::state::game_exe_name();
-        if !self.game_running && (self.saves.own_game_only || !game_process_running(exe)) {
+        let elsewhere = || match &self.host {
+            Some(host) => host.playing(),
+            None => game_process_running(crate::state::game_exe_name()),
+        };
+        if !self.game_running && (self.saves.own_game_only || !elsewhere()) {
             return false;
         }
         self.show_modal(
@@ -1558,10 +1662,12 @@ impl State {
 
     /// Import Save: where the save is to come from.
     pub fn open_import_list(&mut self, now: f64) {
-        let roots = self.saves.dolphin_roots.clone().unwrap_or_else(dolphin_roots);
+        let app = self.host.is_some();
+        let roots = self.saves.dolphin_roots.clone().unwrap_or_else(|| if app { Vec::new() } else { dolphin_roots() });
+        let version = self.save_version();
         let mut choices = Vec::new();
         let mut items = Vec::new();
-        if let Some(path) = dolphin_save_in(&roots) {
+        if let Some(path) = dolphin_save_in(&roots, version) {
             let shown = match fs::read(&path).map(|b| parse(&b)) {
                 Ok(Ok(s)) => format!("From Dolphin: {}", dolphin_line(&s)),
                 _ => "From Dolphin: not usable as it is".to_string(),
@@ -1569,16 +1675,36 @@ impl State {
             items.push(shown);
             choices.push(ImportChoice::Dolphin(path));
         }
+        // A player who has changed the version finds the other one's save here, in the storage the
+        // launcher and the game share: any version's save works in the others.
+        for other in Version::ALL.into_iter().filter(|other| *other != version) {
+            let file = self.place_of(other).save_file();
+            if let Ok(Some(bytes)) = read_whole(&file)
+                && let Ok(summary) = parse(&bytes)
+            {
+                items.push(format!("Bring my save from the {} game: {}", crate::updates::change::adjective(other), dolphin_line(&summary)));
+                choices.push(ImportChoice::Own(file));
+            }
+        }
         items.push("Choose a save file...".into());
         choices.push(ImportChoice::File);
-        items.push("Choose a save folder...".into());
-        choices.push(ImportChoice::Folder);
+        // (An app is given files, one at a time.)
+        if !app {
+            items.push("Choose a save folder...".into());
+            choices.push(ImportChoice::Folder);
+        }
         self.saves.import_choices = choices;
         self.open_list(import_list(), items, now);
     }
 
     pub fn open_options_list(&mut self, now: f64) {
-        self.open_list(options_list(), OPTIONS.iter().map(|s| s.to_string()).collect(), now);
+        self.open_list(options_list(), self.save_options().map(|(_, s)| s.to_string()).collect(), now);
+    }
+
+    /// The options there are, each with its number: an app has no folder to open.
+    fn save_options(&self) -> impl Iterator<Item = (usize, &'static str)> + use<> {
+        let app = self.host.is_some();
+        OPTIONS.into_iter().enumerate().filter(move |(_, name)| !(app && *name == OPEN_FOLDER))
     }
 
     fn open_restore_list(&mut self, now: f64) {
@@ -1594,7 +1720,7 @@ impl State {
 
     fn chose_import(&mut self, index: usize) {
         match self.saves.import_choices.get(index).cloned() {
-            Some(ImportChoice::Dolphin(path)) => self.import_from(&path),
+            Some(ImportChoice::Dolphin(path) | ImportChoice::Own(path)) => self.import_from(&path),
             Some(ImportChoice::File) => self.ask(Pick::ImportFile),
             Some(ImportChoice::Folder) => self.ask(Pick::ImportFolder),
             None => {}
@@ -1602,7 +1728,8 @@ impl State {
     }
 
     fn chose_option(&mut self, index: usize, now: f64) {
-        match index {
+        let Some((option, _)) = self.save_options().nth(index) else { return };
+        match option {
             0 => {
                 if self.game_is_running() {
                     return;
@@ -1666,10 +1793,46 @@ impl State {
         });
     }
 
+    /// Asks the player for a file with the app's file picker; the save to export is written first,
+    /// and the player says where a copy of it goes.
+    fn ask_app_for(&mut self, host: crate::host::Host, pick: Pick) {
+        let made = host.home().join("tmp").join(SAVE_FILE);
+        if pick == Pick::ExportTo {
+            let done = fs::create_dir_all(host.home().join("tmp")).map_err(|e| e.to_string()).and_then(|()| export(&self.save_place(), &made));
+            if let Err(e) = done {
+                return self.show_modal("Couldn't export your save", vec![e]);
+            }
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let answer = match pick {
+                Pick::ExportTo => {
+                    let saved = host.save_as(&made, SAVE_FILE);
+                    let _ = fs::remove_file(&made);
+                    saved.map(|saved| saved.then(|| PathBuf::from(SAVE_FILE)))
+                }
+                Pick::ImportFile | Pick::ImportFolder => host.pick(crate::host::Pick::SaveFile).map(path_of),
+                Pick::SaveKey => host.pick(crate::host::Pick::KeyFile).map(path_of),
+            };
+            let _ = tx.send(answer);
+        });
+        self.saves.dialog = Some((pick, rx));
+    }
+
     fn ask(&mut self, pick: Pick) {
         if self.saves.dialog.is_some() {
             return;
         }
+        if let Some(host) = self.host.clone() {
+            return self.ask_app_for(host, pick);
+        }
+        #[cfg(not(target_os = "android"))]
+        self.ask_system_for(pick);
+    }
+
+    /// Asks the player for a file with the system's file window.
+    #[cfg(not(target_os = "android"))]
+    fn ask_system_for(&mut self, pick: Pick) {
         let (tx, rx) = channel();
         let language = self.settings.play.language;
         let say = move |text: &str| sb4_look::words::say_in(language, text);
@@ -1689,7 +1852,7 @@ impl State {
                     .add_filter("All files", &["*"])
                     .pick_file(),
             };
-            let _ = tx.send(picked);
+            let _ = tx.send(Ok(picked));
         });
         self.saves.dialog = Some((pick, rx));
     }
@@ -1704,6 +1867,9 @@ impl State {
         match pick {
             Pick::ImportFile | Pick::ImportFolder => self.import_from(&path),
             Pick::SaveKey => {
+                // What an app is given is a copy for the moment: the key file is kept with the settings.
+                let kept = self.settings_path.with_file_name("save-key.bin");
+                let path = if self.host.is_some() && crate::mod_install::replace_file(&path, &kept).is_ok() { kept } else { path };
                 self.settings.game.save_key = Some(path);
                 self.show_toast("The save key file is chosen.", now);
                 // The save that was waiting for it is tried again.
@@ -1711,6 +1877,8 @@ impl State {
                     self.import_from(&waiting);
                 }
             }
+            // (Saved by the app already.)
+            Pick::ExportTo if self.host.is_some() => self.show_toast("Exported your save.", now),
             Pick::ExportTo => {
                 if self.game_is_running() {
                     return;
@@ -1732,18 +1900,17 @@ impl State {
             return;
         }
         self.saves.waiting_for_key = None;
-        let key = match self.settings.game.save_key.as_deref().map(wiisave::load_key).transpose() {
-            Ok(key) => key,
-            Err(why) => {
-                self.saves.waiting_for_key = Some(picked.to_path_buf());
-                return self.show_modal("This can't be imported", Problem::KeyFile(why).lines());
-            }
-        };
-        let candidate = match open_candidate_with(picked, key.as_ref()) {
+        let key = self.settings.game.save_key.as_deref().map(wiisave::load_key);
+        let candidate = match open_candidate_with(picked, key.as_ref().and_then(|key| key.as_ref().ok())) {
             Ok(c) => c,
-            Err(lines) => {
+            Err(mut lines) => {
                 if lines == Problem::Encrypted.lines() || lines == Problem::WrongKey.lines() {
                     self.saves.waiting_for_key = Some(picked.to_path_buf());
+                    // The key file chosen once is gone, or is none: only a console's locked save
+                    // needs one, and the others go on without it.
+                    if let Some(Err(why)) = key {
+                        lines = Problem::KeyFile(why).lines();
+                    }
                 }
                 return self.show_modal("This can't be imported", lines);
             }
@@ -1756,14 +1923,14 @@ impl State {
         }
         let mut lines = self.comparison("The save to import", &candidate.summary);
         lines.push(String::new());
-        match candidate.region {
-            Region::NorthAmerica => {}
-            Region::Unknown => {
-                lines.push("Where it comes from is not known. It must be from the North American game.".into());
-            }
-            other => {
-                let name = if other == Region::Europe { "European" } else if other == Region::Japan { "Japanese" } else { "Korean" };
-                lines.push(format!("It comes from the {name} game; yours is the North American one,"));
+        // A save of any of the versions works in the others (the game reads the same file), so what is
+        // said is where it is from, and that it works here too.
+        match (candidate.region, candidate.region.version()) {
+            (_, Some(from)) if from == self.save_version() => {}
+            (Region::Unknown, _) => lines.push("Where it comes from is not known. If it is from one of the game's versions, it works here.".into()),
+            (_, Some(from)) => lines.push(format!("It comes from the {} game, and works in this version too.", crate::updates::change::adjective(from))),
+            (_, None) => {
+                lines.push("It comes from the Korean game, which is not supported yet,".into());
                 lines.push("so the game may not accept it.".into());
             }
         }
@@ -1876,6 +2043,10 @@ impl State {
             rows.note(ui, cx, "Looking for your save...", color::DIM);
             return;
         };
+        // (Not said for North America's: the screen is as it was for the one version there was.)
+        if view.place.version != Version::NorthAmerica {
+            rows.note(ui, cx, &format!("The save of the {} game", crate::updates::change::adjective(view.place.version)), color::DIM);
+        }
         rows.note(ui, cx, &format!("Kept in: {}", view.place.data_dir().display()), color::FAINT);
         let check = match &view.present {
             Present::Missing => Check::Note("No save yet. The game makes one when you start a file.".into()),
@@ -2108,7 +2279,7 @@ mod tests {
         }
 
         fn place(&self) -> Place {
-            Place { nand: self.0.join("nand"), backups: self.0.join("saves") }
+            Place { nand: self.0.join("nand"), backups: self.0.join("saves"), version: Version::NorthAmerica }
         }
 
         fn put_save(&self, bytes: &[u8]) {
@@ -2142,6 +2313,32 @@ mod tests {
         bytes[..4].copy_from_slice(&[9, 9, 9, 9]);
         assert_eq!(checksum(&bytes), 0x8000_7FFD);
         assert_eq!(checksum(&[]), 0);
+    }
+
+    #[test]
+    fn a_save_with_hostile_numbers_in_it_is_refused_or_read_and_never_stops_the_launcher() {
+        let good = other();
+        let started = std::time::Instant::now();
+        for at in (0..SAVE_SIZE - 4).step_by(6) {
+            for value in [0xFFFF_FFFFu32, 0x8000_0000, 0x7FFF_FFFF, 0x0000_FFFF, 0x0100_0000, 0] {
+                let mut bad = good.clone();
+                bad[at..at + 4].copy_from_slice(&value.to_be_bytes());
+                // The check number is made right again, so that what is read is the layout.
+                let sum = checksum(&bad);
+                bad[..4].copy_from_slice(&sum.to_be_bytes());
+                let _ = parse(&bad);
+            }
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
+        // An archive that claims files of every size and a count of them far past the end.
+        let key = wiisave::tests::test_key();
+        let archive = wiisave::tests::build(&key, b"SB4E", &picture(), &[("GameData.bin", &good)]);
+        // (The first 0xF0C0 bytes are the picture and the title, then come the list and the files.)
+        for at in (0xF000..archive.len()).step_by(4) {
+            let mut bad = archive.clone();
+            bad[at..at + 4].copy_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
+            let _ = wiisave::open(&bad, &key);
+        }
     }
 
     #[test]
@@ -2347,6 +2544,20 @@ mod tests {
     }
 
     #[test]
+    fn each_dolphin_on_linux_is_read_with_its_own_settings() {
+        let folder = Folder::new("dolphin-config");
+        let home = &folder.0;
+        let at = |path: &str| home.join(path);
+        assert_eq!(dolphin_config(&at(".local/share/dolphin-emu"), Some(home), None), at(".config/dolphin-emu"));
+        assert_eq!(dolphin_config(&at(".local/share/dolphin-emu"), Some(home), Some(&at("conf"))), at("conf/dolphin-emu"));
+        let flatpak = at(".var/app/org.DolphinEmu.dolphin-emu");
+        assert_eq!(dolphin_config(&flatpak.join("data/dolphin-emu"), Some(home), Some(&at("conf"))), flatpak.join("config/dolphin-emu"));
+        // One that keeps them in its own folder: the older place, and Windows.
+        assert_eq!(dolphin_config(&at(".dolphin-emu"), Some(home), None), at(".dolphin-emu/Config"));
+        assert_eq!(dolphin_config(&at("Dolphin Emulator"), None, None), at("Dolphin Emulator/Config"));
+    }
+
+    #[test]
     fn a_save_is_found_anywhere_below_a_folder_and_the_nearest_wins() {
         let folder = Folder::new("below");
         let save = other();
@@ -2420,8 +2631,8 @@ mod tests {
             assert_eq!(found.region, Region::NorthAmerica);
             assert_eq!(found.summary.stars(), 13);
         }
-        assert_eq!(dolphin_save_in(&[folder.0.join("nowhere"), folder.0.clone()]), Some(wii.join(SAVE_FILE)));
-        assert_eq!(dolphin_save_in(&[folder.0.join("nowhere")]), None);
+        assert_eq!(dolphin_save_in(&[folder.0.join("nowhere"), folder.0.clone()], Version::NorthAmerica), Some(wii.join(SAVE_FILE)));
+        assert_eq!(dolphin_save_in(&[folder.0.join("nowhere")], Version::NorthAmerica), None);
         // An empty folder, and a folder that is not there.
         let empty = folder.0.join("empty");
         fs::create_dir_all(&empty).unwrap();
@@ -2462,13 +2673,13 @@ mod tests {
         fs::write(moved.join(SAVE_FILE), &save).unwrap();
         fs::create_dir_all(user.join("Config")).unwrap();
         fs::write(user.join("Config").join("Dolphin.ini"), format!("[General]\nNANDRootPath = {}\nOther = 1\n", folder.0.join("Elsewhere").join("My Wii").display())).unwrap();
-        assert_eq!(dolphin_save_in(&[user.clone()]), Some(moved.join(SAVE_FILE)));
+        assert_eq!(dolphin_save_in(&[user.clone()], Version::NorthAmerica), Some(moved.join(SAVE_FILE)));
         // Its own `Wii` folder is looked at too, when the settings name another or none.
         let own = title(user.join("Wii"), "53423445");
         fs::create_dir_all(&own).unwrap();
         fs::write(own.join(SAVE_FILE), one()).unwrap();
         fs::remove_dir_all(folder.0.join("Elsewhere")).unwrap();
-        assert_eq!(dolphin_save_in(&[user]), Some(own.join(SAVE_FILE)));
+        assert_eq!(dolphin_save_in(&[user], Version::NorthAmerica), Some(own.join(SAVE_FILE)));
     }
 
     #[test]
@@ -2480,7 +2691,7 @@ mod tests {
         }
         assert!(deep.as_os_str().len() > 280, "longer than the old limit of Windows paths");
         let nand = deep.join("nand");
-        let place = Place { nand: nand.clone(), backups: deep.join("saves") };
+        let place = Place { nand: nand.clone(), backups: deep.join("saves"), version: Version::NorthAmerica };
         imp(&place, &one(), at(1)).unwrap();
         let found = open_candidate(&nand).unwrap();
         assert_eq!(found.bytes, one());
@@ -2764,18 +2975,18 @@ mod tests {
         fs::write(game.join("Cargo.toml"), b"").unwrap();
         assert_eq!(find_nand(&release.join("sb4-game.exe")), game.join("nand"));
         // A release folder: beside the program.
-        let beside = root.0.join("Starship");
+        let beside = root.0.join("FaceShip");
         assert_eq!(find_nand(&beside.join("sb4-game.exe")), beside.join("nand"));
         assert_eq!(backups_beside(Path::new("/a/b/settings.toml")), PathBuf::from("/a/b/saves"));
-        let place = Place { nand: PathBuf::from("n"), backups: PathBuf::from("b") };
+        let place = Place { nand: PathBuf::from("n"), backups: PathBuf::from("b"), version: Version::NorthAmerica };
         assert_eq!(place.save_file(), PathBuf::from("n/title/00010000/53423445/data/GameData.bin"));
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn a_game_in_an_app_bundle_keeps_its_saves_in_the_settings_folder() {
-        let in_checkout = Path::new("/code/target/release/Starship.app/Contents/MacOS/sb4-game");
-        let moved = Path::new("/Applications/Starship.app/Contents/MacOS/sb4-game");
+        let in_checkout = Path::new("/code/target/release/FaceShip.app/Contents/MacOS/sb4-game");
+        let moved = Path::new("/Applications/FaceShip.app/Contents/MacOS/sb4-game");
         for game in [in_checkout, moved] {
             assert_eq!(find_nand(game), sb4_settings::Settings::default_dir().join("nand"));
         }
@@ -2911,8 +3122,27 @@ mod tests {
         assert_eq!(&found[0x60..0x60 + 4], &[0, b'G', 0, b'o']);
         assert!(found[0xA0..0xA0 + 0x6000].iter().all(|b| *b == 1));
         assert!(found[0x60A0..].iter().all(|b| *b == 2));
+        // Asia's version keeps them in another folder.
+        fs::create_dir_all(game.0.join("files/LayoutData")).unwrap();
+        fs::rename(game.0.join("files/ObjectData/SaveIconBanner.arc"), game.0.join("files/LayoutData/SaveIconBanner.arc")).unwrap();
+        assert_eq!(compose_banner(&GameDir::locate(&game.0).unwrap()), Some(found));
         // Without the pictures there is nothing to make it from.
-        fs::remove_file(game.0.join("files/ObjectData/SaveIconBanner.arc")).unwrap();
+        fs::remove_file(game.0.join("files/LayoutData/SaveIconBanner.arc")).unwrap();
         assert_eq!(compose_banner(&GameDir::locate(&game.0).unwrap()), None);
+    }
+
+    /// Development aid: `SB4_REAL_SAVE=<a GameData.bin> cargo test -p sb4-launcher a_real_save -- --ignored --nocapture` takes a real
+    /// save through the Saves page's own steps (pick, check, import into a temporary console storage) and says what it found.
+    #[test]
+    #[ignore]
+    fn a_real_save_is_taken_in_by_the_saves_page() {
+        let Some(path) = std::env::var_os("SB4_REAL_SAVE") else { return };
+        let candidate = open_candidate(Path::new(&path)).unwrap_or_else(|why| panic!("refused: {why:?}"));
+        println!("{} | {:?}", candidate.summary.line(), candidate.region);
+        let folder = Folder::new("real");
+        let place = folder.place();
+        import(&place, &candidate.bytes, Some(b"banner"), Stamp::now()).unwrap();
+        assert_eq!(fs::read(place.save_file()).unwrap(), fs::read(&path).unwrap());
+        assert!(matches!(read_present(&place), Present::Valid(_)), "{:?}", read_present(&place));
     }
 }

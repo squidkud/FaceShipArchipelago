@@ -25,8 +25,18 @@ use std::io::Write;
 
 /// Trigger and grip pulls count as pressed past the first and let go below the second.
 const PRESS: (f32, f32) = (0.55, 0.35);
+/// The same for a grip read by how hard it is squeezed (Index controllers). They are strapped to
+/// the hand and feel its fingers: what they give as the grip's value is how closed the hand is,
+/// which just holding one brings past [`PRESS`] (C was held for as long as a player had the left
+/// one in hand). How hard it is squeezed stays at 0 until the hand presses.
+const SQUEEZE: (f32, f32) = (0.3, 0.15);
+/// The grip's input on Index controllers, and what is read where a runtime does not have it.
+const SQUEEZE_FORCE: &str = "input/squeeze/force";
+const SQUEEZE_VALUE: &str = "input/squeeze/value";
 /// The stick, as the D-pad, presses a direction past this.
 const DPAD: f32 = 0.6;
+/// VR's full dive: the right stick across turns past this.
+const TURN_DEAD: f32 = 0.2;
 /// A hand moving faster than this, in metres a second, is a shake.
 const SHAKE_SPEED: f32 = 2.2;
 /// Both grips held this long recentre the view, in seconds.
@@ -61,6 +71,15 @@ pub struct Reading {
     /// The left stick's click held on its own: fast-forward (with the right one too it opens
     /// the settings menu instead, see [`sb4_input::StickAlone`]).
     pub fast_forward: bool,
+    /// VR's full dive: the right stick across, -1 (left) to 1 (right), the turn it asks for (it
+    /// is then not the D-pad's left and right).
+    pub turn: f32,
+    /// The left and right hands' grips in the seat's space: where each is, in metres, and its
+    /// turn (x, y, z, w); `None` while it is not seen.
+    pub hands: [Option<([f32; 3], [f32; 4])>; 2],
+    /// The right hand's aim in the seat's space: where it is and which way it points (of length
+    /// 1); `None` while it is not seen.
+    pub aim: Option<([f32; 3], [f32; 3])>,
 }
 
 pub(crate) struct Controls {
@@ -83,6 +102,8 @@ pub(crate) struct Controls {
     aim_spaces: [xr::Space; 2],
     /// Trigger and grip of each hand, as pressed or not (see [`PRESS`]).
     held: [[bool; 2]; 2],
+    /// Index controllers' grips are read by how hard they are squeezed (see [`SQUEEZE`]).
+    squeeze_by_force: bool,
     /// When both grips were first held together, and whether that hold has recentred already.
     grips_since: Option<(xr::Time, bool)>,
     rumbling: bool,
@@ -91,6 +112,12 @@ pub(crate) struct Controls {
     since_kind: u32,
     menus: MenuButtons,
     fast: sb4_input::StickAlone,
+    /// VR's full dive: the right stick across turns the player.
+    pub(crate) turning: bool,
+    /// VR's full dive: the screen goes with the head, from this place in the seat's space, and is
+    /// turned by its turn (see `Session::set_pointer_from`).
+    pub(crate) pointer_from: [f32; 3],
+    pub(crate) pointer_turn: Option<[f32; 4]>,
 }
 
 /// An action, where bindings are suggested for it.
@@ -131,7 +158,7 @@ fn profiles() -> [(&'static str, Suggested); 5] {
             "/interaction_profiles/valve/index_controller",
             vec![
                 (A::Trigger, Some("input/trigger/value"), Some("input/trigger/value")),
-                (A::Squeeze, Some("input/squeeze/value"), Some("input/squeeze/value")),
+                (A::Squeeze, Some(SQUEEZE_FORCE), Some(SQUEEZE_FORCE)),
                 (A::Stick, Some("input/thumbstick"), Some("input/thumbstick")),
                 (A::StickClick, Some("input/thumbstick/click"), Some("input/thumbstick/click")),
                 (A::Primary, Some("input/a/click"), Some("input/a/click")),
@@ -184,7 +211,7 @@ impl Controls {
         ];
         let set = instance.create_action_set("play", "Play", 0).map_err(fail("action set"))?;
         let make = |e| fail("action")(e);
-        let u = Unattached {
+        let mut u = Unattached {
             grip: set.create_action("grip", "Hand position", &hands).map_err(make)?,
             aim: set.create_action("aim", "Pointing", &hands).map_err(make)?,
             trigger: set.create_action("trigger", "Trigger", &hands).map_err(make)?,
@@ -197,6 +224,7 @@ impl Controls {
             haptic: set.create_action("rumble", "Rumble", &hands).map_err(make)?,
             set,
             hands,
+            squeeze_by_force: true,
         };
         u.suggest(instance);
         Ok(u)
@@ -217,43 +245,54 @@ pub(crate) struct Unattached {
     menu: xr::Action<bool>,
     haptic: xr::Action<xr::Haptic>,
     hands: [xr::Path; 2],
+    squeeze_by_force: bool,
 }
 
 impl Unattached {
     /// Suggests bindings for the controllers the common runtimes know. A runtime that does not
     /// know a controller, or one of its inputs, turns that one down; the others still count.
-    fn suggest(&self, instance: &xr::Instance) {
+    fn suggest(&mut self, instance: &xr::Instance) {
+        for (profile, list) in &profiles() {
+            let mut suggested = self.suggest_for(instance, profile, list);
+            // (One input a runtime does not have costs the controller all of its own.)
+            if suggested.is_err() && list.iter().any(|&(_, left, _)| left == Some(SQUEEZE_FORCE)) {
+                let list = without_force(list);
+                suggested = self.suggest_for(instance, profile, &list);
+                self.squeeze_by_force = false;
+            }
+            if let Err(e) = suggested {
+                let _ = writeln!(std::io::stderr(), "[vr] the runtime turned down the bindings for {profile}: {e}");
+            }
+        }
+    }
+
+    fn suggest_for(&self, instance: &xr::Instance, profile: &str, list: &Suggested) -> xr::Result<()> {
         let common: [(A, Option<&str>, Option<&str>); 3] = [
             (A::Grip, Some("input/grip/pose"), Some("input/grip/pose")),
             (A::Aim, Some("input/aim/pose"), Some("input/aim/pose")),
             (A::Haptic, Some("output/haptic"), Some("output/haptic")),
         ];
-        let profiles = profiles();
-        for (profile, list) in &profiles {
-            let mut bindings = Vec::new();
-            for &(action, left, right) in common.iter().chain(list.iter()) {
-                for (hand, input) in [("left", left), ("right", right)] {
-                    let Some(input) = input else { continue };
-                    let Ok(path) = instance.string_to_path(&format!("/user/hand/{hand}/{input}")) else { continue };
-                    bindings.push(match action {
-                        A::Grip => xr::Binding::new(&self.grip, path),
-                        A::Aim => xr::Binding::new(&self.aim, path),
-                        A::Trigger => xr::Binding::new(&self.trigger, path),
-                        A::Squeeze => xr::Binding::new(&self.squeeze, path),
-                        A::Stick => xr::Binding::new(&self.stick, path),
-                        A::StickClick => xr::Binding::new(&self.stick_click, path),
-                        A::Primary => xr::Binding::new(&self.primary, path),
-                        A::Secondary => xr::Binding::new(&self.secondary, path),
-                        A::Menu => xr::Binding::new(&self.menu, path),
-                        A::Haptic => xr::Binding::new(&self.haptic, path),
-                    });
-                }
-            }
-            let suggested = instance.string_to_path(profile).and_then(|p| instance.suggest_interaction_profile_bindings(p, &bindings));
-            if let Err(e) = suggested {
-                let _ = writeln!(std::io::stderr(), "[vr] the runtime turned down the bindings for {profile}: {e}");
+        let mut bindings = Vec::new();
+        for &(action, left, right) in common.iter().chain(list.iter()) {
+            for (hand, input) in [("left", left), ("right", right)] {
+                let Some(input) = input else { continue };
+                let Ok(path) = instance.string_to_path(&format!("/user/hand/{hand}/{input}")) else { continue };
+                bindings.push(match action {
+                    A::Grip => xr::Binding::new(&self.grip, path),
+                    A::Aim => xr::Binding::new(&self.aim, path),
+                    A::Trigger => xr::Binding::new(&self.trigger, path),
+                    A::Squeeze => xr::Binding::new(&self.squeeze, path),
+                    A::Stick => xr::Binding::new(&self.stick, path),
+                    A::StickClick => xr::Binding::new(&self.stick_click, path),
+                    A::Primary => xr::Binding::new(&self.primary, path),
+                    A::Secondary => xr::Binding::new(&self.secondary, path),
+                    A::Menu => xr::Binding::new(&self.menu, path),
+                    A::Haptic => xr::Binding::new(&self.haptic, path),
+                });
             }
         }
+        let profile = instance.string_to_path(profile)?;
+        instance.suggest_interaction_profile_bindings(profile, &bindings)
     }
 
     /// Attaches the actions to the session and makes the hands' spaces.
@@ -278,17 +317,29 @@ impl Unattached {
             grip_spaces,
             aim_spaces,
             held: [[false; 2]; 2],
+            squeeze_by_force: self.squeeze_by_force,
             grips_since: None,
             rumbling: false,
             kind: VrPad::default(),
             since_kind: KIND_EVERY,
             menus: MenuButtons::default(),
             fast: sb4_input::StickAlone::default(),
+            turning: false,
+            pointer_from: [0.0; 3],
+            pointer_turn: None,
         })
     }
 }
 
 impl Controls {
+    /// While the session is not focused (the runtime's own menu is up): nothing is held, so that
+    /// a hold begun before does not count on after it (both grips, held through, recentred at
+    /// once on coming back).
+    pub(crate) fn release(&mut self) {
+        self.held = [[false; 2]; 2];
+        self.grips_since = None;
+    }
+
     /// Reads the controllers for the frame shown at `time`, as seen from `seat`, pointing at
     /// `screen`.
     pub(crate) fn read<G: xr::Graphics>(&mut self, session: &xr::Session<G>, seat: &xr::Space, time: xr::Time, screen: &Screen) -> Reading {
@@ -315,10 +366,6 @@ impl Controls {
                 s.is_active && s.current_state
             })
         };
-        let pressed = |held: &mut bool, value: f32| {
-            *held = if *held { value > PRESS.1 } else { value > PRESS.0 };
-            *held
-        };
         let mut values = [[0.0f32; 2]; 2];
         let mut sticks = [[0.0f32; 2]; 2];
         let mut buttons = [[false; 4]; 2];
@@ -340,9 +387,10 @@ impl Controls {
                 buttons[hand][k] = flag(action, hand).unwrap_or(false);
             }
         }
+        let squeeze = if self.kind == VrPad::Index && self.squeeze_by_force { SQUEEZE } else { PRESS };
         for hand in [LEFT, RIGHT] {
-            for k in 0..2 {
-                pressed(&mut self.held[hand][k], values[hand][k]);
+            for (k, past) in [PRESS, squeeze].into_iter().enumerate() {
+                self.held[hand][k] = held_at(self.held[hand][k], values[hand][k], past);
             }
             active |= values[hand].iter().any(|&v| v > 0.0) || sticks[hand] != [0.0, 0.0];
         }
@@ -366,8 +414,9 @@ impl Controls {
         set(right[3] && !options, button::ONE);
         set(menus[RIGHT], button::PLUS);
         let [x, y] = sticks[RIGHT];
-        set(x < -DPAD, button::LEFT);
-        set(x > DPAD, button::RIGHT);
+        let turn = if self.turning && x.abs() > TURN_DEAD { (x - TURN_DEAD * x.signum()) / (1.0 - TURN_DEAD) } else { 0.0 };
+        set(!self.turning && x < -DPAD, button::LEFT);
+        set(!self.turning && x > DPAD, button::RIGHT);
         set(y > DPAD, button::UP);
         set(y < -DPAD, button::DOWN);
         // Left hand: the Nunchuk.
@@ -392,12 +441,23 @@ impl Controls {
             let valid = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
             if aim.location_flags.contains(valid) {
                 let p = aim.pose.position;
-                let forward = rotate(aim.pose.orientation, [0.0, 0.0, -1.0]);
-                remote.pointer = screen.hit([p.x, p.y, p.z], forward);
+                let (mut at, mut forward) = ([p.x, p.y, p.z], rotate(aim.pose.orientation, [0.0, 0.0, -1.0]));
+                // (Into the screen's own space: from where the head is, turned by it.)
+                let from = self.pointer_from;
+                at = [at[0] - from[0], at[1] - from[1], at[2] - from[2]];
+                if let Some(t) = self.pointer_turn {
+                    let back = xr::Quaternionf { x: -t[0], y: -t[1], z: -t[2], w: t[3] };
+                    (at, forward) = (rotate(back, at), rotate(back, forward));
+                }
+                remote.pointer = screen.hit(at, forward);
                 remote.lean = Some(lean_of(aim.pose.orientation));
             }
         }
         // Both grips held a while: put the view straight, once.
+        let aim = self.aim_spaces[RIGHT].locate(seat, time).ok().filter(|a| a.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID)).map(|a| {
+            let p = a.pose.position;
+            ([p.x, p.y, p.z], rotate(a.pose.orientation, [0.0, 0.0, -1.0]))
+        });
         let mut recenter = false;
         if l_held[1] && r_held[1] {
             let (since, done) = *self.grips_since.get_or_insert((time, false));
@@ -415,7 +475,13 @@ impl Controls {
             both_sticks: options || both_menus,
             ..Nav::default()
         });
-        Reading { remote: active.then_some(remote), recenter, nav, kind: self.kind, fast_forward }
+        let hands = [LEFT, RIGHT].map(|hand| {
+            let grip = self.grip_spaces[hand].locate(seat, time).ok()?;
+            let valid = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
+            let (p, o) = (grip.pose.position, grip.pose.orientation);
+            grip.location_flags.contains(valid).then_some(([p.x, p.y, p.z], [o.x, o.y, o.z, o.w]))
+        });
+        Reading { remote: active.then_some(remote), recenter, nav, kind: self.kind, fast_forward, turn, hands, aim }
     }
 
     /// Makes the right controller rumble (the remote's motor) or stops it.
@@ -430,6 +496,19 @@ impl Controls {
         }
         self.rumbling = on;
     }
+}
+
+/// Whether a pull that was `held` or not still is, now at `value`: past the first of `past` it is,
+/// below the second it is let go.
+fn held_at(held: bool, value: f32, past: (f32, f32)) -> bool {
+    value > if held { past.1 } else { past.0 }
+}
+
+/// A controller's inputs with the grip read by its value, for a runtime that does not give how
+/// hard it is squeezed.
+fn without_force(list: &Suggested) -> Suggested {
+    let value = |input: Option<&'static str>| if input == Some(SQUEEZE_FORCE) { Some(SQUEEZE_VALUE) } else { input };
+    list.iter().map(|&(action, left, right)| (action, value(left), value(right))).collect()
 }
 
 fn clamp_unit(v: [f32; 2]) -> [f32; 2] {
@@ -579,6 +658,26 @@ mod tests {
         assert_eq!(at([false, true], 7000), ([false, false], false));
         assert_eq!(at([false, false], 8000), ([false, false], false));
         assert_eq!(at([false, false], 8100), ([false, false], false));
+    }
+
+    #[test]
+    fn an_index_controller_just_held_presses_no_grip() {
+        // Its grip is read by how hard it is squeezed, on both hands, and no other controller's is
+        // (they do not have that input: one that is not there costs a controller all of its own).
+        for (profile, list) in &profiles() {
+            let grips = list.iter().find(|&&(action, ..)| action == A::Squeeze).map(|&(_, left, right)| (left, right));
+            let by_force = grips == Some((Some(SQUEEZE_FORCE), Some(SQUEEZE_FORCE)));
+            assert_eq!(by_force, profile.contains("valve/index"), "{profile}: {grips:?}");
+            let plain = without_force(list);
+            assert!(!plain.iter().any(|&(_, left, right)| [left, right].contains(&Some(SQUEEZE_FORCE))), "{profile}");
+            assert_eq!(plain.len(), list.len());
+        }
+        // A squeeze, and one that eases a little without letting go.
+        let mut held = false;
+        for (value, expected) in [(0.0, false), (0.1, false), (0.25, false), (0.35, true), (0.2, true), (0.1, false), (0.25, false), (1.0, true), (0.0, false)] {
+            held = held_at(held, value, SQUEEZE);
+            assert_eq!(held, expected, "at {value}");
+        }
     }
 
     #[test]

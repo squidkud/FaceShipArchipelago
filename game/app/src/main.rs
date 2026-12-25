@@ -1,5 +1,6 @@
 //! The game executable: loads the game's code and boot state into guest memory, installs the
 //! console layer, and runs the recompiled entry point.
+#![deny(unsafe_op_in_unsafe_fn)]
 
 #[macro_use(eprintln)]
 extern crate sb4_runtime;
@@ -9,12 +10,21 @@ mod archipelago;
 mod debug_ship;
 mod fileselect;
 mod forms;
+#[cfg(target_os = "android")]
+mod android;
+mod ctl;
 mod hooks;
+mod full_dive;
+mod menus;
 mod messages;
 mod outfit;
+mod presence;
 mod remote;
 mod removed;
+mod second_player;
+mod shadow_swap;
 mod text;
+mod vr_pointer;
 mod warp;
 mod widescreen;
 
@@ -31,14 +41,18 @@ use std::time::{Duration, Instant};
 /// Guest calls nest as host calls, so the guest's first thread gets a deep host stack.
 const MAIN_THREAD_STACK: usize = 256 << 20;
 
-/// Guest OS routines the runtime calls into, for SB4E01.
-const GUEST_OS: GuestOs = GuestOs { dispatch_interrupt: 0x805b_9ea0, decrementer_callback: 0x805b_4670 };
+/// Guest OS routines the runtime calls into.
+const GUEST_OS: GuestOs = GuestOs { dispatch_interrupt: sb4_code::at(0x805b_9ea0), decrementer_callback: sb4_code::at(0x805b_4670) };
 
 struct Options {
     /// `--disc`: the folder holding the game's `sys` and `files` (found when not given).
     disc: Option<PathBuf>,
     /// `--nand`: the console's internal storage (found when not given).
     nand: Option<PathBuf>,
+    /// `--mod`: mod folders turned on for this run, in place of the settings' own.
+    mods: Vec<PathBuf>,
+    /// `--no-mods`: no mods this run, whatever the settings turn on.
+    no_mods: bool,
     /// Stop after this many seconds and print where the guest is (for development).
     timeout: Option<u64>,
     verbosity: u32,
@@ -69,12 +83,15 @@ struct Options {
     presses: Vec<(When, u32)>,
     /// Development aid: buttons held for a number of frames from a frame on.
     holds: Vec<Hold>,
-    /// Development aid: the galaxy (and scenario) to go to from the Starship, and from which frame.
+    /// Development aid: the galaxy (and scenario) to go to from Starship Mario, and from which frame.
     stage: Option<(String, u32, u64)>,
     /// Development aid: put Mario here (the level's own coordinates) when this frame is shown.
     places: Vec<(u64, [f32; 3])>,
     /// Development aid: print where Mario is in these frames.
     trace_mario: Option<std::ops::RangeInclusive<u64>>,
+    /// Development aid: print what the game's memory holds at the addresses the hooks use when
+    /// these frames are shown.
+    peeks: Vec<u64>,
     /// Development aid: where the remote points (picture coordinates) from a frame on.
     points: Vec<(u64, [f32; 2])>,
     /// Development aid: where the Nunchuk stick is held from a frame on.
@@ -124,6 +141,7 @@ impl Options {
         self.scripted()
             || self.stage.is_some()
             || !self.places.is_empty()
+            || !self.peeks.is_empty()
             || self.trace_mario.is_some()
             || self.trace_gx.is_some()
             || self.trace_panes.is_some()
@@ -146,10 +164,21 @@ enum When {
     Frame(u64),
 }
 
+/// The program's arguments, without its own name. (On Android they are the app's to
+/// [`android::SDL_main`], not the process's.)
+fn arguments() -> Vec<String> {
+    #[cfg(target_os = "android")]
+    return android::arguments();
+    #[cfg(not(target_os = "android"))]
+    std::env::args().skip(1).collect()
+}
+
 fn parse_options() -> Result<Options, String> {
     let mut options = Options {
         disc: None,
         nand: None,
+        mods: Vec::new(),
+        no_mods: false,
         timeout: None,
         verbosity: 1,
         headless: false,
@@ -170,6 +199,7 @@ fn parse_options() -> Result<Options, String> {
             reflex: sb4_settings::Reflex::Off,
             upscaler: sb4_settings::Upscaler::Off,
             upscale_quality: sb4_settings::UpscaleQuality::Quality,
+            upscale_scale: 2.0 / 3.0,
             frame_generation: sb4_settings::FrameGeneration::Off,
             kits: None,
             // HDR, 10-bit colour and their settings are the display settings': the window
@@ -186,6 +216,7 @@ fn parse_options() -> Result<Options, String> {
             frame_cap_custom: 144,
             dump: None,
             hd_pack: None,
+            materials: None,
             texture_pack: None,
             frame_log: None,
             covers_monitor: false,
@@ -201,6 +232,7 @@ fn parse_options() -> Result<Options, String> {
         holds: Vec::new(),
         stage: None,
         places: Vec::new(),
+        peeks: Vec::new(),
         trace_mario: None,
         points: Vec::new(),
         sticks: Vec::new(),
@@ -214,18 +246,24 @@ fn parse_options() -> Result<Options, String> {
         overlay: None,
         from_launcher: None,
     };
-    let (mut dump_every, mut dump_from, mut dump_to, mut dump_blend) = (60, 0, None, None);
-    let mut args = std::env::args().skip(1);
+    let (mut dump_every, mut dump_from, mut dump_to, mut dump_blend, mut dump_between) = (60, 0, None, None, 0u32);
+    let mut args = arguments().into_iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--disc" => options.disc = Some(PathBuf::from(value()?)),
             "--nand" => options.nand = Some(PathBuf::from(value()?)),
+            "--mod" => options.mods.push(PathBuf::from(value()?)),
+            "--no-mods" => options.no_mods = true,
             "--timeout" => options.timeout = Some(value()?.parse().map_err(|_| "--timeout takes seconds".to_string())?),
             "--settings" => options.settings = Some(PathBuf::from(value()?)),
             "--press" => options.presses.push(parse_press(&value()?)?),
             "--hold" => options.holds.push(parse_hold(&value()?)?),
             "--place" => options.places.push(parse_place(&value()?)?),
+            "--peek" => {
+                let text = value()?;
+                options.peeks.push(text.strip_prefix(['f', 'F']).and_then(|f| f.parse().ok()).ok_or(format!("--peek takes f<frame>, not {text}"))?)
+            }
             "--trace-mario" => options.trace_mario = Some(parse_frames(&value()?).map_err(|e| format!("--trace-mario {e}"))?),
             "--stage" => options.stage = Some(parse_stage(&value()?)?),
             "--point" => options.points.push(parse_point(&value()?)?),
@@ -249,7 +287,7 @@ fn parse_options() -> Result<Options, String> {
             }
             "--vsync" => options.render.vsync = sb4_settings::Vsync::On,
             "--dump-frames" => {
-                options.render.dump = Some(sb4_render::Dump { dir: PathBuf::from(value()?), every: 0, from: 0, to: None, blend: None })
+                options.render.dump = Some(sb4_render::Dump { dir: PathBuf::from(value()?), every: 0, from: 0, to: None, blend: None, steps: Vec::new() })
             }
             "--dump-every" => dump_every = value()?.parse().map_err(|_| "--dump-every takes a frame count".to_string())?,
             "--dump-from" => dump_from = value()?.parse().map_err(|_| "--dump-from takes a frame number".to_string())?,
@@ -258,6 +296,10 @@ fn parse_options() -> Result<Options, String> {
                 let text = value()?;
                 let t = text.parse::<f32>().ok().filter(|t| (0.0..=1.0).contains(t));
                 dump_blend = Some(t.ok_or(format!("--dump-blend takes a share from 0 to 1, not {text}"))?);
+            }
+            "--dump-between" => {
+                let text = value()?;
+                dump_between = text.parse().ok().filter(|n| (1..=15).contains(n)).ok_or(format!("--dump-between takes a number of pictures from 1 to 15, not {text}"))?;
             }
             "--vk-validation" => options.vk_validation = true,
             "--frame-log" => options.render.frame_log = Some(PathBuf::from(value()?)),
@@ -292,13 +334,20 @@ fn parse_options() -> Result<Options, String> {
         dump.from = dump_from;
         dump.to = dump_to;
         dump.blend = dump_blend;
-    } else if dump_blend.is_some() || dump_to.is_some() {
-        return Err("--dump-blend and --dump-to go with --dump-frames".into());
+        // The pictures between two game frames are drawn at even shares of the way to the next, the
+        // last of them being that frame: written out one after the other, as they are shown.
+        if dump_between > 0 {
+            let of = dump_between + 1;
+            dump.blend = Some(1.0 / of as f32);
+            dump.steps = (2..=of).map(|k| k as f32 / of as f32).collect();
+        }
+    } else if dump_blend.is_some() || dump_to.is_some() || dump_between > 0 {
+        return Err("--dump-blend, --dump-between and --dump-to go with --dump-frames".into());
     }
     // Without a window no frame is shown, so these would silently do nothing.
     if options.headless {
-        if options.trace_gx.is_some() || options.trace_panes.is_some() || options.render.dump.is_some() || options.trace_mario.is_some() || !options.places.is_empty() {
-            return Err("--trace-gx, --trace-panes, --trace-mario, --place and --dump-frames need the window: leave out --headless".into());
+        if options.trace_gx.is_some() || options.trace_panes.is_some() || options.render.dump.is_some() || options.trace_mario.is_some() || !options.places.is_empty() || !options.peeks.is_empty() {
+            return Err("--trace-gx, --trace-panes, --trace-mario, --place, --peek and --dump-frames need the window: leave out --headless".into());
         }
         if options.presses.iter().any(|(when, _)| matches!(when, When::Frame(_))) {
             return Err("presses at a frame (<button>@f<frame>) need the window: leave out --headless".into());
@@ -481,8 +530,35 @@ fn tap(bits: u32) {
     sb4_input::tap(bits & !SPIN);
 }
 
+/// The buttons held by every hold of a player, with `bits` taken up (`on`) or let go: a hold
+/// that ends does not let go of a button another one still holds (a `--hold`, or one of the
+/// game's control channel).
+/// (What is held is handed on with the counts still locked, so that two holds changing at once
+/// hand it on in the order they counted.)
+fn count_held(counts: &Mutex<[u32; 32]>, bits: u32, on: bool, apply: fn(u32)) -> u32 {
+    let mut counts = counts.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, count) in counts.iter_mut().enumerate().filter(|(bit, _)| bits >> bit & 1 != 0) {
+        *count = if on { *count + 1 } else { count.saturating_sub(1) };
+    }
+    let held = counts.iter().enumerate().fold(0u32, |held, (bit, &count)| if count > 0 { held | 1 << bit } else { held });
+    apply(held);
+    held
+}
+
+/// A hold of the first player's buttons begins (`on`) or ends; what is held then.
+fn hold_first(bits: u32, on: bool) -> u32 {
+    static COUNTS: Mutex<[u32; 32]> = Mutex::new([0; 32]);
+    count_held(&COUNTS, bits, on, sb4_input::hold)
+}
+
+/// A hold of the second player's buttons begins (`on`) or ends; what is held then.
+fn hold_second(bits: u32, on: bool) -> u32 {
+    static COUNTS: Mutex<[u32; 32]> = Mutex::new([0; 32]);
+    count_held(&COUNTS, bits, on, sb4_input::hold_second)
+}
+
 /// Holds the scripted buttons from their frame for their number of frames.
-fn script_holds(holds: &[Hold], shown: Arc<AtomicU64>, what: &'static str, apply: fn(u32)) {
+fn script_holds(holds: &[Hold], shown: Arc<AtomicU64>, what: &'static str, change: fn(u32, bool) -> u32) {
     if holds.is_empty() {
         return;
     }
@@ -490,17 +566,11 @@ fn script_holds(holds: &[Hold], shown: Arc<AtomicU64>, what: &'static str, apply
     let mut changes: Vec<(u64, u32, bool)> = holds.iter().flat_map(|h| [(h.at, h.bits, true), (h.at.saturating_add(h.frames), h.bits, false)]).collect();
     changes.sort_by_key(|&(frame, _, on)| (frame, on));
     std::thread::spawn(move || {
-        // How many holds have each button down, so that a hold ending does not let go of a button another one still holds.
-        let mut counts = [0u32; 32];
         for (frame, bits, on) in changes {
             while shown.load(Ordering::Relaxed) < frame {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            for (_, count) in counts.iter_mut().enumerate().filter(|(bit, _)| bits >> bit & 1 != 0) {
-                *count = if on { *count + 1 } else { count.saturating_sub(1) };
-            }
-            let held = counts.iter().enumerate().fold(0u32, |held, (bit, &count)| if count > 0 { held | 1 << bit } else { held });
-            apply(held);
+            let held = change(bits, on);
             eprintln!("[input] scripted {what} of {held:#x} from frame {frame}");
         }
     });
@@ -701,7 +771,10 @@ static SOUND: OnceLock<Arc<Sound>> = OnceLock::new();
 /// mono samples at `rate`, each times `gain`. The dump file takes the first player's as they are.
 fn speaker_push(chan: u32, samples: &[i16], rate: u32, gain: f32) {
     let Some(sound) = SOUND.get() else { return };
-    if let Some(output) = &*sound.output.lock().unwrap() {
+    // From the controller in the player's hands, where it can play them; else from the PC's
+    // speakers.
+    let in_hand = !sound.silent && sb4_input::pad_speaker::push(chan, samples, rate, gain);
+    if !in_hand && let Some(output) = &*sound.output.lock().unwrap() {
         output.push_speaker(chan as usize, samples, rate, gain);
     }
     if chan != 0 {
@@ -728,11 +801,15 @@ fn speaker_push(chan: u32, samples: &[i16], rate: u32, gain: f32) {
 
 /// How many of the samples of the remote on channel `chan` are queued on the host, not yet played.
 fn speaker_backlog(chan: u32) -> usize {
+    if let Some(queued) = sb4_input::pad_speaker::backlog(chan) {
+        return queued;
+    }
     SOUND.get().and_then(|sound| sound.output.lock().unwrap().as_ref().map(|output| output.speaker_backlog(chan as usize))).unwrap_or(0)
 }
 
 /// Stops the sound of the remote on channel `chan` (its speaker was switched off or muted).
 fn speaker_clear(chan: u32) {
+    sb4_input::pad_speaker::clear(chan);
     if let Some(sound) = SOUND.get()
         && let Some(output) = &*sound.output.lock().unwrap()
     {
@@ -774,8 +851,21 @@ impl Sound {
 
     /// Fades the game's own sound out or back in, on the output open now and on any opened
     /// later.
+    /// Tells a gamepad whose grips play the remote's sounds how loud: as the PC's speakers would
+    /// (`Output::push_speaker`), at the effects volume times the volume, and not at all while the
+    /// game is hushed or fast-forwarded.
+    fn tell_grips(&self) {
+        let quiet = self.hushed.load(Ordering::Relaxed) || self.speed.load(Ordering::Relaxed) > 1;
+        let level = {
+            let wanted = self.wanted.lock().unwrap();
+            wanted.volume * wanted.effects
+        };
+        sb4_input::pad_speaker::set_volume(if quiet { 0.0 } else { level });
+    }
+
     fn hush(&self, hushed: bool) {
         self.hushed.store(hushed, Ordering::Relaxed);
+        self.tell_grips();
         if let Some(output) = &*self.output.lock().unwrap() {
             output.hush(hushed);
         }
@@ -785,6 +875,7 @@ impl Sound {
     /// of its sound (the one open now, and any opened later).
     fn set_speed(&self, speed: u32) {
         self.speed.store(speed, Ordering::Relaxed);
+        self.tell_grips();
         if let Some(output) = &*self.output.lock().unwrap() {
             output.set_speed(speed);
         }
@@ -804,6 +895,7 @@ impl Sound {
         if self.silent {
             return;
         }
+        self.tell_grips();
         if let Some(output) = &*self.output.lock().unwrap() {
             output.set_volume(audio.master_volume);
             output.set_effects_volume(audio.effects_volume);
@@ -908,7 +1000,7 @@ fn load_texture_pack(graphics: &sb4_settings::GraphicsSettings) {
     };
     let read = move || {
         let pack = folder.map(|folder| {
-            let pack = sb4_hd::community::Pack::scan(&folder);
+            let pack = sb4_hd::community::Pack::scan_for(&folder, Some(sb4_code::GAME_ID));
             eprintln!("Texture pack: {} textures in {} (read while the game runs)", pack.len(), folder.display());
             sb4_render::texture_pack_counted(&folder, pack.len());
             pack
@@ -986,8 +1078,39 @@ fn announce_leaving(launcher: u32) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn announce_leaving(_launcher: u32) {}
+
+/// Linux: the same, through the pipe the launcher gave this game (see [`take_launcher_pipe`]).
+#[cfg(not(any(windows, target_os = "macos")))]
+fn announce_leaving(_launcher: u32) {
+    let fd = LAUNCHER_PIPE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // SAFETY: one byte is written from the one there, to a pipe of this program's own. (Rust's
+        // programs ignore the signal of a pipe that nobody reads: the call just fails.)
+        unsafe { libc::write(fd, b"r".as_ptr().cast(), 1) };
+    }
+}
+
+/// Linux: the writing end of the launcher's pipe, or -1.
+#[cfg(not(any(windows, target_os = "macos")))]
+static LAUNCHER_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Linux: takes the pipe the launcher gave this game, if it did (see
+/// [`sb4_settings::LAUNCHER_PIPE`]). It stays this program's own: one started from here that held
+/// it too would keep the launcher from seeing this one end.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn take_launcher_pipe() {
+    let Some(fd) = std::env::var(sb4_settings::LAUNCHER_PIPE).ok().and_then(|fd| fd.parse::<libc::c_int>().ok()).filter(|&fd| fd > 2) else { return };
+    // SAFETY: the calls only ask about the descriptor, and mark it; the structure is plain data.
+    unsafe {
+        let mut kind: libc::stat = std::mem::zeroed();
+        let pipe = libc::fstat(fd, &mut kind) == 0 && kind.st_mode & libc::S_IFMT == libc::S_IFIFO;
+        if pipe && libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0 {
+            LAUNCHER_PIPE.store(fd, Ordering::Relaxed);
+        }
+    }
+}
 
 impl sb4_render::MenuHost for MenuHost {
     fn apply(&self, before: &sb4_settings::Settings, after: &sb4_settings::Settings) {
@@ -995,12 +1118,16 @@ impl sb4_render::MenuHost for MenuHost {
             widescreen::set_hud_at_edges(after.display.hud == sb4_settings::HudPlacement::Edges);
         }
         widescreen::set_path_tracing(after.graphics.path_tracing);
+        shadow_swap::set_on(after.graphics.path_tracing && after.graphics.path_tracing_jump_shadow);
         let sound = |s: &sb4_settings::Settings| (s.audio.master_volume, s.audio.effects_volume, s.audio.output_device.clone());
         if sound(after) != sound(before) {
             self.sound.apply(&after.audio);
         }
         if after.play.text_speed != before.play.text_speed {
             text::set_speed(after.play.text_speed);
+        }
+        if after.play.discord_status != before.play.discord_status {
+            presence::set_enabled(after.play.discord_status);
         }
         // The game's own mix of its music and its effects.
         let mix = |s: &sb4_settings::Settings| (s.audio.music_volume, s.audio.effects_volume);
@@ -1023,7 +1150,7 @@ impl sb4_render::MenuHost for MenuHost {
         // Dumping started or stopped: at once. Started, every texture in use is decoded again
         // at the next frame, so the ones on screen are written too.
         if after.graphics.dump_textures != before.graphics.dump_textures {
-            let dump = after.graphics.dump_textures.then(|| match sb4_hd::dump::Dumper::start(&self.dump_folder) {
+            let dump = after.graphics.dump_textures.then(|| match sb4_hd::dump::Dumper::start_in_version_folder(&self.dump_folder) {
                 Ok(dump) => {
                     eprintln!("Dumping textures to {} ({} files there already)", self.dump_folder.display(), dump.known());
                     Some(dump)
@@ -1066,7 +1193,13 @@ impl sb4_render::MenuHost for MenuHost {
     }
 
     fn before_exit(&self) {
+        // The Discord status is cleared first: it takes a moment, and nothing is waited for longer than that.
+        presence::stop();
         sb4_hw::finish_saving();
+    }
+
+    fn before_background(&self, draw: &mut dyn FnMut()) {
+        sb4_hw::finish_saving_while(draw);
     }
 
     fn hush(&self, hushed: bool) {
@@ -1078,6 +1211,10 @@ impl sb4_render::MenuHost for MenuHost {
     }
 
     fn restart(&self) -> i32 {
+        // On Android the app starts the game: this process is Android's own program.
+        if cfg!(target_os = "android") {
+            return sb4_settings::RESTART_EXIT_CODE;
+        }
         if let Some(launcher) = self.from_launcher.filter(|&launcher| process_runs(launcher)) {
             eprintln!("restarting: the launcher starts the game again");
             // Everything is on disk (`before_exit` came before): the launcher need not wait for
@@ -1088,7 +1225,8 @@ impl sb4_render::MenuHost for MenuHost {
         }
         // Started on its own, or the launcher has been closed since: the same program with
         // the same options, once more.
-        let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn());
+        // (The launcher's pipe, if there was one, ends with this process.)
+        let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).env_remove(sb4_settings::LAUNCHER_PIPE).spawn());
         match started {
             Ok(_) => {
                 eprintln!("restarting: the game was started again");
@@ -1156,6 +1294,7 @@ fn start_sound(options: &Options, audio: &sb4_settings::AudioSettings) -> Result
         speed: std::sync::atomic::AtomicU32::new(1),
     });
     let _ = SOUND.set(sound.clone());
+    sound.tell_grips();
     if !silent && sound.output.lock().unwrap().is_none() {
         sound.wait_for_device();
     }
@@ -1195,11 +1334,20 @@ fn start_sound(options: &Options, audio: &sb4_settings::AudioSettings) -> Result
 /// The program's version as a crash report gives it: the package's, and the commit it was
 /// built from when the build knew one.
 fn version() -> String {
-    match option_env!("SB4_COMMIT") {
+    let program = match option_env!("SB4_COMMIT") {
         Some(commit) => format!("{} (commit {commit})", env!("CARGO_PKG_VERSION")),
         None => env!("CARGO_PKG_VERSION").to_string(),
+    };
+    // Which game it is built from: the guest state's addresses are that version's own, and each
+    // version has its own places for things.
+    match sb4_settings::Region::from_game_id(sb4_code::GAME_ID) {
+        Some(region) => format!("{program}, game {} ({})", sb4_code::GAME_ID, region.name()),
+        None => format!("{program}, game {}", sb4_code::GAME_ID),
     }
 }
+
+/// Says in the program's file which version of the game it holds, for the launcher to read.
+static BUILT_FOR: [u8; sb4_settings::built::MARK_LEN] = sb4_settings::built::mark(sb4_code::GAME_ID);
 
 /// Ends the program over an error: its message, and a crash report of it.
 fn fail(message: String) -> ExitCode {
@@ -1231,9 +1379,11 @@ impl Late {
     /// The renderer is there: its sink takes the frames from now on.
     fn install(&self, sink: sb4_hw::gx::FrameSink) {
         *self.sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
-        self.ready.store(true, Ordering::Release);
+        // (Here and in `start_over`, each side writes one of the two marks and then reads the
+        // other's, which only this order keeps true on every processor.)
+        self.ready.store(true, Ordering::SeqCst);
         self.held_for_it.notify_all();
-        if self.holding.swap(false, Ordering::AcqRel) {
+        if self.holding.swap(false, Ordering::SeqCst) {
             sb4_hw::set_held(false);
         }
     }
@@ -1283,10 +1433,12 @@ impl Late {
         }
         sb4_render::boot_fast(false);
         if !self.ready.load(Ordering::Acquire) {
-            self.holding.store(true, Ordering::Release);
+            self.holding.store(true, Ordering::SeqCst);
             sb4_hw::set_held(true);
-            // (It may have come meanwhile, which nobody would let go of.)
-            if self.ready.load(Ordering::Acquire) && self.holding.swap(false, Ordering::AcqRel) {
+            // It may have come meanwhile, and let go before there was anything to let go of:
+            // whoever took the mark, the game is not left standing still.
+            if self.ready.load(Ordering::SeqCst) {
+                self.holding.store(false, Ordering::SeqCst);
                 sb4_hw::set_held(false);
             }
         }
@@ -1310,6 +1462,9 @@ struct Start {
     fast_start: bool,
     hd_pack_dir: Option<PathBuf>,
     hd_keys: Option<Arc<std::collections::HashSet<u64>>>,
+    /// The pack lists what each texture's surface is made of (see `sb4_hd::materials`): the
+    /// renderer is told each texture's key in the pack.
+    material_keys: bool,
     texture_pack: Mutex<Option<Arc<sb4_hd::community::Pack>>>,
     texture_dump: Mutex<Option<Arc<sb4_hd::dump::Dumper>>>,
     trace_gx: Option<std::ops::RangeInclusive<u64>>,
@@ -1337,6 +1492,7 @@ impl Start {
             if let Some(keys) = &self.hd_keys {
                 sb4_hw::set_hd_pack(Some(keys.clone()));
             }
+            sb4_hw::set_material_keys(self.material_keys);
             sb4_hw::set_community_pack(self.texture_pack.lock().unwrap_or_else(|e| e.into_inner()).take());
             sb4_hw::set_texture_dump(self.texture_dump.lock().unwrap_or_else(|e| e.into_inner()).take());
             // The frames go to the renderer once it is made, and meanwhile are kept in order.
@@ -1386,15 +1542,36 @@ impl Start {
 }
 
 fn main() -> ExitCode {
+    // The system's language, for the settings' Automatic, before the game's is chosen.
+    sb4_look::read_system_language();
+    // AMD Anti-Lag on Linux: Mesa before 26.3 has it as a Vulkan layer of its own, which is off
+    // unless this is set (from 26.3 the driver has it itself, and where there is no such layer
+    // this does nothing). Low latency can be turned on in the game's menu, so the layer is there
+    // from the start; it does nothing until the game calls it. A value the player set is kept,
+    // and `DISABLE_LAYER_MESA_ANTI_LAG=1` still keeps the layer out.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("ENABLE_LAYER_MESA_ANTI_LAG").is_none() {
+        // SAFETY: the first thing the program does, before any thread is started.
+        unsafe { std::env::set_var("ENABLE_LAYER_MESA_ANTI_LAG", "1") };
+    }
     let options = match parse_options() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("error: {e}\nusage: sb4-game [--settings <file>] [--press <button>@<s>|<button>@f<frame> (button: A B 1 2 + - UP DOWN LEFT RIGHT Z C SPIN)]... [--point <x>,<y>@f<frame>]... [--stick <x>,<y>@f<frame>]... [--hold <button>:<frames>@f<frame>]... [--point2 <x>,<y>@f<frame>]... [--hold2 <button>:<frames>@f<frame>]... [--leave2 f<frame>] [--stage <galaxy>[:<scenario>][@f<main loop frame>]] [--place <x>,<y>,<z>@f<frame>]... [--trace-mario <frame>[-<last>]] [--disc <folder with sys and files>] [--nand <dir>] [--timeout <s>] [--headless] [--mute] [--sound] [--dump-audio <file.wav>] [--scale <0.25-8>] [--vsync] [--dump-frames <dir> [--dump-every <n>] [--dump-from <frame>] [--dump-to <frame>] [--dump-blend <0-1>]] [--replay <folder|file.dff>] [--vk-validation] [--background] [--frame-log <file.csv>] [--trace-gx <frame>[-<last>]] [--trace-panes <frame>[-<last>]] [--aspect <w:h>] [--window <w>x<h>] [--overlay <off|fps|dev>] [--from-launcher <launcher's process id>] [-v|-vv|-q]");
+            eprintln!("error: {e}\nusage: sb4-game [--settings <file>] [--press <button>@<s>|<button>@f<frame> (button: A B 1 2 + - UP DOWN LEFT RIGHT Z C SPIN)]... [--point <x>,<y>@f<frame>]... [--stick <x>,<y>@f<frame>]... [--hold <button>:<frames>@f<frame>]... [--point2 <x>,<y>@f<frame>]... [--hold2 <button>:<frames>@f<frame>]... [--leave2 f<frame>] [--stage <galaxy>[:<scenario>][@f<main loop frame>]] [--place <x>,<y>,<z>@f<frame>]... [--peek f<frame>]... [--trace-mario <frame>[-<last>]] [--disc <folder with sys and files>] [--nand <dir>] [--mod <folder>]... [--no-mods] [--timeout <s>] [--headless] [--mute] [--sound] [--dump-audio <file.wav>] [--scale <0.25-8>] [--vsync] [--dump-frames <dir> [--dump-every <n>] [--dump-from <frame>] [--dump-to <frame>] [--dump-blend <0-1>] [--dump-between <n>]] [--replay <folder|file.dff>] [--vk-validation] [--background] [--frame-log <file.csv>] [--trace-gx <frame>[-<last>]] [--trace-panes <frame>[-<last>]] [--aspect <w:h>] [--window <w>x<h>] [--overlay <off|fps|dev>] [--from-launcher <launcher's process id>] [-v|-vv|-q]");
             return ExitCode::FAILURE;
         }
     };
     sb4_hw::diag::VERBOSITY.store(options.verbosity, std::sync::atomic::Ordering::Relaxed);
     sb4_hw::diag::milestone("arguments read");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        take_launcher_pipe();
+        // SDL's gamepads would take Ctrl+C and the system's request to end for themselves, and
+        // hand them to a window, which a headless run has not: there they end the program.
+        if options.headless {
+            sb4_sdl::hint(c"SDL_NO_SIGNAL_HANDLERS", c"1");
+        }
+    }
 
     // Controls and the game folder come from the launcher's settings (its default file unless
     // one is named).
@@ -1412,6 +1589,9 @@ fn main() -> ExitCode {
     // and an error the program ends itself over (the game's files are not there, the renderer
     // cannot go on). The guest's memory is added to it once it exists.
     let settings_file = options.settings.clone().unwrap_or_else(sb4_settings::Settings::default_path);
+    if let Some(folder) = settings_file.parent() {
+        sb4_input::steam::keep_note_in(folder, true);
+    }
     sb4_hw::diag::milestone("settings read");
     sb4_hw::crash::install(
         sb4_hw::crash::Config {
@@ -1432,8 +1612,8 @@ fn main() -> ExitCode {
     let shown = Arc::new(AtomicU64::new(0));
     if options.scripted() {
         sb4_input::scripted_only();
-        script_holds(&options.holds, shown.clone(), "hold", sb4_input::hold);
-        script_holds(&options.holds2, shown.clone(), "hold by the second player", sb4_input::hold_second);
+        script_holds(&options.holds, shown.clone(), "hold", hold_first);
+        script_holds(&options.holds2, shown.clone(), "hold by the second player", hold_second);
         script_positions(&options.points2, shown.clone(), "second pointer", |at| sb4_input::point_second(Some(at)));
         if let Some(frame) = options.leave2 {
             // After the last thing the second player is told to do, or it would come back.
@@ -1459,6 +1639,9 @@ fn main() -> ExitCode {
     if let Some(frames) = options.trace_mario.clone() {
         warp::trace_mario(frames);
     }
+    for &frame in &options.peeks {
+        warp::peek(frame);
+    }
     warp::follow(shown.clone());
     if let Some(frames) = options.trace_panes.clone() {
         let shown = shown.clone();
@@ -1477,12 +1660,6 @@ fn main() -> ExitCode {
         Ok(dir) => dir,
         Err(e) => return fail(e),
     };
-    if let Some((stage, scenario, _)) = &options.stage {
-        if let Err(e) = warp::check_stage(&disc, stage, *scenario) {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
-        }
-    }
     let nand = find_nand(options.nand.clone());
     eprintln!("game files from {}, saves in {}", disc.display(), nand.display());
     let dol_path = disc.join("sys").join("main.dol");
@@ -1497,11 +1674,58 @@ fn main() -> ExitCode {
             sb4_code::ENTRY_POINT
         ));
     }
+    // The mods turned on, before the disc's file table is read: `--mod`, else the settings'
+    // (none with `--no-mods`).
+    let mods = if options.no_mods {
+        Vec::new()
+    } else if options.mods.is_empty() {
+        let dir = sb4_settings::Settings::mods_dir(&settings_file);
+        settings
+            .game
+            .mods
+            .iter()
+            .filter(|name| {
+                // A folder in the mods folder, not a path that leaves it.
+                let parts: Vec<_> = std::path::Path::new(name.as_str()).components().collect();
+                let one = matches!(parts.as_slice(), [std::path::Component::Normal(_)]) && !name.contains(['/', '\\']);
+                if !one {
+                    eprintln!("[mods] not applied: {name:?} is not the name of a folder in {}", dir.display());
+                }
+                one
+            })
+            .map(|name| dir.join(name))
+            .collect()
+    } else {
+        options.mods.clone()
+    };
+    sb4_hw::mods::set(mods);
     let (boot_bin, bi2_bin, fst_bin, ios) = match boot::read_boot_files(&disc) {
         Ok(files) => files,
         // (Why comes first: the launcher shows this line.)
         Err(e) => return fail(e.to_string()),
     };
+    // After the mods are applied: a mod may give a galaxy more scenarios.
+    if let Some((stage, scenario, _)) = &options.stage
+        && let Err(e) = warp::check_stage(&disc, stage, *scenario)
+    {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    // (Every version's program starts at the same address, so that does not tell them apart.)
+    let id = String::from_utf8_lossy(boot_bin.get(..6).unwrap_or_default()).into_owned();
+    std::hint::black_box(&BUILT_FOR); // (Or the linker would leave out what nothing reads.)
+    let Some(region) = sb4_settings::Region::from_game_id(sb4_code::GAME_ID) else {
+        return fail(format!("the recompiled code is of {}, a version of the game that is not known; run `sb4 recompile` again", sb4_code::GAME_ID));
+    };
+    if id != sb4_code::GAME_ID {
+        return fail(format!(
+            "these game files are {} and this program was built from {} ({}): build FaceShip again from these files (`sb4 build <folder>`), or choose the others in the launcher",
+            sb4_settings::Region::from_game_id(&id).map_or(id.clone(), |other| format!("{id} ({})", other.name())),
+            sb4_code::GAME_ID,
+            region.name()
+        ));
+    }
 
     sb4_hw::diag::milestone("game program and boot files read");
     let mem = Mem::new();
@@ -1512,8 +1736,24 @@ fn main() -> ExitCode {
     }
     let image = boot::BootImage { boot_bin: &boot_bin, bi2_bin: &bi2_bin, fst_bin: &fst_bin, ios_version: ios.unwrap_or(56) };
     boot::setup(mem, &image);
+    // What the mods write into memory before the game starts, as Riivolution does then.
+    let mod_memory = sb4_hw::mods::write_memory(mem, sb4_hw::mods::memory());
 
     install_functions(&sb4_code::FUNCTIONS);
+    // Code the mods changed or added runs from memory (only when a mod wrote any: without one,
+    // a call to code that was not recompiled ends the game as it always did).
+    if mod_memory > 0 {
+        let text = dol.sections.iter().filter(|s| s.kind == sb4_dol::SectionKind::Text).map(|s| (s.address, dol.section_bytes(s).to_vec())).collect();
+        let program = sb4_interp::Program { functions: &sb4_code::FUNCTIONS, code: &sb4_code::CODE, noreturn: &sb4_code::NORETURN, idle: &sb4_code::IDLE, text };
+        let changed = sb4_interp::install(mem, program);
+        let list: Vec<String> = changed.iter().take(40).map(|a| format!("{a:#010x}")).collect();
+        eprintln!(
+            "[mods] {} of the game's functions changed by the mods run from memory{}{}",
+            changed.len(),
+            if list.is_empty() { String::new() } else { format!(": {}", list.join(" ")) },
+            if changed.len() > list.len() { " …" } else { "" }
+        );
+    }
     // Where a crash ends the game: on the window's thread, as every other end.
     let _ = sb4_hw::EXIT.set(sb4_render::exit);
     // The save as it was is kept before the game replaces it, in the launcher's folder of
@@ -1521,9 +1761,10 @@ fn main() -> ExitCode {
     let paths = Paths {
         disc: disc.clone(),
         nand: nand.clone(),
-        save_backups: Some((settings_file.with_file_name("saves"), "GameData.bin".into())),
-        // The language chosen on the Game page: the game reads it once, as it starts.
-        language: Some(settings.play.language.console_code()),
+        save_backups: Some((region.backups_in(&settings_file.with_file_name("saves")), "GameData.bin".into())),
+        // The language chosen on the Game page, if this version has it: the game reads it once, as
+        // it starts.
+        language: Some(region.language(settings.play.language).console_code),
         // So is the console's sound setting, from the Audio page's speakers.
         surround: match settings.audio.speakers {
             sb4_settings::Speakers::Stereo => sb4_hw::Surround::Off,
@@ -1558,6 +1799,15 @@ fn main() -> ExitCode {
             sb4_render::exit(3);
         });
     }
+    // (Development aid: commands to the running game, `ctl.rs`. They go by its window's frames,
+    // so there are none without one.)
+    if let Some(path) = std::env::var_os("SB4_CTL") {
+        if options.headless {
+            eprintln!("ctl: SB4_CTL needs the window: no commands are read with --headless");
+        } else {
+            ctl::start(PathBuf::from(path), shown.clone(), disc.clone());
+        }
+    }
 
     // The picture's shape: `--aspect`, else the settings' choice; "auto" takes the window's.
     // (In a VR headset the game keeps its own 16:9: the window decides that once one is found.)
@@ -1568,9 +1818,21 @@ fn main() -> ExitCode {
 
     // The HD texture pack, when the settings want it and `sb4 build` has made it.
     let hd_pack = if options.headless || !settings.graphics.hd_textures { None } else { find_hd_pack() }.map(|(dir, keys)| (dir, Arc::new(keys)));
+    // What the pack says each texture's surface is made of, for the path tracer (`sb4-hd-pack
+    // maps`): read whether or not the pack's copies are shown, where the pack has the list.
+    let materials = if options.headless { None } else { hd_pack_dir().and_then(|dir| Some((dir.clone(), Arc::new(sb4_hd::materials::load(&dir)?)))) };
     match &hd_pack {
         Some((dir, keys)) => {
             eprintln!("HD texture pack: {} textures in {}", keys.len(), dir.display());
+            // One pack serves every version (a texture is found by what is in it), but the copies
+            // of a version's own textures are made from that version's files.
+            if let Some(manifest) = sb4_hd::read_manifest(dir).filter(|m| !m.is_made_for(region.game_id())) {
+                eprintln!(
+                    "HD texture pack: made for {} only: this version's own textures ({}: its own title pictures and signs, for one) keep the game's own until the launcher's HD texture pack row adds them (it makes them from these game files)",
+                    manifest.made_for().iter().map(|id| sb4_settings::Region::from_game_id(id).map_or(id.as_str(), |r| r.name())).collect::<Vec<_>>().join(", "),
+                    region.name()
+                );
+            }
             // The copies for painted mip levels (unless SB4_PAINTED_HD=0): said once when the
             // game and the pack are not of one mind about them.
             match (sb4_hd::painted_switch(), sb4_hd::has_painted_copies(dir)) {
@@ -1604,7 +1866,7 @@ fn main() -> ExitCode {
                 None
             }
             Some(folder) => {
-                let pack = sb4_hd::community::Pack::scan(folder);
+                let pack = sb4_hd::community::Pack::scan_for(folder, Some(region.game_id()));
                 let twice = if pack.duplicates > 0 { format!(" ({} more files have a name another file has, and are left out)", pack.duplicates) } else { String::new() };
                 eprintln!("Texture pack: {} textures in {}{twice}", pack.len(), folder.display());
                 texture_pack_files = Some(pack.len());
@@ -1617,8 +1879,8 @@ fn main() -> ExitCode {
     let texture_dump = if options.headless || !settings.graphics.dump_textures {
         None
     } else {
-        let folder = sb4_settings::Settings::texture_dump_dir(&options.settings.clone().unwrap_or_else(sb4_settings::Settings::default_path));
-        match sb4_hd::dump::Dumper::start(&folder) {
+        let folder = sb4_settings::Settings::texture_dump_dir_for(&options.settings.clone().unwrap_or_else(sb4_settings::Settings::default_path), region.game_id());
+        match sb4_hd::dump::Dumper::start_in_version_folder(&folder) {
             Ok(dump) => {
                 eprintln!("Dumping textures to {} ({} files there already)", folder.display(), dump.known());
                 Some(dump)
@@ -1633,6 +1895,9 @@ fn main() -> ExitCode {
     sb4_hw::diag::milestone("texture packs read");
     // What starting the game takes, once the window's shape is known (see `Start`).
     let hud_at_edges = settings.display.hud == sb4_settings::HudPlacement::Edges;
+    if options.replay.is_none() && !options.headless {
+        presence::start(disc.join("files"), region.language(settings.play.language), settings.play.discord_status);
+    }
     let start = Arc::new(Start {
         mem,
         entry: dol.entry,
@@ -1643,6 +1908,7 @@ fn main() -> ExitCode {
         fast_start: !options.frames_matter() && std::env::var_os("SB4_FAST").is_none() && !options.hdr_calibration,
         hd_pack_dir: hd_pack.as_ref().map(|(dir, _)| dir.clone()),
         hd_keys: hd_pack.as_ref().map(|(_, keys)| keys.clone()),
+        material_keys: materials.is_some(),
         texture_pack: Mutex::new(texture_pack.clone()),
         texture_dump: Mutex::new(texture_dump),
         trace_gx: options.trace_gx.clone(),
@@ -1662,8 +1928,9 @@ fn main() -> ExitCode {
         None
     } else {
         widescreen::set_path_tracing(settings.graphics.path_tracing);
+        shadow_swap::set_on(settings.graphics.path_tracing && settings.graphics.path_tracing_jump_shadow);
         let render_options = sb4_render::Options {
-            title: "Starship".into(),
+            title: "FaceShip".into(),
             settings: sb4_render::Settings {
                 aspect: fixed_aspect.unwrap_or(widescreen::NATIVE_ASPECT),
                 scale: options.scale.unwrap_or(settings.graphics.internal().0),
@@ -1676,6 +1943,7 @@ fn main() -> ExitCode {
                 reflex: settings.graphics.reflex,
                 upscaler: settings.graphics.upscaler,
                 upscale_quality: settings.graphics.upscale_quality,
+                upscale_scale: settings.graphics.upscale_scale,
                 frame_generation: settings.graphics.frame_generation,
                 kits: kits_dir(),
                 anisotropy: settings.graphics.anisotropy,
@@ -1685,6 +1953,7 @@ fn main() -> ExitCode {
                 frame_cap: settings.graphics.framerate_cap,
                 frame_cap_custom: settings.graphics.framerate_custom,
                 hd_pack: hd_pack.as_ref().map(|(dir, _)| dir.clone()),
+                materials: materials.clone(),
                 texture_pack: texture_pack.clone(),
                 // Next to the settings file, wherever it is.
                 cache_dir: Some(match &options.settings {
@@ -1716,7 +1985,7 @@ fn main() -> ExitCode {
             menu_host: Some(sb4_render::MenuHostRef(Arc::new(MenuHost {
                 sound,
                 from_launcher: options.from_launcher,
-                dump_folder: sb4_settings::Settings::texture_dump_dir(&options.settings.clone().unwrap_or_else(sb4_settings::Settings::default_path)),
+                dump_folder: sb4_settings::Settings::texture_dump_dir_for(&options.settings.clone().unwrap_or_else(sb4_settings::Settings::default_path), region.game_id()),
                 hd_keys: hd_pack.as_ref().map(|(_, keys)| keys.clone()),
             }))),
             hdr_calibration: options.hdr_calibration,
@@ -1776,6 +2045,12 @@ mod tests {
             pending: AtomicUsize::new(0),
             holding: AtomicBool::new(false),
         })
+    }
+
+    #[test]
+    fn a_crash_report_names_the_game_it_was_built_from() {
+        let text = version();
+        assert!(text.starts_with(env!("CARGO_PKG_VERSION")) && text.contains(sb4_code::GAME_ID), "{text}");
     }
 
     #[test]

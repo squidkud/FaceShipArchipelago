@@ -2,7 +2,7 @@
 //! the real drawing code run with a look loaded from a game-shaped folder of test patterns, and
 //! checks what the clicks and keys did to the settings.
 
-use crate::app::{draw_frame, interface_scale};
+use crate::app::{Motion, draw_frame, interface_scale, move_on};
 use crate::assets::{ThemeOverrides, load};
 use crate::audio::Audio;
 use crate::capture::Pads;
@@ -11,13 +11,17 @@ use crate::jukebox::Track;
 use crate::state::{CaptureKind, Focus, PathTarget, Screen, State, Tab};
 use crate::ui::theme::{Face, Theme};
 use crate::ui::{Cx, NavInput};
-use eframe::egui::{self, Event, Id, Key, PointerButton, Pos2, Rect, pos2, vec2};
+use egui::{self, Event, Id, Key, PointerButton, Pos2, Rect, pos2, vec2};
 use sb4_settings::{
     Action, AspectRatio, FramerateCap, HudPlacement, InputBind, PointerSource, Settings,
     WindowMode,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
+
+mod mods;
+mod phone;
+mod versions;
 
 /// Tall enough that every page fits without scrolling, so every control can be clicked.
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 3000.0));
@@ -32,6 +36,8 @@ struct Harness {
     audio: Audio,
     pads: Pads,
     time: f64,
+    /// The clock what only moves goes by, as the window keeps it.
+    motion: Motion,
     last_hovered: Option<Id>,
     /// The game-shaped folder the look was loaded from; also a valid "extracted game".
     game: PathBuf,
@@ -72,12 +78,16 @@ impl Harness {
             audio: Audio::new("", true),
             pads: Pads::new(),
             time: 1.0,
+            motion: Motion::default(),
             last_hovered: None,
             game,
         };
-        // Start from known settings whatever monitors this machine has.
-        harness.state.settings = Settings::default();
-        harness.state.saved = Settings::default();
+        // Start from known settings whatever monitors this machine has, in English whatever
+        // language it is set to (Automatic would follow it).
+        let mut known = Settings::default();
+        known.play.language = sb4_settings::Language::English;
+        harness.state.settings = known.clone();
+        harness.state.saved = known;
         harness.frame(vec![]);
         harness.frame(vec![]);
         harness
@@ -86,6 +96,16 @@ impl Harness {
     /// Runs one frame of the interface with the given input events and returns how many shapes
     /// it drew.
     fn frame_at(&mut self, screen: Rect, events: Vec<Event>) -> usize {
+        self.run_at(screen, events).shapes.len()
+    }
+
+    /// Runs one frame with no input and says everything it drew, where and how.
+    fn drawn(&mut self) -> String {
+        format!("{:?}", self.run_at(SCREEN, vec![]).shapes)
+    }
+
+    /// Runs one frame of the interface with the given input events.
+    fn run_at(&mut self, screen: Rect, events: Vec<Event>) -> egui::FullOutput {
         self.time += 1.0 / 60.0;
         let input = egui::RawInput {
             screen_rect: Some(screen),
@@ -95,6 +115,12 @@ impl Harness {
             ..Default::default()
         };
         self.state.update_capture(self.time, &[], &mut self.pads);
+        // (As the window does each frame.)
+        self.state.tick_hd(self.time);
+        self.state.poll_mods();
+        self.state.tick_app(self.time);
+        self.state.poll_extraction(self.time);
+        move_on(&mut self.motion, &mut self.state, self.time, self.theme.world_count(), false);
         let Harness {
             ctx,
             state,
@@ -113,7 +139,7 @@ impl Harness {
                     sounds: audio,
                     s: interface_scale(screen),
                     time: *time,
-                    nav: NavInput::read(ctx, &[]),
+                    nav: if state.typing_search() { NavInput::default() } else { NavInput::read(ctx, &[]) },
                     last_hovered: *last_hovered,
                     hovered: Cell::new(None),
                 },
@@ -125,7 +151,7 @@ impl Harness {
             hovered = cx.hovered.get();
         });
         self.last_hovered = hovered;
-        output.shapes.len()
+        output
     }
 
     fn frame(&mut self, events: Vec<Event>) -> usize {
@@ -200,7 +226,7 @@ impl Harness {
 
     fn open_settings(&mut self, tab: Tab) {
         if self.state.screen != Screen::Settings {
-            self.click(Id::new("home_menu").with(3usize));
+            self.click(Id::new("home_menu").with(4usize));
         }
         let index = crate::state::settings_tabs().iter().position(|t| *t == tab).unwrap();
         self.click(Id::new("settings_menu").with(index));
@@ -219,6 +245,7 @@ fn home_menu_opens_the_right_screens() {
     let mut h = Harness::new("home");
     assert_eq!(h.state.screen, Screen::Home);
     let home = |i: usize| Id::new("home_menu").with(i);
+    // Play 0, Archipelago Settings 1, Game Files 2, Mods 3, Settings 4, Music 5, Updates 6, Quit 7.
     h.click(home(1));
     assert_eq!(h.state.screen, Screen::Archipelago);
     h.click(Id::new("settings_menu").with(1usize));
@@ -228,15 +255,19 @@ fn home_menu_opens_the_right_screens() {
     h.click(Id::new("files_menu").with(7usize));
     assert_eq!(h.state.screen, Screen::Home);
     h.click(home(3));
+    assert_eq!(h.state.screen, Screen::Mods);
+    h.click(Id::new("mods_menu").with(3usize));
+    assert_eq!(h.state.screen, Screen::Home);
+    h.click(home(4));
     assert_eq!((h.state.screen, h.state.tab), (Screen::Settings, Tab::Display));
     // Back comes after the pages.
     h.click(Id::new("settings_menu").with(crate::state::settings_tabs().len()));
     assert_eq!(h.state.screen, Screen::Home);
-    h.click(home(4));
+    h.click(home(5));
     assert_eq!(h.state.screen, Screen::Music);
     h.click(Id::new("music_menu").with(2usize));
     assert_eq!(h.state.screen, Screen::Home);
-    h.click(home(5));
+    h.click(home(6));
     assert_eq!(h.state.screen, Screen::Updates);
     // Back is the last line of the Updates menu: Check, Update Now, the three settings, the two
     // things an update builds, Back.
@@ -245,18 +276,44 @@ fn home_menu_opens_the_right_screens() {
     assert!(!h.state.want_play);
     h.click(home(0));
     assert!(h.state.want_play);
-    h.click(home(6));
+    h.click(home(7));
     assert!(h.state.want_quit);
+}
+
+/// While the game runs nothing on the window moves, frame after frame as the window draws them
+/// (`move_on` in app.rs): the sky, the logo, a glow's pulse, and no fade into the running screen.
+/// When it ends, the screen moves again.
+#[test]
+fn nothing_moves_on_the_window_while_the_game_runs() {
+    let mut h = Harness::new("still");
+    // The home screen moves: the sky drifts, the logo bobs, the menu bar's glow pulses.
+    let before = h.drawn();
+    assert_ne!(h.drawn(), before, "the home screen moves");
+    // The game starts, as Play starts it: the running screen comes up, at once.
+    h.state.game_running = true;
+    h.state.screen_changed = h.time;
+    let first = h.drawn();
+    // A second and a half later it is drawn just as it was.
+    for _ in 0..90 {
+        h.frame(vec![]);
+    }
+    assert!(h.drawn() == first, "something moved while the game ran");
+    // The game ends: the screen moves again.
+    h.state.game_running = false;
+    h.frame(vec![]);
+    let after = h.drawn();
+    assert_ne!(h.drawn(), after, "the screen moves again after the game");
 }
 
 #[test]
 fn the_keys_move_through_menus_and_pages() {
     let mut h = Harness::new("keys");
     h.pointer_away();
-    // Home: Down twice is Settings; Enter opens it.
-    h.key(Key::ArrowDown);
-    h.key(Key::ArrowDown);
-    assert_eq!(h.state.cursors[0], 2);
+    // Home: Down four times is Settings (past Archipelago, Game Files and Mods); Enter opens it.
+    for _ in 0..4 {
+        h.key(Key::ArrowDown);
+    }
+    assert_eq!(h.state.cursors[0], 4);
     h.key(Key::Enter);
     assert_eq!(h.state.screen, Screen::Settings);
 
@@ -265,17 +322,24 @@ fn the_keys_move_through_menus_and_pages() {
     assert_eq!(h.state.tab, Tab::Graphics);
     h.key(Key::Enter);
     assert_eq!((h.state.focus, h.state.row), (Focus::Panel, 0));
-    let caps = FramerateCap::ALL;
-    let before = caps
-        .iter()
-        .position(|c| *c == h.state.settings.graphics.framerate_cap)
-        .unwrap();
-    h.key(Key::ArrowRight);
-    assert_eq!(h.state.settings.graphics.framerate_cap, caps[before + 1]);
-    // Two rows down is VSync: Left turns it off, Enter flips it back on.
-    h.key(Key::ArrowDown);
-    h.key(Key::ArrowDown);
-    assert_eq!(h.state.row, 2);
+    // The first row is the preset: Left picks the one before.
+    let presets = sb4_settings::Preset::ALL;
+    let before = presets.iter().position(|p| Some(*p) == sb4_settings::Preset::of(&h.state.settings.graphics)).unwrap();
+    h.key(Key::ArrowLeft);
+    assert_eq!(sb4_settings::Preset::of(&h.state.settings.graphics), Some(presets[before - 1]));
+    let _ = FramerateCap::ALL;
+    h.key(Key::Escape);
+    // Up is Display, which has the frame rate rows; its VSync row is found by going down.
+    h.key(Key::ArrowUp);
+    assert_eq!(h.state.tab, Tab::Display);
+    h.key(Key::Enter);
+    for _ in 0..40 {
+        if crate::ui::widgets::focused_label() == "VSync" {
+            break;
+        }
+        h.key(Key::ArrowDown);
+    }
+    assert_eq!(crate::ui::widgets::focused_label(), "VSync", "a row down the page is VSync");
     h.key(Key::ArrowLeft);
     assert!(!h.state.settings.graphics.vsync.on());
     h.key(Key::Enter);
@@ -288,7 +352,7 @@ fn the_keys_move_through_menus_and_pages() {
     assert_eq!(h.state.screen, Screen::Home);
     // On Home, Escape goes to Quit, and Escape on Quit quits.
     h.key(Key::Escape);
-    assert_eq!(h.state.cursors[0], 5);
+    assert_eq!(h.state.cursors[0], 7);
     assert!(!h.state.want_quit);
     h.key(Key::Escape);
     assert!(h.state.want_quit);
@@ -298,7 +362,7 @@ fn the_keys_move_through_menus_and_pages() {
 fn updates_harness(name: &str, state: &str) -> Harness {
     let mut h = Harness::new(name);
     assert!(crate::updates::pretend(&mut h.state.updates, state));
-    h.click(Id::new("home_menu").with(5usize));
+    h.click(Id::new("home_menu").with(6usize));
     assert_eq!(h.state.screen, Screen::Updates);
     h
 }
@@ -378,12 +442,16 @@ fn what_an_update_builds_is_chosen_from_the_menu_and_kept_in_the_checkout() {
     h.click(line(5));
     assert!(!h.state.updates.wanted().hd);
     assert_eq!(Choices::read(&checkout).hd, Some(false));
-    // DLSS the same way, and the other parts are not touched.
-    let before = h.state.updates.wanted().dlss;
+    // DLSS the same way, and the other parts are not touched. (Not chosen yet, it is what the
+    // graphics card makes it, which a thread of its own finds out meanwhile: the first press
+    // makes a choice of it, whichever way, and the second is told from that.)
     h.click(line(6));
-    assert_eq!(h.state.updates.wanted().dlss, !before);
+    let chosen = Choices::read(&checkout).dlss.expect("a choice was made of it");
+    assert_eq!(h.state.updates.wanted().dlss, chosen);
+    h.click(line(6));
+    assert_eq!(h.state.updates.wanted().dlss, !chosen);
     let kept = Choices::read(&checkout);
-    assert_eq!((kept.dlss, kept.hd, kept.fsr, kept.xess), (Some(!before), Some(false), None, None));
+    assert_eq!((kept.dlss, kept.hd, kept.fsr, kept.xess), (Some(!chosen), Some(false), None, None));
     assert!(h.state.updates.choices_error.is_none());
     // The window draws what it says (and NVIDIA's words are there where DLSS is chosen).
     assert!(h.frame(vec![]) > 0);
@@ -398,6 +466,589 @@ fn what_an_update_builds_is_chosen_from_the_menu_and_kept_in_the_checkout() {
     Choices { hd: Some(true), ..Choices::read(&checkout) }.write(&checkout).unwrap();
     h.state.updates.reread_choices();
     assert!(h.state.updates.wanted().get(Part::Hd));
+}
+
+/// A program that says what the pack builder says and takes `seconds` about it, as a script of
+/// this system (a test's builder).
+fn fake_builder(dir: &std::path::Path, seconds: u32, exit: i32) -> crate::updates::update::BuildCommand {
+    let lines = [
+        "[hd-pack] 40 textures to upscale (4.0 M texels), 0 already done",
+        "[hd-pack] 10/40 textures, 1.0/4.0 M texels, 12 s so far, about 36 s left",
+        "[hd-pack] 40/40 textures, 4.0/4.0 M texels, 14 s so far, about 0 s left",
+    ];
+    let (program, args, script) = if cfg!(windows) {
+        let mut text = String::from("@echo off\r\n");
+        text.push_str(&format!("echo {} 1>&2\r\n", lines[0]));
+        text.push_str(&format!("echo {} 1>&2\r\n", lines[1]));
+        text.push_str(&format!("ping -n {} 127.0.0.1 >nul\r\n", seconds + 1));
+        text.push_str(&format!("echo {} 1>&2\r\nexit /b {exit}\r\n", lines[2]));
+        ("cmd", vec!["/C".to_string()], ("fake-builder.cmd", text))
+    } else {
+        let text = format!("echo '{}' >&2\necho '{}' >&2\nsleep {seconds}\necho '{}' >&2\nexit {exit}\n", lines[0], lines[1], lines[2]);
+        ("sh", Vec::new(), ("fake-builder.sh", text))
+    };
+    let path = dir.join(script.0);
+    std::fs::write(&path, script.1).unwrap();
+    let mut args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    args.push(path.into_os_string());
+    crate::updates::update::BuildCommand { program: program.into(), args, dir: dir.to_path_buf(), env: Vec::new(), step: None }
+}
+
+/// A harness whose HD pack is looked after in a folder of its own, with a builder that is a script.
+fn hd_harness(name: &str) -> Harness {
+    let mut h = Harness::new(name);
+    let root = h.game.join("faceship");
+    std::fs::create_dir_all(root.join("hd")).unwrap();
+    h.state.hd = crate::hdpack::Manager::new(Some(crate::hdpack::Root { dir: root, can_build: true }));
+    h.state.settings.game.extracted_dir = Some(h.game.clone());
+    h
+}
+
+impl Harness {
+    /// Runs the pack's own tick until `done` is so, for at most `seconds`.
+    fn hd_until(&mut self, seconds: u64, mut done: impl FnMut(&State) -> bool) {
+        let start = std::time::Instant::now();
+        while !done(&self.state) {
+            assert!(start.elapsed().as_secs() < seconds, "the pack's state never came to be");
+            self.frame(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // The rows take their places over a few frames (a note's lines follow the width the
+        // labels left, as measured the frame before).
+        for _ in 0..4 {
+            self.frame(vec![]);
+        }
+    }
+
+    /// Answers the pack's question with its first button (`yes`) or its second.
+    fn hd_answer(&mut self, yes: bool) {
+        self.frame(vec![]);
+        self.click(Id::new(("hd_ask_button".to_string(), usize::from(!yes))));
+    }
+}
+
+fn make_pack(root: &std::path::Path, textures: usize, recipe: u32) {
+    let pack = sb4_hd::pack_dir_in_checkout(root);
+    std::fs::create_dir_all(&pack).unwrap();
+    for i in 0..textures {
+        std::fs::write(pack.join(sb4_hd::file_name(i as u64)), vec![0u8; 2000]).unwrap();
+    }
+    std::fs::write(pack.join(sb4_hd::BUILD_NOTE), format!("version = {}\nrecipe = {recipe}\n", sb4_hd::PACK_VERSION)).unwrap();
+    std::fs::write(pack.join(sb4_hd::MANIFEST), sb4_hd::Manifest { version: sb4_hd::PACK_VERSION, model: "m".into(), textures, versions: Vec::new() }.to_text()).unwrap();
+}
+
+#[test]
+fn the_graphics_page_asks_before_a_long_build_and_shows_how_it_goes() {
+    let mut h = hd_harness("hd-build");
+    let root = h.state.hd.root.clone().unwrap().dir;
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.takes.is_some());
+    let (main, remove) = (Id::new(("hd_pack_button", 0usize)), Id::new(("hd_pack_button", 1usize)));
+    h.frame(vec![]);
+    // Nothing there: Install, and nothing to remove.
+    let row = h.state.hd_row().unwrap();
+    assert_eq!(row.main.as_ref().map(|(label, _)| label.as_str()), Some("Install"));
+    assert!(row.remove.is_none());
+    assert!(row.notes.iter().any(|(_, text)| text.starts_with("HD texture pack not installed")));
+    assert!(row.notes.iter().any(|(_, text)| text.contains("downloads 4 models")), "{:?}", row.notes);
+    h.click(main);
+    // It asks first, telling what it takes, and nothing is started by asking.
+    assert_eq!(h.state.hd.ask, Some(crate::hdpack::Ask::Build(crate::hdpack::BuildKind::Install)));
+    assert!(h.state.hd.job.is_none());
+    h.hd_answer(false);
+    assert!(h.state.hd.ask.is_none() && h.state.hd.job.is_none());
+    // Asked again and agreed to: the build runs, and says how far it is.
+    h.state.hd.commands_override = Some(vec![fake_builder(&h.game, 3, 0)]);
+    h.click(main);
+    h.hd_answer(true);
+    assert!(h.state.hd.job.is_some(), "{:?}", h.state.hd.outcome);
+    h.hd_until(60, |s| s.hd.job.as_ref().is_some_and(|j| j.making.as_ref().is_some_and(|m| m.done == 10)));
+    let row = h.state.hd_row().unwrap();
+    let (fraction, words) = row.bar.clone().unwrap();
+    assert!((fraction - 0.25).abs() < 1e-3 && words.starts_with("10 of 40 textures, about 36 s left"), "{fraction} {words}");
+    assert_eq!(row.main.as_ref().map(|(label, _)| label.as_str()), Some("Stop"));
+    assert!(row.remove.is_none(), "nothing to remove while it is made, and nothing made yet");
+    // The page draws it, and a click on Install again does nothing: the button is Stop now.
+    assert!(h.frame(vec![]) > 0);
+    // The build ends by itself: what it made is looked at.
+    make_pack(&root, 40, sb4_hd::manage::PACK_RECIPE);
+    h.hd_until(90, |s| s.hd.job.is_none());
+    assert!(matches!(h.state.hd.outcome, Some(crate::hdpack::Outcome::Made { textures: Some(40), .. })), "{:?}", h.state.hd.outcome);
+    // What was made is what updates keep up to date from now on, and the launcher uses it.
+    assert_eq!(sb4_hd::choices::Choices::read(&root).hd, Some(true));
+    assert!(h.state.hd.take_changed() || h.state.hd_pack.is_some() || h.state.hd.there.finished.is_some());
+    h.hd_until(30, |s| s.hd.there.finished.as_ref().is_some_and(|f| f.textures == 40));
+    let row = h.state.hd_row().unwrap();
+    assert_eq!(row.main.as_ref().map(|(label, _)| label.as_str()), Some("Rebuild"));
+    assert_eq!(row.remove.as_ref().map(|(label, _)| label.as_str()), Some("Uninstall"));
+    assert!(row.notes.iter().any(|(_, text)| text.starts_with("HD texture pack installed: 40 textures")), "{:?}", row.notes);
+    assert!(h.frame(vec![]) > 0);
+    h.click(remove);
+    assert_eq!(h.state.hd.ask, Some(crate::hdpack::Ask::Uninstall));
+    h.hd_answer(false);
+    assert!(sb4_hd::is_complete(&sb4_hd::pack_dir_in_checkout(&root)), "Keep It keeps it");
+}
+
+#[test]
+fn a_build_can_be_stopped_and_goes_on_with_later() {
+    let mut h = hd_harness("hd-stop");
+    h.state.hd.commands_override = Some(vec![fake_builder(&h.game, 60, 0)]);
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.takes.is_some());
+    h.click(Id::new(("hd_pack_button", 0usize)));
+    h.hd_answer(true);
+    h.hd_until(60, |s| s.hd.job.as_ref().is_some_and(|j| j.making.is_some()));
+    let stopped_at = std::time::Instant::now();
+    h.click(Id::new(("hd_pack_button", 0usize)));
+    h.hd_until(60, |s| s.hd.job.is_none());
+    assert!(stopped_at.elapsed().as_secs() < 15, "stopping ends the program at once, not when it is done");
+    assert_eq!(h.state.hd.outcome, Some(crate::hdpack::Outcome::Stopped));
+    // What it had made stays, and the button goes on from there. (The look the end of the build
+    // asked for is let finish first, or it could read the folder between the two files below.)
+    h.hd_until(30, |s| s.hd.looking_done());
+    let root = h.state.hd.root.clone().unwrap().dir;
+    let pack = sb4_hd::pack_dir_in_checkout(&root);
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(pack.join(sb4_hd::file_name(1)), vec![0u8; 100]).unwrap();
+    sb4_hd::manage::write_progress(&pack, sb4_hd::manage::Progress { done: 10, of: 40 });
+    h.state.hd.look_again();
+    h.hd_until(30, |s| s.hd.there.partial.is_some());
+    let row = h.state.hd_row().unwrap();
+    assert_eq!(row.main.as_ref().map(|(label, _)| label.as_str()), Some("Continue"));
+    assert!(row.notes.iter().any(|(_, text)| text.starts_with("Not finished: 10 of 40 textures made")), "{:?}", row.notes);
+    assert!(row.notes.iter().any(|(_, text)| text.contains("goes on where it stopped")));
+}
+
+/// An update swaps the folders the pack builder is working in and builds the builder itself, and
+/// the launcher starting again at its end would end the build without a word: so an update waits
+/// for a build that is under way, and says so when it was asked for.
+#[test]
+fn an_update_waits_for_a_pack_build_under_way() {
+    let mut h = hd_harness("hd-update");
+    h.state.hd.commands_override = Some(vec![fake_builder(&h.game, 60, 0)]);
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.takes.is_some());
+    h.click(Id::new(("hd_pack_button", 0usize)));
+    h.hd_answer(true);
+    h.hd_until(60, |s| s.hd.job.as_ref().is_some_and(|j| j.making.is_some()));
+    h.state.toast = None;
+    h.state.updates.want_install = true;
+    h.state.tick_updates(h.time, false, false);
+    assert!(!h.state.updates.want_install && !h.state.updates.updating(), "the update did not start");
+    assert!(h.state.toast.is_some(), "and the player is told");
+    // Stopped: ended with the build, nothing left running.
+    h.click(Id::new(("hd_pack_button", 0usize)));
+    h.hd_until(60, |s| s.hd.job.is_none());
+}
+
+#[test]
+fn a_build_that_fails_says_why_in_plain_words() {
+    let mut h = hd_harness("hd-fail");
+    h.state.hd.commands_override = Some(vec![fake_builder(&h.game, 1, 1)]);
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.takes.is_some());
+    h.click(Id::new(("hd_pack_button", 0usize)));
+    h.hd_answer(true);
+    h.hd_until(90, |s| s.hd.job.is_none());
+    let Some(crate::hdpack::Outcome::Failed(why)) = h.state.hd.outcome.clone() else { panic!("{:?}", h.state.hd.outcome) };
+    assert!(why.starts_with("The pack builder stopped:") && why.ends_with("See the log."), "{why}");
+    // No game files chosen: told before anything starts.
+    h.state.settings.game.extracted_dir = None;
+    h.state.hd.outcome = None;
+    h.state.hd_pressed(sb4_look::settings::PackPress::Main);
+    h.hd_until(15, |s| s.hd.ask.is_some());
+    h.hd_answer(true);
+    assert!(h.state.hd.job.is_none());
+    let Some(crate::hdpack::Outcome::Failed(why)) = h.state.hd.outcome.clone() else { panic!("{:?}", h.state.hd.outcome) };
+    assert!(why.contains("choose your extracted game folder"), "{why}");
+}
+
+#[test]
+fn a_running_game_makes_the_build_wait_until_it_ends() {
+    let mut h = hd_harness("hd-wait");
+    h.state.hd.commands_override = Some(vec![fake_builder(&h.game, 1, 0)]);
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.takes.is_some());
+    h.click(Id::new(("hd_pack_button", 0usize)));
+    h.state.game_running = true;
+    h.hd_answer(true);
+    assert_eq!(h.state.hd.ask, Some(crate::hdpack::Ask::WaitForGame(crate::hdpack::BuildKind::Install)));
+    h.hd_answer(true);
+    assert_eq!(h.state.hd.waiting, Some(crate::hdpack::BuildKind::Install));
+    h.state.tick_hd(h.time);
+    assert!(h.state.hd.job.is_none(), "it waits while the game runs");
+    assert!(h.state.hd_row().unwrap().notes.iter().any(|(_, text)| text.starts_with("Waiting for the game to end")));
+    h.state.game_running = false;
+    h.hd_until(30, |s| s.hd.job.is_some() || s.hd.outcome.is_some());
+    assert!(h.state.hd.waiting.is_none());
+}
+
+#[test]
+fn a_game_that_starts_pauses_the_build_and_the_build_goes_on_when_it_ends() {
+    let mut h = hd_harness("hd-pause");
+    h.state.hd.commands_override = Some(vec![fake_builder(&h.game, 60, 0)]);
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.takes.is_some());
+    h.click(Id::new(("hd_pack_button", 0usize)));
+    h.hd_answer(true);
+    h.hd_until(60, |s| s.hd.job.as_ref().is_some_and(|j| j.making.is_some()));
+    // The game starts while the builder works the card: the build is stopped, not left to slow the game.
+    h.state.game_running = true;
+    h.hd_until(60, |s| s.hd.job.is_none() && s.hd.waiting.is_some());
+    assert!(h.state.hd.outcome.is_none(), "it is not said to have been stopped by the player: {:?}", h.state.hd.outcome);
+    let row = h.state.hd_row().unwrap();
+    assert!(row.notes.iter().any(|(_, text)| text.starts_with("The build is paused while the game runs")), "{:?}", row.notes);
+    assert_eq!(row.main.as_ref().map(|(label, _)| label.as_str()), Some("Build Now"), "the player may still go on at once");
+    // It stays paused as long as the game runs.
+    for _ in 0..30 {
+        h.frame(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(h.state.hd.job.is_none() && h.state.hd.waiting.is_some());
+    // And goes on by itself when the game ends.
+    h.state.game_running = false;
+    h.hd_until(60, |s| s.hd.job.is_some());
+    assert!(h.state.hd.waiting.is_none() && !h.state.hd.was_paused);
+}
+
+#[test]
+fn a_build_the_player_has_go_on_beside_the_game_is_not_paused_again() {
+    let mut h = hd_harness("hd-build-now");
+    h.state.hd.commands_override = Some(vec![fake_builder(&h.game, 60, 0)]);
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.takes.is_some());
+    h.click(Id::new(("hd_pack_button", 0usize)));
+    h.hd_answer(true);
+    h.hd_until(60, |s| s.hd.job.as_ref().is_some_and(|j| j.making.is_some()));
+    // The game starts and the build is paused for it; the player has it go on (Build Now).
+    h.state.game_running = true;
+    h.hd_until(60, |s| s.hd.job.is_none() && s.hd.waiting.is_some());
+    h.state.hd_build_now();
+    h.hd_until(60, |s| s.hd.job.as_ref().is_some_and(|j| j.making.is_some()));
+    // It goes on beside the game, and is not stopped for it again.
+    for _ in 0..30 {
+        h.frame(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(h.state.hd.job.as_ref().is_some_and(|j| !j.stopping) && h.state.hd.waiting.is_none() && !h.state.hd.paused_for_game);
+    // The game it went on beside ends: a game started after that pauses it as any does.
+    h.state.game_running = false;
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert!(!h.state.hd.despite_game && h.state.hd.job.is_some());
+    h.state.game_running = true;
+    h.hd_until(60, |s| s.hd.job.is_none() && s.hd.waiting.is_some());
+}
+
+/// A whole pack made again, paused for a game when the new one was in its place already (only its
+/// maps were being made): what is left is done to it where it is, and it is not made a third time.
+#[test]
+fn a_pack_made_again_that_is_in_its_place_is_not_made_again_after_the_game() {
+    let mut h = hd_harness("hd-again");
+    let root = h.state.hd.root.clone().unwrap().dir;
+    make_pack(&root, 30, sb4_hd::manage::PACK_RECIPE);
+    h.state.hd.commands_override = Some(vec![fake_builder(&h.game, 60, 0)]);
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.takes.is_some() && s.hd.there.finished.is_some());
+    assert_eq!(h.state.hd_row().unwrap().main.as_ref().map(|(label, _)| label.as_str()), Some("Rebuild"));
+    h.click(Id::new(("hd_pack_button", 0usize)));
+    h.hd_answer(true);
+    h.hd_until(60, |s| s.hd.job.as_ref().is_some_and(|j| j.making.is_some()));
+    h.state.game_running = true;
+    h.hd_until(60, |s| s.hd.job.is_none() && s.hd.waiting.is_some());
+    assert_eq!(h.state.hd.waiting, Some(crate::hdpack::BuildKind::Add));
+}
+
+#[test]
+fn a_build_the_player_stopped_stays_stopped_when_a_game_starts() {
+    let mut h = hd_harness("hd-nopause");
+    h.state.hd.commands_override = Some(vec![fake_builder(&h.game, 60, 0)]);
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.takes.is_some());
+    h.click(Id::new(("hd_pack_button", 0usize)));
+    h.hd_answer(true);
+    h.hd_until(60, |s| s.hd.job.as_ref().is_some_and(|j| j.making.is_some()));
+    // Stopped by the player, then a game starts: nothing waits to go on.
+    h.click(Id::new(("hd_pack_button", 0usize)));
+    h.hd_until(60, |s| s.hd.job.is_none());
+    h.state.game_running = true;
+    for _ in 0..20 {
+        h.frame(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(h.state.hd.outcome, Some(crate::hdpack::Outcome::Stopped));
+    assert!(h.state.hd.waiting.is_none() && h.state.hd.job.is_none());
+}
+
+/// Makes the harness's game files the European version's, as far as the launcher looks at them.
+fn made_european(h: &Harness) {
+    let boot = h.game.join("sys").join("boot.bin");
+    let mut bytes = std::fs::read(&boot).expect("the test game has a boot.bin");
+    bytes[..6].copy_from_slice(b"SB4P01");
+    std::fs::write(&boot, bytes).unwrap();
+}
+
+#[test]
+fn a_pack_made_for_another_version_says_what_it_lacks_and_adds_it_without_making_the_whole_pack_again() {
+    let mut h = hd_harness("hd-add");
+    made_european(&h);
+    let root = h.state.hd.root.clone().unwrap().dir;
+    make_pack(&root, 30, sb4_hd::manage::PACK_RECIPE);
+    // What the builder says of the European files and this pack: 165 textures it has no copy for.
+    h.state.hd.lack_override = Some(Some(sb4_hd::manage::Lack { game_id: "SB4P01".into(), textures: Some(165), texels: Some(4_631_040) }));
+    h.state.hd.commands_override = Some(vec![fake_builder(&h.game, 2, 0)]);
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.lack.is_some());
+    let row = h.state.hd_row().unwrap();
+    // In a few words, with how many, and a button that makes them.
+    assert!(row.notes.iter().any(|(_, text)| text == "The pack lacks 165 textures of the version for Europe: Add Textures makes them."), "{:?}", row.notes);
+    assert_eq!(row.main.as_ref().map(|(label, _)| label.as_str()), Some("Add Textures"));
+    // A few minutes, not fifty, and little room.
+    let takes = row.notes.iter().map(|(_, text)| text.as_str()).find(|text| text.starts_with("Adding them takes about")).unwrap_or_else(|| panic!("{:?}", row.notes));
+    assert!(takes.starts_with("Adding them takes about 5 min"), "{takes}");
+    assert!(!row.notes.iter().any(|(_, text)| text.starts_with("Making it takes")), "{:?}", row.notes);
+    assert_eq!(h.state.hd.kind_for_test(), crate::hdpack::BuildKind::Add);
+    h.click(Id::new(("hd_pack_button", 0usize)));
+    assert_eq!(h.state.hd.ask, Some(crate::hdpack::Ask::Build(crate::hdpack::BuildKind::Add)));
+    h.hd_answer(true);
+    let job = h.state.hd.job.as_ref().expect("the build runs");
+    assert_eq!(job.kind, crate::hdpack::BuildKind::Add);
+    // It goes on in the pack itself: no new pack beside the finished one.
+    assert!(!h.state.hd.again_for_test(job.kind));
+    // The textures are made; what the builder looks at then is a pack with nothing lacking.
+    h.state.hd.lack_override = Some(None);
+    h.hd_until(60, |s| s.hd.job.is_none());
+    let Some(crate::hdpack::Outcome::Added { textures, game_id, .. }) = h.state.hd.outcome.clone() else { panic!("{:?}", h.state.hd.outcome) };
+    assert_eq!((textures, game_id.as_str()), (Some(165), "SB4P01"));
+    h.hd_until(30, |s| s.hd.lack.is_none() && s.hd.looking_done());
+    let row = h.state.hd_row().unwrap();
+    assert!(row.notes.iter().any(|(_, text)| text.starts_with("165 textures of the version for Europe were added to the HD texture pack")), "{:?}", row.notes);
+    assert_eq!(row.main.as_ref().map(|(label, _)| label.as_str()), Some("Rebuild"), "with nothing lacking, Rebuild makes the whole pack again as before");
+    assert!(!row.notes.iter().any(|(_, text)| text.starts_with("The game is running")));
+    // A game that is running when it is done is told to be started again.
+    h.state.game_running = true;
+    let row = h.state.hd_row().unwrap();
+    assert!(row.notes.iter().any(|(_, text)| text == "The game is running: it shows these textures only when it is started again."), "{:?}", row.notes);
+    h.state.game_running = false;
+    // The words are said in the other languages too.
+    let french = |text: &str| sb4_look::words::say_in(sb4_settings::Language::French, text);
+    assert_eq!(french("Add Textures"), "Ajouter les textures");
+    assert_eq!(french("The pack lacks 165 textures of the version for Europe: Add Textures makes them."), "Il manque 165 textures au pack pour la version pour Europe : Ajouter les textures les construit.");
+}
+
+#[test]
+fn a_pack_made_before_the_versions_were_named_is_a_pack_of_the_first_and_lacks_the_others_by_its_manifest() {
+    let mut h = hd_harness("hd-add-manifest");
+    made_european(&h);
+    let root = h.state.hd.root.clone().unwrap().dir;
+    make_pack(&root, 30, sb4_hd::manage::PACK_RECIPE);
+    // The builder is not built here, so the manifest answers: a pack that does not say is made for
+    // the North American version, and lacks the European one's own textures (how many is not known).
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.lack.is_some());
+    let row = h.state.hd_row().unwrap();
+    assert!(row.notes.iter().any(|(_, text)| text == "The pack was not made for the version for Europe: Add Textures makes the textures it has of its own."), "{:?}", row.notes);
+    assert_eq!(row.main.as_ref().map(|(label, _)| label.as_str()), Some("Add Textures"));
+    // With the North American files chosen again, nothing is lacking and nothing about it is said.
+    let boot = h.game.join("sys").join("boot.bin");
+    let mut bytes = std::fs::read(&boot).unwrap();
+    bytes[..6].copy_from_slice(b"SB4E01");
+    std::fs::write(&boot, bytes).unwrap();
+    h.state.hd.look_again();
+    h.hd_until(30, |s| s.hd.lack.is_none() && s.hd.looking_done());
+    let row = h.state.hd_row().unwrap();
+    assert_eq!(row.main.as_ref().map(|(label, _)| label.as_str()), Some("Rebuild"));
+    assert!(!row.notes.iter().any(|(_, text)| text.contains("lacks") || text.contains("was not made for")), "{:?}", row.notes);
+    // A pack of an older recipe is made again whole whichever version: nothing is said of what it lacks.
+    made_european(&h);
+    make_pack(&root, 30, 7);
+    h.state.hd.look_again();
+    h.hd_until(30, |s| s.hd.there.finished.as_ref().is_some_and(|f| !f.up_to_date()) && s.hd.looking_done());
+    assert!(h.state.hd.lack.is_none());
+    assert_eq!(h.state.hd_row().unwrap().main.as_ref().map(|(label, _)| label.as_str()), Some("Rebuild"));
+}
+
+#[test]
+fn a_swap_of_the_pack_cut_off_by_a_power_cut_is_finished_not_offered_as_a_whole_build() {
+    let mut h = hd_harness("hd-swap");
+    let root = h.state.hd.root.clone().unwrap().dir;
+    // `hd/pack` was moved to `hd/pack.old`, and `hd/pack.next` was finished, before the power went.
+    make_pack(&root, 7, sb4_hd::manage::PACK_RECIPE);
+    let pack = sb4_hd::pack_dir_in_checkout(&root);
+    let old = sb4_hd::sibling(&pack, "old");
+    std::fs::rename(&pack, &old).unwrap();
+    make_pack(&root, 9, sb4_hd::manage::PACK_RECIPE);
+    let next = sb4_hd::sibling(&pack, "next");
+    std::fs::rename(&pack, &next).unwrap();
+    assert!(!pack.exists());
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.there.finished.is_some());
+    // The new pack is in its place, the old one gone, and the row says what is there, not "not installed".
+    assert!(sb4_hd::is_complete(&pack) && !old.exists() && !next.exists());
+    let row = h.state.hd_row().unwrap();
+    assert!(row.notes.iter().any(|(_, text)| text.starts_with("HD texture pack installed: 9 textures")), "{:?}", row.notes);
+    assert!(!row.notes.iter().any(|(_, text)| text.starts_with("HD texture pack not installed")), "{:?}", row.notes);
+    // Cut off before the new pack was whole: the old one comes back.
+    std::fs::rename(&pack, &old).unwrap();
+    std::fs::create_dir_all(&next).unwrap();
+    std::fs::write(next.join("0000000000000001.dds"), b"half").unwrap();
+    h.state.hd.look_again();
+    h.hd_until(30, |s| s.hd.there.finished.as_ref().is_some_and(|f| f.textures == 9) && s.hd.looking_done());
+    assert!(sb4_hd::is_complete(&pack) && !old.exists());
+}
+
+#[test]
+fn the_pack_is_taken_away_with_its_models_only_when_asked_and_updates_do_not_bring_it_back() {
+    let mut h = hd_harness("hd-uninstall");
+    let root = h.state.hd.root.clone().unwrap().dir;
+    make_pack(&root, 5, sb4_hd::manage::PACK_RECIPE);
+    let models = sb4_hd::manage::models_dir_in_checkout(&root);
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join(sb4_hd::manage::MODELS[2].0), vec![0u8; 50]).unwrap();
+    let mut choices = sb4_hd::choices::Choices::default();
+    choices.set(sb4_hd::choices::Part::Hd, true);
+    choices.write(&root).unwrap();
+    h.state.hd_pack = Some(sb4_hd::pack_dir_in_checkout(&root));
+    h.open_settings(Tab::Graphics);
+    h.hd_until(30, |s| s.hd.there.finished.is_some());
+    h.click(Id::new(("hd_pack_button", 1usize)));
+    assert_eq!(h.state.hd.ask, Some(crate::hdpack::Ask::Uninstall));
+    h.hd_answer(true);
+    // The models are asked about apart.
+    assert_eq!(h.state.hd.ask, Some(crate::hdpack::Ask::Models));
+    h.hd_answer(false);
+    h.hd_until(60, |s| matches!(s.hd.outcome, Some(crate::hdpack::Outcome::Removed(_))));
+    assert!(!sb4_hd::pack_dir_in_checkout(&root).exists());
+    assert!(h.state.hd_pack.is_none(), "the launcher goes on with the game's own textures at once");
+    assert!(models.join(sb4_hd::manage::MODELS[2].0).is_file(), "kept when asked to");
+    assert_eq!(sb4_hd::choices::Choices::read(&root).hd, Some(false));
+    assert!(!h.state.updates.wanted().hd || h.state.updates.checkout.is_err());
+    let row = h.state.hd_row().unwrap();
+    assert!(row.notes.iter().any(|(_, text)| text.starts_with("HD texture pack removed")), "{:?}", row.notes);
+    assert_eq!(row.main.as_ref().map(|(label, _)| label.as_str()), Some("Install"));
+    assert!(row.remove.is_none() || row.remove.as_ref().is_some_and(|(label, _)| label == "Uninstall"));
+    // Again, with the models too.
+    make_pack(&root, 2, sb4_hd::manage::PACK_RECIPE);
+    h.state.hd.look_again();
+    h.hd_until(30, |s| s.hd.there.finished.is_some());
+    h.state.hd.outcome = None;
+    h.state.hd_pressed(sb4_look::settings::PackPress::Remove);
+    h.hd_until(15, |s| s.hd.ask.is_some());
+    h.hd_answer(true);
+    h.hd_answer(true);
+    h.hd_until(60, |s| matches!(s.hd.outcome, Some(crate::hdpack::Outcome::Removed(_))));
+    assert!(!models.join(sb4_hd::manage::MODELS[2].0).exists());
+}
+
+/// With the real pack builder, on the graphics card: three textures made through the launcher's
+/// own buttons (made, then made again beside the first, which stays in use), and the pack taken
+/// away. Run by hand (`cargo test --release -p sb4-launcher real_builder -- --ignored`); it uses
+/// `hd/` of this checkout, with the models in `hd/models` so that nothing is downloaded.
+#[test]
+#[ignore = "runs the real pack builder on the graphics card, in hd/ of this checkout"]
+fn real_builder_makes_a_few_textures_and_the_pack_can_be_taken_away() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().unwrap();
+    let game = extracted_game().expect("an extracted game beside the checkout").root().unwrap().to_path_buf();
+    let mut h = Harness::new("hd-real");
+    h.state.hd = crate::hdpack::Manager::new(Some(crate::hdpack::Root { dir: root.clone(), can_build: true }));
+    h.state.hd.limit = Some("3".to_string());
+    h.state.settings.game.extracted_dir = Some(game);
+    h.open_settings(Tab::Graphics);
+    h.hd_until(60, |s| s.hd.takes.is_some());
+    assert!(h.state.hd.there.is_absent(), "start without a pack in hd/pack");
+    let pack = sb4_hd::pack_dir_in_checkout(&root);
+    for (round, label) in [(0, "Install"), (1, "Rebuild")] {
+        let row = h.state.hd_row().unwrap();
+        assert_eq!(row.main.as_ref().map(|(label, _)| label.as_str()), Some(label));
+        h.click(Id::new(("hd_pack_button", 0usize)));
+        h.hd_answer(true);
+        assert!(h.state.hd.job.is_some(), "{:?}", h.state.hd.outcome);
+        let mut shown = Vec::new();
+        h.hd_until(3000, |s| {
+            if let Some(job) = &s.hd.job {
+                let words = job.making.as_ref().map(|m| format!("{}/{}", m.done, m.of)).unwrap_or_else(|| format!("{:?}", job.phase));
+                if shown.last() != Some(&words) {
+                    eprintln!("round {round}: {words}");
+                    shown.push(words);
+                }
+            }
+            s.hd.job.is_none()
+        });
+        assert!(matches!(h.state.hd.outcome, Some(crate::hdpack::Outcome::Made { textures: Some(3), .. })), "{:?}", h.state.hd.outcome);
+        assert!(shown.iter().any(|w| w.contains('/')), "it said how far it was: {shown:?}");
+        assert!(sb4_hd::is_complete(&pack) && sb4_hd::manage::inspect(&root).partial.is_none());
+        assert!(!sb4_hd::sibling(&pack, "next").exists(), "the new one is in its place");
+    }
+    real_pack_is_taken_away(&mut h, &root);
+}
+
+/// The second half of the above, which can be run alone on the pack the first half made.
+#[test]
+#[ignore = "takes away the pack in hd/ of this checkout"]
+fn real_pack_is_removed_through_the_buttons() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().unwrap();
+    let mut h = Harness::new("hd-real-removal");
+    h.state.hd = crate::hdpack::Manager::new(Some(crate::hdpack::Root { dir: root.clone(), can_build: true }));
+    h.open_settings(Tab::Graphics);
+    h.hd_until(60, |s| s.hd.takes.is_some());
+    real_pack_is_taken_away(&mut h, &root);
+}
+
+fn real_pack_is_taken_away(h: &mut Harness, root: &std::path::Path) {
+    let pack = sb4_hd::pack_dir_in_checkout(root);
+    h.state.hd_pack = Some(pack.clone());
+    h.hd_until(60, |s| s.hd.there.finished.is_some() && s.hd.looking_done());
+    eprintln!("row after the builds: {:?}", h.state.hd_row());
+    h.click(Id::new(("hd_pack_button", 1usize)));
+    h.hd_answer(true);
+    h.hd_answer(false);
+    h.hd_until(60, |s| matches!(s.hd.outcome, Some(crate::hdpack::Outcome::Removed(_))));
+    assert!(!pack.exists() && h.state.hd_pack.is_none());
+    assert_eq!(sb4_hd::choices::Choices::read(root).hd, Some(false));
+    assert!(sb4_hd::manage::models_dir_in_checkout(root).is_dir(), "the models stay when asked to");
+}
+
+#[test]
+fn the_updates_menu_has_a_line_for_the_pack_that_opens_what_can_be_done() {
+    let mut h = updates_harness("updates-pack", "uptodate");
+    let root = h.game.join("faceship");
+    std::fs::create_dir_all(root.join("hd")).unwrap();
+    h.state.hd = crate::hdpack::Manager::new(Some(crate::hdpack::Root { dir: root.clone(), can_build: true }));
+    h.state.settings.game.extracted_dir = Some(h.game.clone());
+    h.hd_until(30, |s| s.hd.takes.is_some());
+    h.frame(vec![]);
+    let line = |i: usize| Id::new("updates_menu").with(i);
+    let button = |i: usize| Id::new(("hd_manage_button".to_string(), i));
+    // Check, Update Now, the three settings, HD Texture Pack, then the pack's own line, DLSS, Back.
+    assert_eq!(h.state.hd_menu_value().as_deref(), Some("Not installed"));
+    h.click(line(6));
+    assert_eq!(h.state.hd.ask, Some(crate::hdpack::Ask::Manage));
+    // The first button makes it, after asking; the last closes.
+    h.click(button(0));
+    assert_eq!(h.state.hd.ask, Some(crate::hdpack::Ask::Build(crate::hdpack::BuildKind::Install)));
+    h.hd_answer(false);
+    h.click(line(6));
+    h.click(button(2));
+    assert!(h.state.hd.ask.is_none());
+    // Made: it says so, and the second button takes it away (after asking).
+    make_pack(&root, 3, sb4_hd::manage::PACK_RECIPE);
+    h.state.hd.look_again();
+    h.hd_until(30, |s| s.hd.there.finished.is_some());
+    assert_eq!(h.state.hd_menu_value().as_deref(), Some("Installed"));
+    h.click(line(6));
+    h.click(button(1));
+    assert_eq!(h.state.hd.ask, Some(crate::hdpack::Ask::Uninstall));
+    h.hd_answer(false);
+    assert!(sb4_hd::is_complete(&sb4_hd::pack_dir_in_checkout(&root)));
+    // A copy the setup program made is not a git checkout, and has the same line.
+    h.state.updates.checkout = Err(crate::updates::git::UpdateError::NotCheckout);
+    h.frame(vec![]);
+    assert!(h.state.hd_menu_value().is_some());
+    assert!(h.frame(vec![]) > 0);
+    // The line is not there where this copy has no place for a pack.
+    h.state.hd = crate::hdpack::Manager::default();
+    assert_eq!(h.state.hd_menu_value(), None);
 }
 
 #[test]
@@ -421,10 +1072,24 @@ fn a_launcher_that_cannot_update_itself_only_says_so() {
     h.click(line(1));
     assert!(!h.state.updates.want_check && !h.state.updates.want_install, "no update is offered");
     // Every state of the window draws.
-    for name in ["uptodate", "norelease", "available", "changes", "checking", "updating", "done", "failed", "offline", "signin", "interrupted", "notcheckout"] {
+    for name in ["uptodate", "norelease", "available", "changes", "checking", "updating", "done", "failed", "offline", "signin", "interrupted", "notcheckout", "copy"] {
         assert!(crate::updates::pretend(&mut h.state.updates, name));
         assert!(h.frame(vec![]) > 0, "{name}");
     }
+}
+
+#[test]
+fn a_copy_the_setup_program_made_is_offered_its_update() {
+    let line = |i: usize| Id::new("updates_menu").with(i);
+    let mut h = updates_harness("updates-copy", "copy");
+    assert!(h.state.updates.by_setup && h.state.updates.can_update() && h.state.updates.available());
+    assert!(h.frame(vec![]) > 0);
+    // Both lines can be pressed, as in a checkout.
+    h.click(line(0));
+    assert!(h.state.updates.want_check);
+    h.state.updates.want_check = false;
+    h.click(line(1));
+    assert!(h.state.updates.want_install);
 }
 
 #[test]
@@ -575,16 +1240,23 @@ fn home_says_when_an_update_is_there() {
 #[test]
 fn the_keys_open_and_pick_from_lists() {
     let mut h = Harness::new("keys-list");
+    // A window, at the screen's own size: the window size list is the third row.
+    let current = h.state.monitors[0].current.clone();
+    h.state.settings.display.window_mode = WindowMode::Windowed;
+    (h.state.settings.display.width, h.state.settings.display.height) = (current.width, current.height);
     h.pointer_away();
-    h.key(Key::ArrowDown);
-    h.key(Key::ArrowDown);
+    // Settings: past Archipelago, Game Files and Mods.
+    for _ in 0..4 {
+        h.key(Key::ArrowDown);
+    }
     h.key(Key::Enter);
     assert_eq!(h.state.tab, Tab::Display);
     h.key(Key::Enter);
     // Window mode, monitor, then resolution.
     h.key(Key::ArrowDown);
     h.key(Key::ArrowDown);
-    let resolutions = h.state.monitors[0].resolutions();
+    let resolutions: Vec<(u32, u32)> =
+        h.state.monitors[0].resolutions().into_iter().filter(|&(w, h)| w <= current.width && h <= current.height).collect();
     let display = &h.state.settings.display;
     let at = resolutions
         .iter()
@@ -595,7 +1267,8 @@ fn the_keys_open_and_pick_from_lists() {
     h.key(Key::ArrowDown);
     h.key(Key::Enter);
     assert!(h.state.popup.is_none(), "Enter picks and closes");
-    let expected = resolutions[(at + 1).min(resolutions.len() - 1)];
+    // (Past the last size is "Other size", which keeps the size.)
+    let expected = resolutions.get(at + 1).copied().unwrap_or(resolutions[at]);
     assert_eq!(
         (
             h.state.settings.display.width,
@@ -616,22 +1289,8 @@ fn graphics_page_controls_change_the_settings() {
     let mut h = Harness::new("graphics");
     h.open_settings(Tab::Graphics);
 
-    h.click(Id::new("fps_cap").with(2usize));
-    assert_eq!(
-        h.state.settings.graphics.framerate_cap,
-        FramerateCap::Custom
-    );
-    let before = h.state.settings.graphics.framerate_custom;
-    h.click(Id::new("fps_custom").with(1i32));
-    assert_eq!(h.state.settings.graphics.framerate_custom, before + 5);
-    h.click(Id::new("fps_custom").with(-1i32));
-    h.click(Id::new("fps_custom").with(-1i32));
-    assert_eq!(h.state.settings.graphics.framerate_custom, before - 5);
-
-    h.click(Id::new("vsync").with(1usize));
-    assert!(h.state.settings.graphics.vsync.on());
-    h.click(Id::new("interpolation").with(0usize));
-    assert!(!h.state.settings.graphics.frame_interpolation);
+    // The frame rate is the Display page's now.
+    assert!(h.ctx.read_response(Id::new("fps_cap").with(0usize)).is_none());
     h.click(Id::new("msaa").with(3usize));
     assert_eq!(h.state.settings.graphics.msaa, 8);
     h.click(Id::new("anisotropy").with(0usize));
@@ -663,16 +1322,6 @@ fn graphics_page_controls_change_the_settings() {
     assert!(h.state.settings.graphics.dump_textures);
     h.click(Id::new("dump_textures").with(0usize));
     assert!(!h.state.settings.graphics.dump_textures);
-    h.click(Id::new("performance_overlay").with(2usize));
-    assert_eq!(
-        h.state.settings.graphics.performance_overlay,
-        sb4_settings::PerformanceOverlay::Dev
-    );
-    h.click(Id::new("performance_overlay").with(1usize));
-    assert_eq!(
-        h.state.settings.graphics.performance_overlay,
-        sb4_settings::PerformanceOverlay::Fps
-    );
     // There is no graphics API to choose: the game draws with Vulkan.
     assert!(h.ctx.read_response(Id::new("api").with(0usize)).is_none());
 
@@ -698,6 +1347,32 @@ fn graphics_page_controls_change_the_settings() {
         "middle of the track gave {scale}"
     );
     assert_eq!(scale % 0.25, 0.0);
+    assert_eq!(h.state.settings.graphics.internal_resolution, sb4_settings::InternalResolution::Scale);
+
+    // With an upscaler (FSR, where it runs): no MSAA (the upscaler is the anti-aliasing), the
+    // size drawn as a share, and the player's own share only once it is chosen. None of it
+    // changes the other sizes.
+    if cfg!(any(windows, target_os = "linux")) {
+    h.state.kits = Some(fake_fsr_kit(&h));
+    h.state.settings.graphics.upscaler = sb4_settings::Upscaler::Fsr;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.ctx.read_response(Id::new("render_resolution")).is_some(), "the share list");
+    assert!(h.ctx.read_response(Id::new("msaa").with(0usize)).is_none());
+    assert!(h.ctx.read_response(Id::new("internal_scale")).is_none());
+    assert!(h.ctx.read_response(Id::new("upscale_scale")).is_none());
+    let list = Id::new("render_resolution");
+    h.click(list);
+    let own = sb4_settings::UpscaleQuality::ALL.iter().position(|q| *q == sb4_settings::UpscaleQuality::Custom).unwrap();
+    h.click(list.with(("item", own)));
+    assert_eq!(h.state.settings.graphics.upscale_quality, sb4_settings::UpscaleQuality::Custom);
+    let internal = (h.state.settings.graphics.internal_resolution, h.state.settings.graphics.internal_scale);
+    let track = h.rect(Id::new("upscale_scale"));
+    let y = track.center().y;
+    h.drag(Pos2::new(track.right() - 2.0, y), Pos2::new(track.left() + 2.0, y));
+    assert_eq!(h.state.settings.graphics.upscale_scale, 1.0 / sb4_settings::MAX_UPSCALE_RATIO);
+    assert_eq!((h.state.settings.graphics.internal_resolution, h.state.settings.graphics.internal_scale), internal, "the upscaler's size is its own");
+    }
 
     // "Reset This Page" puts graphics back and leaves other pages alone.
     h.state.settings.audio.master_volume = 0.3;
@@ -706,28 +1381,51 @@ fn graphics_page_controls_change_the_settings() {
     assert_eq!(h.state.settings.audio.master_volume, 0.3);
 }
 
-/// Off Windows the kits are Windows programs, so none is offered, fetched or not.
-#[cfg(not(windows))]
-#[test]
-fn no_upscaler_is_offered_off_windows() {
-    let mut h = Harness::new("upscaler-off-windows");
+/// FSR's kit, fetched whole, with its Linux library beside it (which Windows does not look at).
+fn fake_fsr_kit(h: &Harness) -> PathBuf {
     let kits = h.game.join("kits");
     std::fs::create_dir_all(kits.join("fsr")).unwrap();
+    std::fs::write(kits.join("fsr").join(sb4_hd::FSR_LINUX_LIBRARY), b"").unwrap();
     std::fs::write(kits.join("fsr").join(sb4_hd::KIT_STAMP), b"").unwrap();
+    kits
+}
+
+/// Off Windows the kits are Windows programs, so none of theirs is offered, fetched or not: FSR
+/// is, as the game's own passes (on Linux AMD's, where its Linux library is there; see
+/// `linux_offers_fsr_with_its_linux_library`), and on a Mac Apple's MetalFX too.
+#[cfg(not(windows))]
+#[test]
+fn fsr_alone_is_offered_off_windows() {
+    let mut h = Harness::new("upscaler-off-windows");
+    let kits = h.game.join("kits");
+    for kit in ["fsr", "xess", "dlss"] {
+        std::fs::create_dir_all(kits.join(kit)).unwrap();
+        std::fs::write(kits.join(kit).join(sb4_hd::KIT_STAMP), b"").unwrap();
+    }
     h.state.kits = Some(kits);
     h.state.gpus = vec!["NVIDIA GeForce RTX 4080".into()];
     h.open_settings(Tab::Graphics);
-    assert!(h.ctx.read_response(Id::new("upscaler").with(0usize)).is_none(), "no upscaler row");
+    h.click(Id::new("upscaler").with(1usize));
+    assert_eq!(h.state.settings.graphics.upscaler, sb4_settings::Upscaler::Fsr);
+    if cfg!(target_os = "macos") {
+        h.click(Id::new("upscaler").with(2usize));
+        assert_eq!(h.state.settings.graphics.upscaler, sb4_settings::Upscaler::MetalFx);
+        assert!(h.ctx.read_response(Id::new("upscaler").with(3usize)).is_none(), "Off, FSR and MetalFX only");
+    } else {
+        assert!(h.ctx.read_response(Id::new("upscaler").with(2usize)).is_none(), "Off and FSR only");
+    }
     assert!(h.ctx.read_response(Id::new("ray_reconstruction").with(1usize)).is_none(), "no Ray Reconstruction");
 }
 
 #[cfg(windows)]
 #[test]
-fn an_upscaler_is_offered_once_its_kit_is_fetched_and_then_stands_in_for_msaa() {
+fn fsr_is_offered_with_or_without_its_kit_and_stands_in_for_msaa() {
     let mut h = Harness::new("upscaler");
+    // No kit: FSR is the game's own passes.
     h.state.kits = None;
     h.open_settings(Tab::Graphics);
-    assert!(h.ctx.read_response(Id::new("upscaler").with(0usize)).is_none(), "no kit, no upscaler row");
+    assert!(h.ctx.read_response(Id::new("upscaler").with(1usize)).is_some(), "FSR needs no kit");
+    assert!(h.ctx.read_response(Id::new("upscaler").with(2usize)).is_none(), "Off and FSR only");
 
     // FSR's kit fetched (whole: its stamp written last), XeSS's not.
     let kits = h.game.join("kits");
@@ -739,14 +1437,73 @@ fn an_upscaler_is_offered_once_its_kit_is_fetched_and_then_stands_in_for_msaa() 
     assert!(h.ctx.read_response(Id::new("upscaler").with(2usize)).is_none(), "Off and FSR only");
     h.click(Id::new("upscaler").with(1usize));
     assert_eq!(h.state.settings.graphics.upscaler, sb4_settings::Upscaler::Fsr);
-    // While it is on it is the anti-aliasing: MSAA waits.
+    // While it is on it is the anti-aliasing: there is no MSAA row, and MSAA keeps its level.
     let msaa = h.state.settings.graphics.msaa;
-    h.click(Id::new("msaa").with(0usize));
+    assert!(h.ctx.read_response(Id::new("msaa").with(0usize)).is_none(), "no MSAA row beside FSR");
     assert_eq!(h.state.settings.graphics.msaa, msaa);
     h.click(Id::new("upscaler").with(0usize));
     assert_eq!(h.state.settings.graphics.upscaler, sb4_settings::Upscaler::Off);
     h.click(Id::new("msaa").with(0usize));
     assert_eq!(h.state.settings.graphics.msaa, 1);
+}
+
+/// FSR 4 is offered with AMD's kit and a Radeon RX 6000 or newer among the cards, and by neither alone;
+/// chosen, it has FSR's rows, is kept in the settings file, and where it is not offered but is what the
+/// file says, FSR 3.1's rows stand in for it.
+#[cfg(windows)]
+#[test]
+fn fsr4_is_offered_with_amds_kit_and_a_radeon_and_kept() {
+    use sb4_settings::{FrameGeneration, Upscaler};
+    let mut h = Harness::new("fsr4");
+    let kits = h.game.join("kits");
+    std::fs::create_dir_all(kits.join("fsr")).unwrap();
+    std::fs::write(kits.join("fsr").join(sb4_hd::KIT_STAMP), b"").unwrap();
+    std::fs::write(kits.join("fsr").join(sb4_hd::frame_generation_program("fsr").unwrap()), b"").unwrap();
+    let fsr4 = Id::new("upscaler").with(2usize);
+
+    // The kit and an NVIDIA card alone, or the processor's own graphics: Off and FSR 3.1.
+    for cards in [vec!["NVIDIA GeForce RTX 5090".to_string()], vec!["AMD Radeon(TM) Graphics".to_string()], vec![]] {
+        h.state.kits = Some(kits.clone());
+        h.state.gpus = cards.clone();
+        h.open_settings(Tab::Graphics);
+        h.frame(vec![]);
+        assert!(h.ctx.read_response(fsr4).is_none(), "no Radeon RX among {cards:?}: Off and FSR 3.1 only");
+    }
+    // A Radeon without the kit: nor.
+    h.state.kits = None;
+    h.state.gpus = vec!["AMD Radeon RX 7900 XT".into()];
+    h.frame(vec![]);
+    assert!(h.ctx.read_response(fsr4).is_none(), "no kit, no FSR 4");
+
+    // Both: it is the third in the list (Off, FSR 3.1, FSR 4), and chosen it has FSR's rows.
+    h.state.kits = Some(kits.clone());
+    h.state.gpus = vec!["NVIDIA GeForce RTX 5090".into(), "AMD Radeon RX 7900 XT".into()];
+    h.frame(vec![]);
+    assert!(h.ctx.read_response(Id::new("upscaler").with(3usize)).is_none(), "Off, FSR 3.1 and FSR 4 only");
+    h.click(fsr4);
+    assert_eq!(h.state.settings.graphics.upscaler, Upscaler::Fsr4);
+    assert!(h.ctx.read_response(Id::new("msaa").with(0usize)).is_none(), "it is the anti-aliasing");
+    assert!(h.ctx.read_response(Id::new("render_resolution")).is_some(), "the share list");
+    assert!(h.ctx.read_response(Id::new("internal_scale")).is_none());
+    h.click(Id::new("frame_generation").with(1usize));
+    assert_eq!(h.state.settings.graphics.frame_generation, FrameGeneration::Fsr, "FSR 3 frame generation goes with it");
+    // Kept over a restart.
+    h.state.save().unwrap();
+    let on_disk = Settings::load_from(&h.state.settings_path).unwrap();
+    assert_eq!((on_disk.graphics.upscaler, on_disk.graphics.frame_generation), (Upscaler::Fsr4, FrameGeneration::Fsr));
+    assert!(std::fs::read_to_string(&h.state.settings_path).unwrap().contains("upscaler = \"fsr4\""));
+
+    // The Radeon gone (the file went to another PC): FSR 4 is still the choice, and FSR 3.1's rows are there.
+    h.state.gpus = vec!["NVIDIA GeForce RTX 5090".into()];
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.state.settings.graphics.upscaler, Upscaler::Fsr4, "not changed behind the player's back");
+    assert!(h.ctx.read_response(Id::new("msaa").with(0usize)).is_none(), "FSR 3.1 stands in: no MSAA row");
+    assert!(h.ctx.read_response(Id::new("render_resolution")).is_some(), "its share list");
+    assert!(h.ctx.read_response(Id::new("frame_generation").with(1usize)).is_some(), "and its frame generation");
+    // The list has FSR 4 in it still, so that it can be put back to Off.
+    h.click(Id::new("upscaler").with(0usize));
+    assert_eq!(h.state.settings.graphics.upscaler, Upscaler::Off);
 }
 
 /// DLSS is offered where its kit was fetched and there is an NVIDIA card; NVIDIA is credited
@@ -761,11 +1518,17 @@ fn dlss_is_offered_with_its_kit_on_an_nvidia_card_and_credited_with_its_kit() {
     h.state.kits = Some(kits.clone());
     h.state.gpus = vec!["AMD Radeon RX 7900 XTX".into()];
     h.open_settings(Tab::Graphics);
-    assert!(h.ctx.read_response(Id::new("upscaler").with(0usize)).is_none(), "no NVIDIA card, no DLSS");
+    assert!(h.ctx.read_response(Id::new("upscaler").with(2usize)).is_none(), "no NVIDIA card, no DLSS: Off and FSR only");
     h.state.gpus.push("NVIDIA GeForce RTX 4080".into());
     h.frame(vec![]);
-    h.click(Id::new("upscaler").with(1usize));
-    assert_eq!(h.state.settings.graphics.upscaler, sb4_settings::Upscaler::Dlss);
+    let dlss = sb4_settings::Upscaler::Dlss;
+    for place in 1..3usize {
+        h.click(Id::new("upscaler").with(place));
+        if h.state.settings.graphics.upscaler == dlss {
+            break;
+        }
+    }
+    assert_eq!(h.state.settings.graphics.upscaler, dlss);
 
     // The credit is drawn (the launcher draws text with the game's font, as shapes of its own).
     let mut h = updates_harness("dlss-credit", "uptodate");
@@ -792,16 +1555,20 @@ fn path_tracing_is_offered_where_a_card_traces_rays() {
     assert!(h.state.settings.graphics.path_tracing);
     h.click(Id::new("path_tracing_bounces").with(3usize));
     assert_eq!(h.state.settings.graphics.path_tracing_bounces, 4);
+    // (Materials are always on: there is no row for them.)
+    assert!(h.ctx.read_response(Id::new("path_tracing_materials").with(0usize)).is_none(), "no Materials row");
     h.click(Id::new("path_tracing").with(0usize));
     assert!(!h.state.settings.graphics.path_tracing);
-    // DLSS Ray Reconstruction denoises it where DLSS is offered (on by default, for DLSS).
+    // DLSS Ray Reconstruction denoises it where DLSS is offered (on by default, for DLSS): on
+    // Windows, and on x86-64 Linux through NVIDIA's driver.
     assert!(h.ctx.read_response(Id::new("ray_reconstruction").with(1usize)).is_none(), "no DLSS, no Ray Reconstruction");
-    if !cfg!(windows) {
+    if !cfg!(any(windows, all(target_os = "linux", target_arch = "x86_64"))) {
         return;
     }
     let kits = h.game.join("kits");
     std::fs::create_dir_all(kits.join("dlss")).unwrap();
     std::fs::write(kits.join("dlss").join(sb4_hd::KIT_STAMP), b"").unwrap();
+    std::fs::write(kits.join("dlss").join(sb4_hd::DLSS_LINUX_LIBRARY), b"").unwrap();
     h.state.kits = Some(kits);
     h.state.gpus = vec!["NVIDIA GeForce RTX 4080".into()];
     h.frame(vec![]);
@@ -810,11 +1577,61 @@ fn path_tracing_is_offered_where_a_card_traces_rays() {
     assert!(!h.state.settings.graphics.ray_reconstruction);
 }
 
-/// A Mac offers no upscaler, frame generation or path tracing, whatever it has beside it, and its
-/// own Low latency in the place of Reflex.
+/// Linux offers FSR's upscaler where the kit has its Linux library, and no frame generation.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_offers_fsr_with_its_linux_library() {
+    let mut h = Harness::new("upscaler-linux-fsr");
+    let kits = h.game.join("kits");
+    std::fs::create_dir_all(kits.join("fsr")).unwrap();
+    std::fs::write(kits.join("fsr").join(sb4_hd::KIT_STAMP), b"").unwrap();
+    std::fs::write(kits.join("fsr").join(sb4_hd::FSR_LINUX_LIBRARY), b"").unwrap();
+    std::fs::write(kits.join("fsr").join(sb4_hd::frame_generation_program("fsr").unwrap()), b"").unwrap();
+    h.state.kits = Some(kits);
+    h.open_settings(Tab::Graphics);
+    assert!(h.ctx.read_response(Id::new("upscaler").with(1usize)).is_some(), "FSR, beside Off");
+    h.click(Id::new("upscaler").with(1usize));
+    assert_eq!(h.state.settings.graphics.upscaler, sb4_settings::Upscaler::Fsr);
+    assert!(h.ctx.read_response(Id::new("frame_generation").with(1usize)).is_none(), "no frame generation");
+}
+
+/// x86-64 Linux offers DLSS where its kit has NVIDIA's Linux library and there is an NVIDIA card,
+/// with Ray Reconstruction for the path tracer and no frame generation.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn linux_offers_dlss_with_its_linux_library_on_an_nvidia_card() {
+    let mut h = Harness::new("upscaler-linux-dlss");
+    let kits = h.game.join("kits");
+    std::fs::create_dir_all(kits.join("dlss")).unwrap();
+    std::fs::write(kits.join("dlss").join(sb4_hd::KIT_STAMP), b"").unwrap();
+    // (Windows' frame generation plugin, were it there, is not Linux's.)
+    std::fs::write(kits.join("dlss").join("sl.dlss_g.dll"), b"").unwrap();
+    h.state.kits = Some(kits.clone());
+    h.state.gpus = vec!["NVIDIA GeForce RTX 4080".into()];
+    h.state.ray_tracing = true;
+    h.open_settings(Tab::Graphics);
+    assert!(h.ctx.read_response(Id::new("upscaler").with(2usize)).is_none(), "the kit without its Linux library: Off and FSR only");
+    std::fs::write(kits.join("dlss").join(sb4_hd::DLSS_LINUX_LIBRARY), b"").unwrap();
+    // (The kits are looked at with the paths, not at every frame.)
+    h.state.forget_kit_files();
+    h.state.gpus = vec!["AMD Radeon RX 7900 XTX".into()];
+    h.frame(vec![]);
+    assert!(h.ctx.read_response(Id::new("upscaler").with(2usize)).is_none(), "no NVIDIA card, no DLSS");
+    h.state.gpus = vec!["NVIDIA GeForce RTX 4080".into()];
+    h.frame(vec![]);
+    h.click(Id::new("upscaler").with(2usize));
+    assert_eq!(h.state.settings.graphics.upscaler, sb4_settings::Upscaler::Dlss);
+    assert!(h.ctx.read_response(Id::new("frame_generation").with(1usize)).is_none(), "no frame generation");
+    h.click(Id::new("path_tracing").with(1usize));
+    h.frame(vec![]);
+    assert!(h.ctx.read_response(Id::new("ray_reconstruction").with(1usize)).is_some(), "Ray Reconstruction");
+}
+
+/// A Mac offers FSR and MetalFX and none of the kits' upscalers, no frame generation or path
+/// tracing, whatever it has beside it, and its own Low latency in the place of Reflex.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_mac_offers_no_upscaler_and_no_path_tracing() {
+fn a_mac_offers_fsr_and_metalfx_and_no_path_tracing() {
     let mut h = Harness::new("mac-kits");
     let kits = h.game.join("kits");
     for kit in ["fsr", "xess", "dlss"] {
@@ -825,8 +1642,10 @@ fn a_mac_offers_no_upscaler_and_no_path_tracing() {
     h.state.gpus = vec!["NVIDIA GeForce RTX 4080".into()];
     h.state.ray_tracing = false;
     h.open_settings(Tab::Graphics);
-    assert!(h.ctx.read_response(Id::new("upscaler").with(0usize)).is_none(), "no upscaler row");
+    assert!(h.ctx.read_response(Id::new("upscaler").with(2usize)).is_some(), "Off, FSR and MetalFX");
+    assert!(h.ctx.read_response(Id::new("upscaler").with(3usize)).is_none(), "no XeSS or DLSS");
     assert!(h.ctx.read_response(Id::new("path_tracing").with(1usize)).is_none(), "no path tracing");
+    h.open_settings(Tab::Display);
     assert!(h.ctx.read_response(Id::new("reflex").with(0usize)).is_some(), "the Low latency row");
     assert!(!crate::state::settings_tabs().contains(&Tab::Vr));
 }
@@ -850,9 +1669,8 @@ fn display_page_lists_and_choices_work() {
     h.click(Id::new("hud").with(1usize));
     assert_eq!(h.state.settings.display.hud, HudPlacement::Edges);
 
-    // The custom ratio steppers only respond when "Custom" is selected.
-    h.click(Id::new("aspect_w").with(1i32));
-    assert_eq!(h.state.settings.display.custom_aspect_width, 21.0);
+    // The ratio's own numbers are shown only when "Other" is chosen.
+    assert!(h.ctx.read_response(Id::new("aspect_w").with(1i32)).is_none());
     let custom = AspectRatio::ALL.iter().position(|a| *a == AspectRatio::Custom).unwrap();
     h.click(Id::new("aspect").with(custom));
     h.click(Id::new("aspect_w").with(1i32));
@@ -860,13 +1678,30 @@ fn display_page_lists_and_choices_work() {
     assert_eq!(h.state.settings.display.custom_aspect_width, 22.0);
     assert_eq!(h.state.settings.display.custom_aspect_height, 8.0);
 
-    // With the keys: Left and Right change the first number, and after Enter the second.
+    // A window's size: one of the screen's sizes, no larger than the screen, or one of its own.
+    let monitor = h.state.monitors[0].clone();
+    let sizes: Vec<(u32, u32)> =
+        monitor.resolutions().into_iter().filter(|&(w, h)| w <= monitor.current.width && h <= monitor.current.height).collect();
+    let list = Id::new("resolution");
+    h.click(list);
+    assert!(h.state.popup.is_some(), "clicking the field opens the list");
+    h.click(list.with(("item", 0usize)));
+    assert!(h.state.popup.is_none(), "picking an item closes the list");
+    assert_eq!((h.state.settings.display.width, h.state.settings.display.height), sizes[0]);
+    assert!(h.ctx.read_response(Id::new("window_width")).is_none(), "a listed size has no width row");
+    h.click(list);
+    h.click(list.with(("item", sizes.len())));
+    assert_eq!((h.state.settings.display.width, h.state.settings.display.height), sizes[0], "Other size keeps the size");
+    h.frame(vec![]);
+    assert!(h.ctx.read_response(Id::new("window_width")).is_some(), "and shows its width and height");
+
+    // With the keys: Left and Right change the ratio's first number, and after Enter the second.
+    h.click(list);
+    h.click(list.with(("item", 0usize)));
     h.pointer_away();
     h.state.enter_panel();
-    // Below the window mode, a listed monitor's five rows (monitor, resolution, width, height and
-    // refresh rate), then the aspect ratio.
-    let ratio_row = 7;
-    h.state.row = ratio_row;
+    // Below the window mode, the monitor and the window size, then the aspect ratio and its numbers.
+    h.state.row = 4;
     h.frame(vec![]);
     h.key(Key::ArrowRight);
     assert_eq!((h.state.settings.display.custom_aspect_width, h.state.settings.display.custom_aspect_height), (23.0, 8.0));
@@ -880,41 +1715,52 @@ fn display_page_lists_and_choices_work() {
     h.key(Key::Escape);
     h.state.settings.display.custom_aspect_height = 8.0;
 
-    // The resolution list holds the real monitor's modes; picking one sets width and height.
-    let resolutions = h.state.monitors[0].resolutions();
-    let list = Id::new("resolution");
-    h.click(list);
-    assert!(
-        h.state.popup.is_some(),
-        "clicking the field opens the list"
-    );
-    let visible = (resolutions.len() - 1).min(5);
-    h.click(list.with(("item", visible)));
-    assert!(h.state.popup.is_none(), "picking an item closes the list");
-    assert_eq!(
-        (
-            h.state.settings.display.width,
-            h.state.settings.display.height
-        ),
-        resolutions[visible]
-    );
+    // Fullscreen: one list of the screen's modes, each a size and a refresh rate.
+    h.click(Id::new("window_mode").with(2usize));
+    assert_eq!(h.state.settings.display.window_mode, WindowMode::Fullscreen);
+    assert!(h.ctx.read_response(list).is_none());
+    let modes = Id::new("screen_mode");
+    h.click(modes);
+    h.click(modes.with(("item", 1usize)));
+    assert!(h.state.popup.is_none());
+    assert_ne!(h.state.settings.display.refresh_rate, 0, "a mode with its refresh rate");
 
     // Clicking outside an open list closes it without changing anything.
     let before = h.state.settings.display.clone();
-    h.click(Id::new("refresh"));
+    h.click(modes);
     assert!(h.state.popup.is_some());
     h.click_at(Pos2::new(SCREEN.right() - 30.0, SCREEN.bottom() - 30.0));
     assert!(h.state.popup.is_none());
     assert_eq!(h.state.settings.display, before);
 
+    // Borderless: the monitor's size, and no size rows.
+    h.click(Id::new("window_mode").with(1usize));
+    assert_eq!(h.state.settings.display.window_mode, WindowMode::Borderless);
+    assert!(h.ctx.read_response(list).is_none() && h.ctx.read_response(modes).is_none());
+
     // The monitor list sets both the index and the device name.
     h.click(Id::new("monitor"));
     h.click(Id::new("monitor").with(("item", 0usize)));
     assert_eq!(h.state.settings.display.monitor, 0);
-    assert_eq!(
-        h.state.settings.display.monitor_name,
-        h.state.monitors[0].device
-    );
+    assert_eq!(h.state.settings.display.monitor_name, h.state.monitors[0].device);
+
+    // The frame rate: its own cap shown only when chosen, VSync, interpolation and the counter.
+    assert!(h.ctx.read_response(Id::new("fps_custom").with(1i32)).is_none());
+    h.click(Id::new("fps_cap").with(2usize));
+    assert_eq!(h.state.settings.graphics.framerate_cap, FramerateCap::Custom);
+    let before = h.state.settings.graphics.framerate_custom;
+    // A frame a second a step.
+    h.click(Id::new("fps_custom").with(1i32));
+    assert_eq!(h.state.settings.graphics.framerate_custom, before + 1);
+    h.click(Id::new("fps_custom").with(-1i32));
+    h.click(Id::new("fps_custom").with(-1i32));
+    assert_eq!(h.state.settings.graphics.framerate_custom, before - 1);
+    h.click(Id::new("vsync").with(1usize));
+    assert!(h.state.settings.graphics.vsync.on());
+    h.click(Id::new("interpolation").with(0usize));
+    assert!(!h.state.settings.graphics.frame_interpolation);
+    h.click(Id::new("performance_overlay").with(2usize));
+    assert_eq!(h.state.settings.graphics.performance_overlay, sb4_settings::PerformanceOverlay::Dev);
 }
 
 #[test]
@@ -1032,7 +1878,19 @@ fn controls_page_binds_clears_and_resets() {
     h.frame(vec![]);
     assert_eq!(h.state.settings.input.gamepad.get(Action::Z), None);
 
-    // The reset buttons restore each device's defaults separately.
+    // The reset buttons, at the page's end, restore each device's defaults separately. (The
+    // page is longer than the window: its end is pulled into view by the scroll bar.)
+    let pull = |h: &mut Harness, by: f32| {
+        let handle = h.ctx.data(|d| d.get_temp::<Rect>(Id::new("scroll_bar_handle"))).expect("the page is long enough to scroll").center();
+        let to = pos2(handle.x, handle.y + by);
+        h.frame(vec![Event::PointerMoved(handle)]);
+        h.frame(vec![Harness::press(handle, true)]);
+        h.frame(vec![Event::PointerMoved(to)]);
+        h.frame(vec![Event::PointerMoved(to)]);
+        h.frame(vec![Harness::press(to, false)]);
+        h.frame(vec![]);
+    };
+    pull(&mut h, 600.0);
     h.click(Id::new("reset_keys"));
     assert_eq!(
         h.state.settings.input.keyboard,
@@ -1045,8 +1903,10 @@ fn controls_page_binds_clears_and_resets() {
         Settings::default().input.gamepad
     );
 
-    // Swap A and B: the pad's bottom and right buttons change places, and back.
+    // Swap A and B (back up the page): the pad's bottom and right buttons change places, and
+    // back.
     use sb4_settings::{GamepadBind, PadButton};
+    pull(&mut h, -100.0);
     h.click(Id::new("swap_ab"));
     assert_eq!(h.state.settings.input.gamepad.get(Action::A), Some(GamepadBind::Button(PadButton::East)));
     assert_eq!(h.state.settings.input.gamepad.alt(Action::B), Some(GamepadBind::Button(PadButton::South)));
@@ -1058,7 +1918,7 @@ fn controls_page_binds_clears_and_resets() {
 #[test]
 fn music_screen_switches_tracks_and_remembers_them() {
     let mut h = Harness::new("music");
-    h.click(Id::new("home_menu").with(4usize));
+    h.click(Id::new("home_menu").with(5usize));
     assert_eq!(h.state.screen, Screen::Music);
 
     h.click(Id::new(("track", 1usize)));
@@ -1196,7 +2056,7 @@ fn bar_on(h: &Harness, menu: &str) -> Option<usize> {
 #[test]
 fn the_pointer_lights_menu_items_without_turning_pages() {
     let mut h = Harness::new("hover");
-    h.click(Id::new("home_menu").with(3usize));
+    h.click(Id::new("home_menu").with(4usize));
     assert_eq!((h.state.screen, h.state.tab), (Screen::Settings, Tab::Display));
     let menu = |i: usize| Id::new("settings_menu").with(i);
 
@@ -1250,7 +2110,7 @@ fn the_pointer_lights_menu_items_without_turning_pages() {
 fn a_menus_bar_stays_where_the_pointer_left_it() {
     let mut h = Harness::new("stays");
     let item = |i: usize| Id::new("home_menu").with(i);
-    for i in [3usize, 1] {
+    for i in [4usize, 2] {
         h.hover(item(i));
         h.pointer_away();
         for _ in 0..3 {
@@ -1260,27 +2120,27 @@ fn a_menus_bar_stays_where_the_pointer_left_it() {
     }
     // Escape goes to Quit; pointed away from it, Escape goes back to it instead of quitting.
     h.key(Key::Escape);
-    assert_eq!((bar_on(&h, "home_menu"), h.state.want_quit), (Some(6), false));
+    assert_eq!((bar_on(&h, "home_menu"), h.state.want_quit), (Some(7), false));
     h.hover(item(0));
     h.pointer_away();
     h.frame(vec![]);
     assert_eq!(bar_on(&h, "home_menu"), Some(0));
     h.key(Key::Escape);
-    assert_eq!((bar_on(&h, "home_menu"), h.state.want_quit), (Some(6), false));
+    assert_eq!((bar_on(&h, "home_menu"), h.state.want_quit), (Some(7), false));
     h.key(Key::Escape);
     assert!(h.state.want_quit);
     h.state.want_quit = false;
     // With the pointer only resting on Quit, the first Escape goes there and the second quits.
     h.hover(item(0));
-    h.hover(item(6));
+    h.hover(item(7));
     h.key(Key::Escape);
-    assert_eq!((bar_on(&h, "home_menu"), h.state.want_quit), (Some(6), false));
+    assert_eq!((bar_on(&h, "home_menu"), h.state.want_quit), (Some(7), false));
     h.key(Key::Escape);
     assert!(h.state.want_quit);
     h.state.want_quit = false;
 
     // A screen left and opened again has its bar on its cursor, not where the pointer was.
-    h.click(item(3));
+    h.click(item(5));
     assert_eq!(h.state.screen, Screen::Music);
     h.hover(Id::new("music_menu").with(1usize));
     h.pointer_away();
@@ -1380,8 +2240,10 @@ fn the_scroll_bar_handle_follows_the_pointer() {
 fn going_into_a_page_with_the_keys_changes_no_setting() {
     let mut h = Harness::new("enter_page");
     h.pointer_away();
-    h.key(Key::ArrowDown);
-    h.key(Key::ArrowDown);
+    // Settings: past Archipelago, Game Files and Mods.
+    for _ in 0..4 {
+        h.key(Key::ArrowDown);
+    }
     h.key(Key::Enter);
     assert_eq!(h.state.screen, Screen::Settings);
     for tab in crate::state::settings_tabs().iter().copied() {
@@ -1413,7 +2275,7 @@ fn saves_harness(name: &str) -> (Harness, crate::saves::Place, PathBuf) {
     h.state.saves.nand = Some(nand.clone());
     h.state.saves.dolphin_roots = Some(vec![dolphin.clone()]);
     h.state.saves.own_game_only = true;
-    let place = Place { nand, backups: backups_beside(&h.state.settings_path) };
+    let place = Place { nand, backups: backups_beside(&h.state.settings_path), version: sb4_settings::Region::NorthAmerica };
     // A console that has been played has the picture file the game keeps beside its save.
     put(&place.data_dir().join("banner.bin"), &crate::saves::made::picture());
     h.click(Id::new("home_menu").with(2usize));
@@ -1711,6 +2573,14 @@ fn a_consoles_locked_save_is_opened_once_the_players_key_file_is_chosen() {
     h.state.chose_save_key(dolphin.join("data.bin"), 3.0);
     h.state.import_from(&archive);
     assert!(h.state.modal.take().unwrap().lines.join(" ").contains("key file"));
+    // A save that is not locked needs none, and is not held up by one that is gone.
+    h.state.settings.game.save_key = Some(dolphin.join("gone.bin"));
+    let plain = dolphin.join("plain").join("GameData.bin");
+    std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+    put(&plain, &made_save(3, 1767));
+    h.state.import_from(&plain);
+    assert!(h.state.modal.take().is_none_or(|modal| !modal.lines.join(" ").contains("key file")));
+    assert!(h.state.saves.busy(), "the question to replace the save is up");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1721,7 +2591,9 @@ fn a_consoles_locked_save_is_opened_once_the_players_key_file_is_chosen() {
 /// measure text in the game's own font: the test folder's block font is much wider than it, so
 /// text can only be measured against its room in the real one.
 fn extracted_game() -> Option<GameDir> {
-    GameDir::locate(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../extracted"))
+    // (`SB4_TEST_GAME`: an extracted game elsewhere than the checkout.)
+    let folder = std::env::var_os("SB4_TEST_GAME").map(PathBuf::from).unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../extracted"));
+    GameDir::locate(&folder)
 }
 
 /// The launcher's window sizes: its smallest, the size it opens at, and screens from 16:9 to
@@ -1736,6 +2608,11 @@ const WINDOW_SIZES: [(f32, f32); 7] = [
     (3840.0, 2160.0),
     (5120.0, 1440.0),
 ];
+
+/// The sizes the sweeps look at: a window's, or while the launcher is a phone's, a phone's.
+fn window_sizes() -> &'static [(f32, f32)] {
+    if sb4_look::ui::phone() { &phone::PHONE_SIZES } else { &WINDOW_SIZES }
+}
 
 thread_local! {
     /// Every text the watched frames drew, to make sure the sweep reached what it means to.
@@ -1830,21 +2707,23 @@ fn test_devices(state: &mut State) {
 fn sweep_launcher(h: &mut Harness) -> Vec<Short> {
     let mut found = Vec::new();
     let lists: Vec<(Tab, &[&str])> = [
-        (Tab::Display, &["monitor", "resolution", "refresh"][..]),
-        (Tab::Graphics, &["upscale_quality", "internal_resolution", "gpu"]),
+        (Tab::Display, &["monitor", "resolution", "screen_mode"][..]),
+        (Tab::Graphics, &["upscaler", "render_resolution", "gpu"]),
         (Tab::Audio, &["audio_device"]),
-        (Tab::Controls, &["prompts"]),
-        (Tab::Game, &[]),
+        (Tab::Controls, &["co_star", "prompts"]),
+        (Tab::Game, &["language"]),
         (Tab::Vr, &["vr_theme", "vr_resolution"]),
     ]
     .into_iter()
     .filter(|(tab, _)| crate::state::settings_tabs().contains(tab))
     .collect();
-    for size in WINDOW_SIZES {
-        for screen in [Screen::Home, Screen::Files, Screen::Music, Screen::Updates] {
+    for &size in window_sizes() {
+        // (A phone has no Updates screen: a new version is a new app.)
+        for screen in [Screen::Home, Screen::Files, Screen::Music, Screen::Updates].into_iter().filter(|s| *s != Screen::Updates || !sb4_look::ui::phone()) {
             h.state.screen = screen;
             found.extend(watched(h, size, &format!("{screen:?}")));
         }
+        found.extend(mods::sweep(h, size));
         h.state.game_running = true;
         found.extend(watched(h, size, "Playing now"));
         h.state.game_running = false;
@@ -1852,6 +2731,12 @@ fn sweep_launcher(h: &mut Harness) -> Vec<Short> {
         for (i, (tab, names)) in lists.iter().enumerate() {
             h.state.cursors[Screen::Settings.index()] = i;
             h.state.popup = None;
+            if sb4_look::ui::phone() {
+                // On a small screen the menu is up by itself, and then the page.
+                h.state.focus = Focus::Menu;
+                found.extend(watched(h, size, &format!("Settings menu at {tab:?}")));
+                h.state.focus = Focus::Panel;
+            }
             found.extend(watched(h, size, &format!("Settings {tab:?}")));
             assert_eq!(h.state.tab, *tab);
             for name in *names {
@@ -1860,6 +2745,7 @@ fn sweep_launcher(h: &mut Harness) -> Vec<Short> {
                 h.state.popup = None;
             }
         }
+        h.state.focus = Focus::Menu;
         h.state.screen = Screen::Home;
     }
     found
@@ -1875,7 +2761,7 @@ enum At {
 /// Looks at `at` in the state the harness is in, at each window size.
 fn look_at(h: &mut Harness, state: &str, at: At) -> Vec<Short> {
     let mut found = Vec::new();
-    for size in WINDOW_SIZES {
+    for &size in window_sizes() {
         h.state.popup = None;
         match at {
             At::Screen(screen) => {
@@ -1885,6 +2771,9 @@ fn look_at(h: &mut Harness, state: &str, at: At) -> Vec<Short> {
             At::Page(tab, lists) => {
                 h.state.screen = Screen::Settings;
                 h.state.cursors[Screen::Settings.index()] = crate::state::settings_tabs().iter().position(|t| *t == tab).unwrap();
+                if sb4_look::ui::phone() {
+                    h.state.focus = Focus::Panel;
+                }
                 found.extend(watched(h, size, &format!("{state}: Settings {tab:?}")));
                 assert_eq!(h.state.tab, tab);
                 for name in lists {
@@ -1895,6 +2784,7 @@ fn look_at(h: &mut Harness, state: &str, at: At) -> Vec<Short> {
             }
         }
     }
+    h.state.focus = Focus::Menu;
     h.state.screen = Screen::Home;
     found
 }
@@ -1923,12 +2813,17 @@ fn reset(h: &mut Harness) {
     h.state.updates = crate::updates::Updates::new(&h.state.settings_path);
     h.state.extraction = None;
     h.state.files_scan = None;
+    h.state.hd = crate::hdpack::Manager::default();
+    h.state.app = Default::default();
+    if h.state.host.is_some() {
+        h.state.program = Some(crate::host::Program::Ready("libmain.so".into()));
+    }
 }
 
 /// A path of a usual length on someone's PC: paths can be of any length, and are broken onto
 /// more lines where they are too long for one.
 fn long_path(rest: &str) -> PathBuf {
-    PathBuf::from(format!(r"C:\Users\Someone\Documents\Starship Recomp\{rest}"))
+    PathBuf::from(format!(r"C:\Users\Someone\Documents\FaceShip Recomp\{rest}"))
 }
 
 /// The states the default settings do not show: other choices, the upscaler kits, the update
@@ -1939,8 +2834,8 @@ fn sweep_states(h: &mut Harness) -> Vec<Short> {
         InternalResolution, MouseButton, PadAxis, PadButton, PromptStyle, Reflex, ScreenCurve, Slot, Upscaler, Vsync,
     };
     let mut found = Vec::new();
-    let graphics = At::Page(Tab::Graphics, &["upscale_quality", "internal_resolution", "gpu"]);
-    let display = At::Page(Tab::Display, &["monitor", "resolution", "refresh"]);
+    let graphics = At::Page(Tab::Graphics, &["upscaler", "render_resolution", "gpu"]);
+    let display = At::Page(Tab::Display, &["monitor", "resolution", "screen_mode"]);
     let controls = At::Page(Tab::Controls, &["prompts"]);
 
     // Every upscaler's kit fetched, on an NVIDIA card: the upscaler row, its notes and Reflex.
@@ -1949,24 +2844,43 @@ fn sweep_states(h: &mut Harness) -> Vec<Short> {
         std::fs::create_dir_all(kits.join(kit)).unwrap();
         std::fs::write(kits.join(kit).join(sb4_hd::KIT_STAMP), b"").unwrap();
     }
-    for upscaler in [Upscaler::Off, Upscaler::Fsr, Upscaler::Xess, Upscaler::Dlss] {
+    std::fs::write(kits.join("fsr").join(sb4_hd::FSR_LINUX_LIBRARY), b"").unwrap();
+    for upscaler in [Upscaler::Off, Upscaler::Fsr, Upscaler::Fsr4, Upscaler::Xess, Upscaler::Dlss] {
         reset(h);
         h.state.kits = Some(kits.clone());
+        // (A Radeon beside the NVIDIA card, for FSR 4 to be offered.)
+        if !h.state.gpus.iter().any(|g| g.contains("RX 7900")) {
+            h.state.gpus.push("AMD Radeon RX 7900 XT".into());
+        }
         h.state.settings.graphics.upscaler = upscaler;
         h.state.settings.graphics.reflex = Reflex::Boost;
         found.extend(look_at(h, &format!("Kits, {upscaler:?}"), graphics));
     }
+    // FSR 4 chosen where there is no Radeon RX to run it: FSR 3.1 stands in, and the page says so.
+    reset(h);
+    h.state.kits = Some(kits.clone());
+    h.state.gpus.retain(|g| !g.contains("RX 7900"));
+    h.state.settings.graphics.upscaler = Upscaler::Fsr4;
+    found.extend(look_at(h, "FSR 4 without a Radeon", graphics));
     // An upscaler chosen whose kit was not fetched.
     reset(h);
     h.state.settings.graphics.upscaler = Upscaler::Dlss;
     found.extend(look_at(h, "No kit", graphics));
 
-    // The widest screens give the longest sizes in the internal resolution list.
+    // The widest screens give the longest sizes in the render resolution list and slider, with
+    // FSR (its own size too) and without.
     for (width, height) in [(3440, 1440), (5120, 1440), (7680, 4320)] {
-        reset(h);
-        h.state.settings.display.width = width;
-        h.state.settings.display.height = height;
-        found.extend(look_at(h, &format!("Screen {width}x{height}"), graphics));
+        for upscaler in [Upscaler::Off, Upscaler::Fsr] {
+            reset(h);
+            h.state.kits = Some(kits.clone());
+            h.state.settings.display.window_mode = WindowMode::Windowed;
+            h.state.settings.display.width = width;
+            h.state.settings.display.height = height;
+            h.state.settings.graphics.upscaler = upscaler;
+            h.state.settings.graphics.upscale_quality = sb4_settings::UpscaleQuality::Custom;
+            h.state.settings.graphics.upscale_scale = 0.99;
+            found.extend(look_at(h, &format!("Screen {width}x{height}, {upscaler:?}"), graphics));
+        }
     }
     // The longest values: an 8x multiple of a 4K screen, a 1000 fps cap, full sharpening.
     reset(h);
@@ -1979,6 +2893,7 @@ fn sweep_states(h: &mut Harness) -> Vec<Short> {
     h.state.settings.graphics.sharpening = 100;
     h.state.settings.graphics.vsync = Vsync::Half;
     found.extend(look_at(h, "Largest values", graphics));
+    found.extend(look_at(h, "Largest values", display));
     // The HD pack built, on and off; a texture pack and texture dumping with their folders.
     for on in [true, false] {
         reset(h);
@@ -1992,6 +2907,21 @@ fn sweep_states(h: &mut Harness) -> Vec<Short> {
         h.state.texture_dump = long_path(r"AppData\Roaming\sb4-recomp\Dump\Textures\SB4E01");
         found.extend(look_at(h, &format!("HD pack, textures {on}"), graphics));
     }
+
+    // The HD pack's rows and questions, in each state they can be in: on the Graphics page, and
+    // on the Updates screen, in a checkout and in a copy the setup program made. (On a phone no
+    // pack is made.)
+    let desk = !sb4_look::ui::phone();
+    for name in crate::hdpack::PRETENDS.into_iter().filter(|_| desk) {
+        reset(h);
+        assert!(crate::hdpack::pretend(&mut h.state.hd, name));
+        found.extend(look_at(h, &format!("HD pack {name}"), At::Page(Tab::Graphics, &[])));
+        assert!(crate::updates::pretend(&mut h.state.updates, "uptodate"));
+        found.extend(look_at(h, &format!("HD pack {name}"), At::Screen(Screen::Updates)));
+        assert!(crate::updates::pretend(&mut h.state.updates, "notcheckout"));
+        found.extend(look_at(h, &format!("HD pack {name}, no checkout"), At::Screen(Screen::Updates)));
+    }
+    reset(h);
 
     // A picture of another shape than the screen, both ways; a three-digit custom ratio; HDR
     // with ten bits and the brightest peak; a window.
@@ -2016,6 +2946,16 @@ fn sweep_states(h: &mut Harness) -> Vec<Short> {
     h.state.settings.display.hdr_paper_white = 0;
     h.state.settings.display.window_mode = WindowMode::Windowed;
     found.extend(look_at(h, "HDR, windowed", display));
+    // A window of a size of its own; fullscreen, with a mode of a given refresh rate.
+    reset(h);
+    h.state.settings.display.window_mode = WindowMode::Windowed;
+    h.state.settings.display.width = 1234;
+    h.state.settings.display.height = 567;
+    found.extend(look_at(h, "Window of its own size", display));
+    reset(h);
+    h.state.settings.display.window_mode = WindowMode::Fullscreen;
+    h.state.settings.display.refresh_rate = 144;
+    found.extend(look_at(h, "Fullscreen", display));
 
     // Audio on another device.
     reset(h);
@@ -2028,7 +2968,7 @@ fn sweep_states(h: &mut Harness) -> Vec<Short> {
         h.state.settings.input.prompts = prompts;
         found.extend(look_at(h, &format!("Prompts {prompts:?}"), controls));
     }
-    for co_star in [CoStar::Mouse, CoStar::Gamepad, CoStar::Headset] {
+    for co_star in [CoStar::Mouse, CoStar::Gamepad, CoStar::WiiRemote, CoStar::Headset] {
         reset(h);
         h.state.settings.input.co_star = co_star;
         found.extend(look_at(h, &format!("Second player {co_star:?}"), controls));
@@ -2083,6 +3023,12 @@ fn sweep_states(h: &mut Harness) -> Vec<Short> {
         found.extend(look_at(h, &format!("In the background {in_background:?}"), At::Page(Tab::Game, &[])));
     }
 
+    // What follows is a computer's: a phone has its own (see `phone`).
+    if !desk {
+        reset(h);
+        return found;
+    }
+
     // VR: each fixed size per eye, and the widest screen all around you. (A Mac has no VR page.)
     for (width, height, _) in sb4_settings::EYE_RESOLUTIONS.into_iter().filter(|_| !cfg!(target_os = "macos")) {
         reset(h);
@@ -2093,14 +3039,14 @@ fn sweep_states(h: &mut Harness) -> Vec<Short> {
         reset(h);
         h.state.settings.vr.screen_width = sb4_settings::VR_SCREEN_WIDTH.1;
         h.state.settings.vr.screen_distance = sb4_settings::VR_SCREEN_DISTANCE.0;
-        h.state.settings.vr.curve = ScreenCurve::AroundYou;
+        h.state.settings.vr.set_curve(ScreenCurve::AroundYou);
         found.extend(look_at(h, "Widest VR screen", At::Page(Tab::Vr, &[])));
     }
 
     // Every state of updating, on its screen and on Home.
     for name in [
         "uptodate", "norelease", "available", "changes", "checking", "updating", "done", "failed", "offline", "signin",
-        "interrupted", "notcheckout",
+        "interrupted", "notcheckout", "copy",
     ] {
         reset(h);
         assert!(crate::updates::pretend(&mut h.state.updates, name));
@@ -2122,7 +3068,7 @@ fn sweep_states(h: &mut Harness) -> Vec<Short> {
         crate::updates::pretend(&mut h.state.updates, "updating");
         if let crate::updates::Status::Updating { progress, .. } = &mut h.state.updates.status {
             progress.feed(&crate::updates::logic::parse_build_line(heading));
-            progress.feed(&crate::updates::logic::parse_build_line("   Compiling sb4-launcher v0.1.0 (C:\\Users\\Someone\\Documents\\Starship\\launcher)"));
+            progress.feed(&crate::updates::logic::parse_build_line("   Compiling sb4-launcher v0.1.0 (C:\\Users\\Someone\\Documents\\FaceShip\\launcher)"));
         }
         found.extend(look_at(h, heading, At::Screen(Screen::Updates)));
     }
@@ -2157,7 +3103,7 @@ fn sweep_states(h: &mut Harness) -> Vec<Short> {
     assert!(h.state.checks.can_extract() && !h.state.checks.ready(), "{:?}", h.state.checks);
     found.extend(look_at(h, "Disc image to extract", At::Screen(Screen::Files)));
     found.extend(look_at(h, "Disc image to extract", At::Screen(Screen::Home)));
-    h.state.extraction = Some(crate::extract::Job::pretend(image, long_path(r"Starship\game-files-2"), 1234, 3940));
+    h.state.extraction = Some(crate::extract::Job::pretend(image, long_path(r"FaceShip\game-files-2"), 1234, 3940));
     found.extend(look_at(h, "Extracting", At::Screen(Screen::Files)));
     h.state.updates.ask_quit = true;
     found.extend(look_at(h, "Close during an extraction", At::Screen(Screen::Files)));
@@ -2195,6 +3141,34 @@ fn sweep_states(h: &mut Harness) -> Vec<Short> {
         h.state.show_modal(title, lines);
         found.extend(look_at(h, title, At::Screen(Screen::Home)));
     }
+    // Each other version's files, with a program built for another: the plate and the screens that
+    // say so, the question, a change under way, one that went through and one that failed; and the
+    // Game page's language row, which has the languages of the version.
+    for region in [sb4_settings::Region::Europe, sb4_settings::Region::Japan, sb4_settings::Region::Asia] {
+        versions::make_files_of(&h.game, region);
+        for state in ["mismatch", "asking", "running", "running-quick", "done", "failed"] {
+            reset(h);
+            h.state.settings.game.extracted_dir = Some(h.game.clone());
+            h.state.refresh_checks_now();
+            assert!(crate::updates::change::pretend(&mut h.state, state), "{state}");
+            let name = format!("{region:?}, {state}");
+            for screen in [Screen::Home, Screen::Files, Screen::Updates] {
+                found.extend(look_at(h, &name, At::Screen(screen)));
+            }
+            if state == "running" {
+                h.state.updates.ask_quit = true;
+                found.extend(look_at(h, &format!("{name}, closing"), At::Screen(Screen::Home)));
+            }
+        }
+        reset(h);
+        h.state.settings.game.extracted_dir = Some(h.game.clone());
+        h.state.refresh_checks_now();
+        h.state.settings.play.language = sb4_settings::Language::German;
+        found.extend(look_at(h, &format!("{region:?}'s languages"), At::Page(Tab::Game, &["language"])));
+        // The save of the version, and where it comes from.
+        found.extend(look_at(h, &format!("{region:?}'s save"), At::Screen(Screen::Files)));
+    }
+    versions::make_files_of(&h.game, sb4_settings::Region::NorthAmerica);
     // The longest toasts.
     for toast in [
         "That is Shoot, Tongue's input: choose another, or free it on the Controls page",
@@ -2250,13 +3224,25 @@ fn sweep_in(language: sb4_settings::Language, folder: &str) -> Option<Vec<Short>
     let look = load(&game_files, &ThemeOverrides::default());
     let mut h = Harness::with_look(game, look, false);
     test_devices(&mut h.state);
+    if sb4_look::ui::phone() {
+        phone::in_an_app(&mut h);
+    }
     reset(&mut h);
     // The save is looked for in the test folder only, never in this PC's own storage.
     h.state.saves.nand = Some(h.game.join("storage"));
     h.state.saves.dolphin_roots = Some(vec![h.game.join("dolphin")]);
     h.state.saves.own_game_only = true;
+    h.theme.words().watch();
     let mut found = sweep_launcher(&mut h);
     found.extend(sweep_states(&mut h));
+    if sb4_look::ui::phone() {
+        found.extend(phone::sweep(&mut h));
+    }
+    if std::env::var_os("SB4_TEST_MISSED").is_some() {
+        for text in h.theme.words().missed() {
+            println!("missed: {text:?}");
+        }
+    }
     Some(found)
 }
 
@@ -2269,7 +3255,7 @@ fn every_text_shows_in_full_in_french_and_spanish() {
         let Some(found) = sweep_in(language, folder) else { return };
         // The sweep drew the launcher's own words in the language, not in English.
         let said = |text: &str| sb4_look::words::say_in(language, text);
-        for text in ["Update installed", "Close during an update?", "Keep Extracting", "Binding: Fast-forward"] {
+        for text in ["Update installed", "Close during an update?", "Keep Extracting", "Binding: Fast-forward", "Install the HD texture pack?", "HD texture pack not installed. Install makes it from your own game files."] {
             assert!(SEEN.with(|seen| seen.borrow().contains(&said(text))), "{language:?}: the sweep never drew {:?}", said(text));
         }
         println!("{language:?}:\n{}", report(&found));
@@ -2284,7 +3270,8 @@ fn every_text_shows_in_full_at_every_window_size() {
     // The sweep reached the states it sets up: a few of their texts, one per kind of state.
     for text in [
         "NVIDIA DLSS",
-        "Ultra performance",
+        "Your own size",
+        "Screen mode",
         "1440 x 1600  (Valve Index, HTC Vive Pro)",
         "R Stick Click",
         "Gamepad (PlayStation)",
@@ -2299,6 +3286,17 @@ fn every_text_shows_in_full_at_every_window_size() {
         "Extracting the game from your disc image: 1234 of 3940 files",
         "Close during an extraction?",
         "Keep Extracting",
+        "HD texture pack not installed. Install makes it from your own game files.",
+        "Install the HD texture pack?",
+        "Uninstall the HD texture pack?",
+        "HD Pack",
+        "Build the game for the European version?",
+        "Game built for another version: Play changes it",
+        "Change Version",
+        "GameBanana Page",
+        "Starlight Remix",
+        "Close while the game is built?",
+        "This version of the game has one language.",
     ] {
         assert!(SEEN.with(|seen| seen.borrow().contains(text)), "the sweep never drew {text:?}");
     }

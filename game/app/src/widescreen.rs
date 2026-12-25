@@ -48,6 +48,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use sb4_code::at;
 use sb4_runtime::{Cpu, Mem, ps::Ps};
 
 /// The game's layout width on a 16:9 console.
@@ -61,16 +62,16 @@ const LAYOUT_SPACE_WIDTH: f32 = 608.0;
 
 /// The narrowing anchored panes get on a 16:9 console (608/812), in the game's constant data.
 /// Its only reader is the layout setup at 0x8047bb20, which hands it to each layout's draw info.
-const HUD_SCALE: u32 = 0x807e_14f4;
+const HUD_SCALE: u32 = at(0x807e_14f4);
 
 /// Layout units across a 16:9 picture for each unit layouts are made in (812/608), in the game's
 /// constant data. Its only reader, at 0x8047c8d0, places the sparkles and glows that go with a
 /// pane (a star bit collected by its counter) where the pane is.
-const EFFECT_SCALE: u32 = 0x807e_14f8;
+const EFFECT_SCALE: u32 = at(0x807e_14f8);
 
 /// Half the 16:9 layout width (406), in the game's constant data. Its only reader, at 0x80493cf0,
 /// makes the point in the middle of the screen the pointer starts from.
-const SCREEN_CENTRE_X: u32 = 0x807e_1738;
+const SCREEN_CENTRE_X: u32 = at(0x807e_1738);
 
 /// nw4r layout draw info: the anchors' narrowing across (from [`HUD_SCALE`]), the flag byte,
 /// and its "location adjust" bit.
@@ -96,10 +97,10 @@ const PANE_VISIBLE: u8 = 0x01;
 const PANE_LOCATION_ADJUST: u8 = 0x04;
 /// The class of a plain pane, which draws nothing itself, and of a picture (the others are text
 /// and windows).
-const NULL_PANE_VTABLE: u32 = 0x8070_c3a0;
-const PICTURE_VTABLE: u32 = 0x8070_c468;
+const NULL_PANE_VTABLE: u32 = at(0x8070_c3a0);
+const PICTURE_VTABLE: u32 = at(0x8070_c468);
 /// The class of a pane of text.
-const TEXT_VTABLE: u32 = 0x8070_c4e0;
+const TEXT_VTABLE: u32 = at(0x8070_c4e0);
 
 /// How wide, as a share of a 16:9 screen, a pane must be on a 16:9 console to count as made to
 /// cover it. The game's backdrops are 810 to 832 units wide, against 812 for the screen.
@@ -128,6 +129,16 @@ static CULL_MARGIN: AtomicU32 = AtomicU32::new(0);
 /// lights what is in it. (Mario is about 170 units tall; most of what stands about is under 1000.)
 const TRACED_MARGIN: u32 = 2000;
 
+/// VR's views all round (immersive, full dive): the head looks all round from the game's camera,
+/// so what is beside and behind it is drawn too, as far as this (in the game's units: about
+/// 200 m); and the cutscenes' cinema bars are not drawn, as there is no edge of a screen for
+/// them to frame.
+const ALL_ROUND_MARGIN: u32 = 20_000;
+/// Full dive: the game's camera turns with the head and sees as wide as the headset, so the
+/// game's own culling holds, but for what the headset sees above and below the game's 16:9 and
+/// the head's turn since the frame was made: this far (about 20 m).
+const DIVE_MARGIN: u32 = 2_000;
+
 /// Development aid: print every layout pane's placement while set.
 static TRACE: AtomicBool = AtomicBool::new(false);
 
@@ -135,7 +146,7 @@ static TRACE: AtomicBool = AtomicBool::new(false);
 static STORY_PAGE_CAMERA: AtomicBool = AtomicBool::new(false);
 
 /// Where the scene draw's call to set the story-book page's 15° field of view returns to.
-const STORY_PAGE_FOVY_RETURN: u32 = 0x8045_251c;
+const STORY_PAGE_FOVY_RETURN: u32 = at(0x8045_251c);
 
 /// Development aid: print every layout pane's placement while `on` (`--trace-panes`).
 pub fn trace(on: bool) {
@@ -284,6 +295,19 @@ pub fn set_path_tracing(on: bool) {
     CULL_MARGIN.store(if on { margin } else { 0 }, Ordering::Relaxed);
 }
 
+/// VR's immersive view and full dive: what is beside and behind the game's camera is drawn too.
+fn immersive_margin() -> u32 {
+    static MARGIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    match sb4_input::vr_view() {
+        sb4_input::VR_THEATER => return 0,
+        // (Not while the window shows the game's own camera, which sees round Mario.)
+        sb4_input::VR_FULL_DIVE if crate::full_dive::head_turns_camera() && !sb4_input::vr_third_person() => return DIVE_MARGIN,
+        _ => {}
+    }
+    // (`SB4_IMMERSIVE_MARGIN`: development aid, another margin.)
+    *MARGIN.get_or_init(|| std::env::var("SB4_IMMERSIVE_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(ALL_ROUND_MARGIN))
+}
+
 /// How much wider than 16:9 the picture is.
 fn widening() -> f32 {
     LAYOUT_WIDTH.load(Ordering::Relaxed) as f32 / NATIVE_WIDTH as f32
@@ -385,7 +409,9 @@ pub fn hle_cull_aspect(c: &mut Cpu) {
 pub fn hle_cull_frustum(c: &mut Cpu) {
     let planes = c.r[4];
     orig_fn_80231210(c);
-    let margin = CULL_MARGIN.load(Ordering::Relaxed);
+    // (Path tracing can be on in the settings of a card that traces nothing.)
+    let traced = if sb4_render::traces_light() { CULL_MARGIN.load(Ordering::Relaxed) } else { 0 };
+    let margin = traced.max(immersive_margin());
     if margin > 0 {
         for plane in 0..6 {
             let distance = planes + plane * 16 + 12;
@@ -413,12 +439,17 @@ pub fn hle_shadow_edge(c: &mut Cpu) {
         fn_80063f20(c);
         mem.w32(PIPE, color);
     };
+    // (Marked, with the light traced: see `shadow_swap`.)
+    let marked = crate::shadow_swap::mark_shadow_picture(c);
     (c.r[3], c.r[4], c.r[5]) = (TRIANGLE_FAN, 0, corners + 2);
     fn_805cc730(c);
     vertex(c, centre[0], centre[1], middle);
     for i in 0..=corners {
         let (sin, cos) = (std::f32::consts::TAU * i as f32 / corners as f32).sin_cos();
         vertex(c, centre[0] - across * cos, centre[1] + radius * sin, rim);
+    }
+    if marked {
+        crate::shadow_swap::unmark(c);
     }
 }
 
@@ -681,16 +712,33 @@ pub fn hle_pane_draw(c: &mut Cpu) {
         && !backdrop_sized(mem, pane)
         && docked(mem, pane)
         && outside_16_9(pane_across(mem, pane), width);
-    if !hidden {
+    let bar = sb4_input::vr_view() != sb4_input::VR_THEATER && cinema_bar(mem, pane);
+    if !hidden && !bar {
         orig_fn_805a7690(c);
         return;
     }
     if TRACE.load(Ordering::Relaxed) {
-        eprintln!("[panes] {info:08x} {:<16} not drawn: past the 16:9 edge", pane_name(mem, pane));
+        let why = if bar { "a cinema bar, in VR's view all round" } else { "past the 16:9 edge" };
+        eprintln!("[panes] {info:08x} {:<16} not drawn: {why}", pane_name(mem, pane));
     }
     mem.w32(pane, NULL_PANE_VTABLE);
     orig_fn_805a7690(c);
     mem.w32(pane, class);
+}
+
+/// Whether `pane` is one of the cutscenes' two cinema bars: the pictures `FrameU` and `FrameD`
+/// of the `CinemaFrame` pane (`LayoutData/CinemaFrame.arc`).
+fn cinema_bar(mem: Mem, pane: u32) -> bool {
+    if mem.r32(pane) != PICTURE_VTABLE {
+        return false;
+    }
+    let parent = mem.r32(pane + PANE_PARENT);
+    (named(mem, pane, b"FrameU") || named(mem, pane, b"FrameD")) && parent != 0 && named(mem, parent, b"CinemaFrame")
+}
+
+/// Whether a pane's name is `name` (without making a string of it: asked of every picture drawn).
+fn named(mem: Mem, pane: u32, name: &[u8]) -> bool {
+    name.iter().enumerate().all(|(i, &b)| mem.r8(pane + PANE_NAME + i as u32) == b) && (name.len() >= 16 || mem.r8(pane + PANE_NAME + name.len() as u32) == 0)
 }
 
 /// A pane's name, for tracing.

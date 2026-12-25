@@ -6,6 +6,8 @@
 //! a [`Remote`], so the game's own input code runs unchanged on top of them. The layout and
 //! value conventions are this game's SDK version (KPAD build of December 2009).
 
+use crate::wiimote::Moment;
+use crate::wiimote::protocol::{MOST_NUNCHUK_PULLS, MOST_PULLS, at_most};
 use crate::{Remote, button};
 
 /// Size of one status record.
@@ -59,6 +61,12 @@ const SHAKE_SAMPLES: u32 = 20;
 const SHAKE_PERIOD: u32 = 70;
 /// Distance to the sensor bar reported with the pointer, in metres.
 const POINTER_DISTANCE: f32 = 1.5;
+/// Samples over which the step fades out between the made-up remote's acceleration and a real
+/// remote's, when one takes over from the other (half a second). A real remote is rarely held
+/// as the made-up one lies, and the game's swing test compares samples 20 apart: spread over
+/// this many, the largest step there can be (a remote held upside down, 2 g) is 0.4 g to that
+/// test, and a remote picked up or put down is never taken for a swing.
+const CARRY_SAMPLES: u32 = 100;
 
 /// KPAD's auto-repeat state for one channel, in samples: the four u16 fields that
 /// `KPADSetBtnRepeat` sets and every read updates. Turning auto-repeat off sets a delay of
@@ -250,6 +258,14 @@ pub struct Synth {
     since_shake: u32,
     /// A Nunchuk is plugged in (the first player's remote); the second player's has none.
     nunchuk: bool,
+    /// The last record was a real remote's, and what that remote felt at the end of the last
+    /// read (see [`crate::wiimote::Real::at`]).
+    was_real: bool,
+    real_before: Moment,
+    /// What is left of the step between the made-up acceleration and a real remote's since one
+    /// took over from the other, and for how many samples more (see [`CARRY_SAMPLES`]).
+    carry: Moment,
+    carry_left: u32,
 }
 
 impl Default for Synth {
@@ -270,6 +286,10 @@ impl Synth {
             shake_left: 0,
             since_shake: SHAKE_PERIOD,
             nunchuk: true,
+            was_real: false,
+            real_before: Moment::REST,
+            carry: Moment { acc: [0.0; 3], nunchuk_acc: [0.0; 3] },
+            carry_left: 0,
         }
     }
 
@@ -305,6 +325,13 @@ impl Synth {
         };
         let mut prev_pos = start;
         let mut out = Vec::with_capacity(n);
+        let add = |a: [f32; 3], b: [f32; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+        let less = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        // A real remote that was not read until now starts from where it is, not from where it
+        // was when it was last read.
+        if let Some(real) = remote.real.filter(|_| !self.was_real) {
+            self.real_before = if real.count > 0 { real.moments[0] } else { real.last };
+        }
         for i in 0..n {
             // Motion: start a shake when asked and allowed.
             self.since_shake = self.since_shake.saturating_add(1);
@@ -318,6 +345,27 @@ impl Synth {
             } else {
                 (REST, REST)
             };
+            // A real remote's own acceleration, with a shake asked for by a key or a gamepad
+            // button added to it.
+            // (No axis says more than the console's library lets it: see `wiimote::protocol`.)
+            let (mut acc, mut nunchuk_acc) = match &remote.real {
+                Some(real) => {
+                    let felt = real.at(&self.real_before, (i + 1) as f32 / n as f32);
+                    (at_most(add(felt.acc, less(acc, REST)), MOST_PULLS), at_most(add(felt.nunchuk_acc, less(nunchuk_acc, REST)), MOST_NUNCHUK_PULLS))
+                }
+                None => (acc, nunchuk_acc),
+            };
+            if remote.real.is_some() != self.was_real {
+                self.was_real = remote.real.is_some();
+                self.carry = Moment { acc: less(self.acc, acc), nunchuk_acc: less(self.nunchuk_acc, nunchuk_acc) };
+                self.carry_left = CARRY_SAMPLES;
+            }
+            if self.carry_left > 0 {
+                self.carry_left -= 1;
+                let part = self.carry_left as f32 / CARRY_SAMPLES as f32;
+                acc = add(acc, self.carry.acc.map(|g| g * part));
+                nunchuk_acc = add(nunchuk_acc, self.carry.nunchuk_acc.map(|g| g * part));
+            }
             let acc_speed = distance(&acc, &self.acc);
             let nunchuk_acc_speed = distance(&nunchuk_acc, &self.nunchuk_acc);
             self.acc = acc;
@@ -333,6 +381,9 @@ impl Synth {
             };
             let vec = if valid != 0 { [pos[0] - prev_pos[0], pos[1] - prev_pos[1]] } else { [0.0, 0.0] };
             prev_pos = pos;
+            // How a real remote sees the sensor bar lie, and how far off; the made-up one is held
+            // level at a usual distance.
+            let (horizon, dist) = remote.real.and_then(|real| real.horizon).unwrap_or(([1.0, 0.0], POINTER_DISTANCE));
 
             out.push(Status {
                 hold,
@@ -344,10 +395,10 @@ impl Synth {
                 pos,
                 vec,
                 speed: length(&vec),
-                horizon: [1.0, 0.0],
+                horizon,
                 hori_vec: [0.0, 0.0],
                 hori_speed: 0.0,
-                dist: POINTER_DISTANCE,
+                dist,
                 dist_vec: 0.0,
                 dist_speed: 0.0,
                 acc_vertical: vertical(acc),
@@ -363,6 +414,9 @@ impl Synth {
         }
         self.pos = remote.pointer.map(|_| prev_pos).or(self.pos);
         self.pointing = remote.pointer.is_some();
+        if let Some(real) = &remote.real {
+            self.real_before = real.last;
+        }
         out.reverse();
         out
     }
@@ -384,7 +438,7 @@ mod tests {
 
     #[test]
     fn a_remote_alone_says_so_and_carries_no_stick() {
-        let remote = Remote { buttons: button::A, stick: [0.5, 0.5], pointer: Some([0.1, 0.2]), shake: false, lean: None };
+        let remote = Remote { buttons: button::A, stick: [0.5, 0.5], pointer: Some([0.1, 0.2]), shake: false, lean: None, real: None };
         let mut repeat = game_repeat();
         let alone = Synth::core().read(&remote, FRAME, 16, &mut repeat);
         let r = alone[0];
@@ -559,6 +613,112 @@ mod tests {
         assert_eq!(swings(&nunchuk, 2.0), 1);
         // The pose is held for exactly 20 samples.
         assert_eq!(core.iter().filter(|a| **a == SHAKE).count(), 20);
+    }
+
+    /// A real remote that felt these accelerations since the last read (the last of them, or
+    /// `last`, being what it feels now), its Nunchuk lying still.
+    fn real(felt: &[[f32; 3]], last: [f32; 3]) -> Remote {
+        let moment = |acc: [f32; 3]| Moment { acc, nunchuk_acc: REST };
+        let moments: Vec<Moment> = felt.iter().map(|acc| moment(*acc)).collect();
+        Remote { real: Some(crate::wiimote::Real::of(&moments, moment(last))), ..Remote::default() }
+    }
+
+    /// Reads one frame and adds its accelerations to `history`, oldest first.
+    fn frame(s: &mut Synth, remote: &Remote, history: &mut Vec<[f32; 3]>) {
+        let mut read = s.read(remote, FRAME, 120, &mut game_repeat());
+        read.reverse();
+        history.extend(read.iter().map(|r| r.acc));
+    }
+
+    #[test]
+    fn a_real_remotes_own_movement_is_what_the_records_say() {
+        let mut s = Synth::new();
+        let four = 4.0 / SAMPLE_RATE + 1e-9;
+        // Held still and tipped: once the hand-over has faded, the records say what it feels.
+        let tipped = [0.0, -0.8, 0.6];
+        for _ in 0..60 {
+            s.read(&real(&[tipped, tipped], tipped), FRAME, 120, &mut game_repeat());
+        }
+        let r = s.read(&real(&[tipped, tipped], tipped), four, 120, &mut game_repeat());
+        assert_eq!(r.len(), 4);
+        assert!(r.iter().all(|r| r.acc == tipped && r.acc_speed == 0.0 && (r.acc_value - 1.0).abs() < 1e-6), "{:?}", r[0].acc);
+        assert_eq!((r[0].nunchuk_acc, r[0].horizon, r[0].dist), (REST, [1.0, 0.0], POINTER_DISTANCE));
+        // Two reports in a read of four records: the records between lie between them, the
+        // newest first, and the speed is the step from one record to the next.
+        let r = s.read(&real(&[[0.2, -0.8, 0.6], [0.6, -0.8, 0.6]], tipped), four, 120, &mut game_repeat());
+        let x: Vec<f32> = r.iter().rev().map(|r| r.acc[0]).collect();
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert!(near(x[0], 0.1) && near(x[1], 0.2) && near(x[2], 0.4) && near(x[3], 0.6), "{x:?}");
+        assert!(near(r[0].acc_speed, 0.2) && near(r[3].acc_speed, 0.1));
+        // No report since the last read: as it was.
+        let now = [0.6, -0.8, 0.6];
+        let r = s.read(&real(&[], now), four, 120, &mut game_repeat());
+        assert!(r.iter().all(|r| r.acc == now && r.acc_speed == 0.0));
+        // A shake asked for by a key is added to what the remote feels.
+        let shaken = Remote { shake: true, ..real(&[now], now) };
+        let r = s.read(&shaken, four, 120, &mut game_repeat());
+        assert!(near(r[0].acc[0], 0.6 + 1.5) && near(r[0].acc[1], -0.8) && near(r[0].nunchuk_acc[0], 2.1));
+        // How it sees the sensor bar lie and how far off are the records' too.
+        let mut seeing = real(&[now], now);
+        seeing.real.as_mut().unwrap().horizon = Some(([0.0, -1.0], 2.25));
+        seeing.pointer = Some([0.1, 0.1]);
+        let r = s.read(&seeing, four, 120, &mut game_repeat());
+        assert_eq!((r[0].horizon, r[0].dist, r[0].dpd_valid_fg), ([0.0, -1.0], 2.25, 2));
+    }
+
+    #[test]
+    fn a_remote_picked_up_or_put_down_is_not_a_swing() {
+        let mut s = Synth::new();
+        let mut history = Vec::new();
+        for _ in 0..30 {
+            frame(&mut s, &Remote::default(), &mut history);
+        }
+        // A real remote takes over, held upside down: as far from the made-up one's rest as a
+        // remote can be held. Later it is put down, and the made-up one is back.
+        let upside_down = [0.0, 1.0, 0.0];
+        for _ in 0..60 {
+            frame(&mut s, &real(&[upside_down, upside_down], upside_down), &mut history);
+        }
+        assert_eq!(*history.last().unwrap(), upside_down);
+        for _ in 0..60 {
+            frame(&mut s, &Remote::default(), &mut history);
+        }
+        assert_eq!(*history.last().unwrap(), REST);
+        assert_eq!(swings(&history, 1.0), 0);
+        // No two neighbours are further apart than the fade's step.
+        let step = history.windows(2).map(|pair| distance(&pair[0], &pair[1])).fold(0.0f32, f32::max);
+        assert!(step < 0.03, "{step}");
+        // One that was read before, left, and is back held another way starts from where it is.
+        let on_its_side = [-1.0, 0.0, 0.0];
+        let before = history.len();
+        for _ in 0..60 {
+            frame(&mut s, &real(&[on_its_side, on_its_side], on_its_side), &mut history);
+        }
+        assert_eq!(*history.last().unwrap(), on_its_side);
+        assert_eq!(swings(&history[before - 20..], 1.0), 0);
+    }
+
+    #[test]
+    fn a_real_shake_is_a_swing_though_the_remote_was_only_just_picked_up() {
+        let mut s = Synth::new();
+        let mut history = Vec::new();
+        for _ in 0..30 {
+            frame(&mut s, &Remote::default(), &mut history);
+        }
+        // Picked up with a shake: it stirs, then is thrown to the side and back.
+        let still = [0.0, -1.0, 0.0];
+        frame(&mut s, &real(&[[0.15, -1.0, 0.0]], still), &mut history);
+        let before = history.len();
+        for _ in 0..6 {
+            frame(&mut s, &real(&[[2.5, -1.0, 0.0], [2.5, -1.0, 0.0]], still), &mut history);
+        }
+        for _ in 0..30 {
+            frame(&mut s, &real(&[still, still], still), &mut history);
+        }
+        assert!(swings(&history, 1.0) >= 1);
+        // The fade takes nothing off it worth the name.
+        let most = history[before..].iter().map(|acc| acc[0]).fold(0.0f32, f32::max);
+        assert!(most > 2.3, "{most}");
     }
 
     #[test]
