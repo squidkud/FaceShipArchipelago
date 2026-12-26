@@ -963,6 +963,8 @@ class SMG2World(World):
                 continue
             gate = self.gate_need(place[internal])
             entry: Dict[str, Any] = {"world": BY_INTERNAL[place[internal]][1]["world"], "gate": gate}
+            if GATES.get("luma", {}).get(place[internal]):
+                entry["luma"] = GATES["luma"][place[internal]]  # "must": the Hungry Luma is on every road; "either": a road without it exists
             if internal == GRANDMASTER and self.all_stars:
                 entry["gate"] = max(o.power_stars.value, gate)
                 entry["green"] = o.green_stars.value

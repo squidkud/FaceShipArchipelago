@@ -7,7 +7,8 @@ Each world map (`ObjectData/WorldMap0<n>.arc`) is a graph of points (`PointLink.
 with a galaxy on some points (`Galaxy.bcsv`) and a barrier (`StarCheckPoint`: the Power Stars it asks) on others. The file keeps:
   - `order`: the barriers, as [world, index in the world], in the order of the numbers of `vanilla`;
   - `vanilla`: what each barrier asks in the game;
-  - `needs`: for each galaxy, the barriers that are on every road to it from where the world is entered.
+  - `needs`: for each galaxy, the ways to it (sets of barriers that are enough);
+  - `luma`: for a galaxy behind a Hungry Luma of the world map: `must` (every road has it) or `either` (a road without it exists too).
 Only these numbers and the links between barriers and galaxies are kept, no other data of the disc.
 """
 import collections
@@ -104,7 +105,7 @@ def main():
         print(__doc__)
         return 2
     folder, out = Path(sys.argv[1]), Path(sys.argv[2])
-    order, vanilla, needs = [], [], {}
+    order, vanilla, needs, luma = [], [], {}, {}
     for world in range(1, 8):
         files = rarc(folder / f"WorldMap0{world}.arc")
         links = bcsv(files["PointLink.bcsv"], ["PointIndexA", "PointIndexB"])
@@ -162,7 +163,33 @@ def main():
                         seen.add(v)
                         todo.append(v)
             return seen
+        lumas = {p["PointIndex"] for p in parts if p["PartsTypeName"] == "TicoRouteCreator"}
+
+        def ways_to(point, luma_open):
+            found = []
+            for size in range(len(points) + 1):
+                for combo in itertools.combinations(points, size):
+                    ids_of = sorted(ids[g] for g in combo)
+                    if any(set(f) <= set(ids_of) for f in found):
+                        continue
+                    seen, todo = {entry}, [entry]
+                    blocked = (set(points) - set(combo)) | (set() if luma_open else lumas)
+                    while todo:
+                        u = todo.pop()
+                        for v in adj[u]:
+                            if v not in seen and v not in blocked:
+                                seen.add(v)
+                                todo.append(v)
+                    if point in seen:
+                        found.append(ids_of)
+            return found
+
         for name, point in galaxies:
+            if lumas:
+                no, yes = ways_to(point, False), ways_to(point, True)
+                kind = "must" if not no else ("either" if no != yes else "")
+                if kind:
+                    luma[name] = kind
             found = []
             for size in range(len(points) + 1):
                 for combo in itertools.combinations(points, size):
@@ -172,7 +199,7 @@ def main():
                     if point in reach_with(combo):
                         found.append(ids_of)
             needs[name] = found
-    out.write_text(json.dumps({"order": order, "vanilla": vanilla, "needs": needs}, indent=1), encoding="utf-8")
+    out.write_text(json.dumps({"order": order, "vanilla": vanilla, "needs": needs, "luma": luma}, indent=1), encoding="utf-8")
     print(f"{len(order)} barriers, {len(needs)} galaxies written to {out}")
     return 0
 

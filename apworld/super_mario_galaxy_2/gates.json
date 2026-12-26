@@ -273,5 +273,27 @@
     13
    ]
   ]
+ },
+ "luma": {
+  "VsKoopaJrLv1Galaxy": "must",
+  "RedBlueExGalaxy": "must",
+  "MokumokuValleyGalaxy": "must",
+  "DigMineGalaxy": "must",
+  "AbekobeGalaxy": "must",
+  "JungleGliderGalaxy": "must",
+  "StarCreekGalaxy": "must",
+  "FlowerHighlandGalaxy": "must",
+  "VsKoopaLv1Galaxy": "must",
+  "TimerSwitchingPlatformGalaxy": "must",
+  "ChallengeGliderGalaxy": "must",
+  "KachikochiLavaGalaxy": "must",
+  "VsKoopaJrLv3Galaxy": "must",
+  "MemoryRoadGalaxy": "either",
+  "LongForCastleGalaxy": "either",
+  "MagicGalaxy": "either",
+  "UnderGroundDangeonGalaxy": "either",
+  "VsKoopaLv3Galaxy": "either",
+  "SwitchMoveBlockGalaxy": "must",
+  "DimensionBigCastleGalaxy": "must"
  }
 }
