@@ -1781,7 +1781,7 @@ static CONTROLLER: AtomicU32 = AtomicU32::new(0);
 const COIN_COUNTER_NAME: u32 = 0x806f_1f68;
 
 /// Where the medal counter's layout goes: from the place of the coin counter (bottom right) to the third row on the left.
-const MEDAL_COUNTER_AT: (f32, f32) = (-486.0, 224.0);
+const MEDAL_COUNTER_AT: (f32, f32) = (-482.0, 224.0);
 
 /// The picture's place (the layout's own is next to the Power Star counter's): the third row.
 const MEDAL_ICON_AT: (f32, f32) = (1.0, -44.0);
@@ -2063,6 +2063,18 @@ fn follow_hud(c: &mut Cpu, medal: u32) {
     }
 }
 
+/// The game's own medal indicator, as last placed.
+static OWN_INDICATOR: AtomicU32 = AtomicU32::new(0);
+
+/// Just before a layout is drawn: the stage's medal indicator gets the logo's picture (the layout's animation sets the game's each frame, before the drawing).
+pub fn draw_own_picture(c: &mut Cpu, this: u32) {
+    if this != 0 && this == OWN_INDICATOR.load(Ordering::Relaxed) {
+        let lr = c.lr;
+        own_picture(c, this);
+        c.lr = lr;
+    }
+}
+
 /// The texture of the medal with the logo (`MR::createLytTexMap`), made once.
 static LOGO_TEXMAP: AtomicU32 = AtomicU32::new(0);
 
@@ -2099,13 +2111,11 @@ fn own_picture(c: &mut Cpu, own: u32) {
         LOGO_TEXMAP.store(texture, Ordering::Relaxed);
         journal("medal indicator: the logo's picture is made".to_string(), false);
     }
-    let lr = c.lr;
     c.r[3] = own;
     c.r[4] = guest_name(c, "PicMedal");
     c.r[5] = texture;
     c.r[6] = 0;
     fn_8002f640(c);
-    c.lr = lr;
 }
 
 /// The coin counter without its picture: neither the coin's nor the total's.
@@ -2152,7 +2162,7 @@ pub fn hle_ap_coin_counter_control(c: &mut Cpu) {
         let own = if controller != 0 { c.mem.r32(controller + 0x48) } else { 0 };
         if own != 0 && own != icon && c.mem.r8(own + 0x24) == 0 {
             place(c, own, (MEDAL_ICON_AT.0 + 26.5, MEDAL_ICON_AT.1 - 42.5), true);
-            own_picture(c, own);
+            OWN_INDICATOR.store(own, Ordering::Relaxed);
         }
         let medal_pane = guest_name(c, "Medal");
         let pane = call(c, fn_80030b10, icon, medal_pane);
@@ -2678,11 +2688,13 @@ impl Runtime {
             Event::Feed { sent, item, other, location } => {
                 let text = if other.is_empty() { item.clone() } else { format!("{item} ({other})") };
                 log(&self.dir, &format!("[{}] {text} at {location}", if sent { "sent" } else { "received" }));
-                // Nothing for what is found here for here; for the others, who it goes to or comes from.
+                // Who it goes to or comes from; what is found here for here is said too.
                 if sent {
                     sb4_look::notices::push(sb4_look::notices::Kind::Sent, format!("You sent {item} to {other}"));
                 } else if !other.is_empty() {
                     sb4_look::notices::push_item(sb4_look::notices::Kind::Received, format!("{other} sent you {item}"), item);
+                } else {
+                    sb4_look::notices::push_item(sb4_look::notices::Kind::Received, format!("You found {item}"), item);
                 }
             }
             Event::Print { kind, text, mine } => {

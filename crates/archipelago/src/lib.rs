@@ -599,7 +599,7 @@ fn games_of(packet: &Value) -> HashMap<i64, String> {
 }
 
 /// An `ItemSend` that sends something from this slot or to it, as [`Event::Feed`]: the item, the other player, where it was.
-/// (An item found here for here is a received item; the items the server's console gives are not in it: they have no feed.)
+/// (An item found here for here has no other player; the items the server's console gives are not in it: they have no feed.)
 fn feed_of(packet: &Value, world: &World) -> Option<Event> {
     if packet.get("type").and_then(Value::as_str) != Some("ItemSend") {
         return None;

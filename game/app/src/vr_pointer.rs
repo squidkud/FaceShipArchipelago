@@ -206,6 +206,9 @@ pub fn pointer_draw(c: &mut Cpu) {
 #[unsafe(no_mangle)]
 pub fn hle_layout_draw(c: &mut Cpu) {
     let this = c.r[3];
+    // The stage's medal indicator: its picture goes back to the logo's, after the layout's own animation has set the game's.
+    crate::archipelago::draw_own_picture(c, this);
+    c.r[3] = this;
     let yoshi = sb4_input::vr_view() != sb4_input::VR_THEATER && crate::warp::points(this, MARK_PLACE + 12) && c.mem.r32(this) == YOSHI_TARGET_MARK;
     if yoshi {
         // Seen as far ahead of the camera as its target is.

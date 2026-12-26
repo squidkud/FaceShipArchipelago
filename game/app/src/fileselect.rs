@@ -38,6 +38,8 @@ unsafe extern "Rust" {
     safe fn orig_fn_80251a50(c: &mut Cpu);
     /// `FileSelector::exeCreateConfirm(this)`: the question "make a file?".
     safe fn orig_fn_80251fa0(c: &mut Cpu);
+    /// `FileSelector::exeCreate(this)`: the file is made.
+    safe fn orig_fn_80252090(c: &mut Cpu);
     /// `ButtonPaneController::forceToHide(this)`.
     safe fn fn_80461ab0(c: &mut Cpu);
     /// `MR::hidePane(layout, pane name)`.
@@ -335,6 +337,22 @@ pub fn hle_ap_file_create_confirm(c: &mut Cpu) {
     call(c, fn_80237980, this, nerve, 0);
 }
 
+/// With the multiworld, a new file is not asked for its icon (the file select shows the multiworld's logo): the game goes on as if the
+/// first icon, Mario's, had been chosen and confirmed.
+#[unsafe(no_mangle)]
+pub fn hle_ap_file_create(c: &mut Cpu) {
+    let this = c.r[3];
+    orig_fn_80252090(c);
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let spine = c.mem.r32(this + 0x58);
+    // `MiiSelectStartFirst` is what the game goes to; `MiiCreateWait` is where the chosen icon is stored.
+    if spine != 0 && c.mem.r32(spine + 8) == c.r[13].wrapping_sub(0x3d78) {
+        let nerve = c.r[13].wrapping_sub(0x3d60);
+        call(c, fn_80237980, this, nerve, 0);
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------
 // The logo of the multiworld, drawn by the game itself with the graphics chip's own commands, right after the bar of
