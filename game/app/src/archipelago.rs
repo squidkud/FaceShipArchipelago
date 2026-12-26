@@ -173,6 +173,7 @@ unsafe extern "Rust" {
     safe fn orig_fn_804d2dd0(c: &mut Cpu);
     safe fn orig_fn_8034f300(c: &mut Cpu);
     safe fn orig_fn_804e32a0(c: &mut Cpu);
+    safe fn orig_fn_8048f540(c: &mut Cpu);
     safe fn fn_80237570(c: &mut Cpu); // LiveActor::makeActorDead
     safe fn orig_fn_804d8180(c: &mut Cpu);
     safe fn orig_fn_804d81b0(c: &mut Cpu);
@@ -1069,6 +1070,19 @@ fn comet_there(stage: &str) -> bool {
 pub fn hle_ap_minicomet_appear(c: &mut Cpu) {
     if !ENABLED.load(Ordering::Relaxed) {
         orig_fn_804e32a0(c);
+    }
+}
+
+/// `ScenarioSelectLayout::exeAppearCometWarning`: the "comet detected" notice that shows when a galaxy's select opens. With the multiworld
+/// the comets come with the Comet Medals and the notice is only a wait, so the select goes straight to the stars (its wait nerve).
+#[unsafe(no_mangle)]
+pub fn hle_ap_comet_warning(c: &mut Cpu) {
+    if ENABLED.load(Ordering::Relaxed) {
+        let this = c.r[3];
+        let nerve = c.r[13].wrapping_sub(0x1b6c);
+        call(c, fn_8047a420, this, nerve);
+    } else {
+        orig_fn_8048f540(c);
     }
 }
 
