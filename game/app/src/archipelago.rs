@@ -2070,7 +2070,10 @@ static OWN_INDICATOR: AtomicU32 = AtomicU32::new(0);
 pub fn draw_own_picture(c: &mut Cpu, this: u32) {
     if this != 0 && this == OWN_INDICATOR.load(Ordering::Relaxed) {
         let lr = c.lr;
-        own_picture(c, this);
+        // Only once the stage's medal is touched: before, the ring stays empty as the game draws it.
+        if call(c, orig_fn_804d8180, 0, 0) & 0xff != 0 {
+            own_picture(c, this);
+        }
         c.lr = lr;
     }
 }
