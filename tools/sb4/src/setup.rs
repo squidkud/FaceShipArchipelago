@@ -518,7 +518,7 @@ fn copy_in(dir: &Path) -> Option<PathBuf> {
 /// name).
 pub(crate) fn resolve_folder(chosen: &Path) -> Result<(PathBuf, bool), String> {
     let mut root = chosen.to_path_buf();
-    if root.join(".git").exists() && is_checkout(&root) {
+    if root.join(".git").exists() && is_checkout(&root) && !(root.join(MANIFEST).is_file() && !has_history(&root)) {
         return Ok((root, false));
     }
     // Litter, and the log of a setup that stopped before it unpacked anything, leave a folder
@@ -541,6 +541,21 @@ pub(crate) fn resolve_folder(chosen: &Path) -> Result<(PathBuf, bool), String> {
         return Err(format!("{} is a file, not a folder: choose a folder for FaceShip", root.display()));
     }
     Ok((root, true))
+}
+
+/// Whether the `.git` of `root` holds a history (a branch, packed or not, or a detached commit), and not just the empty repository that
+/// the first version of the launcher left in the copies of setup.
+fn has_history(root: &Path) -> bool {
+    let git = root.join(".git");
+    if git.is_file() || git.join("packed-refs").is_file() {
+        return true;
+    }
+    let branches = std::fs::read_dir(git.join("refs").join("heads")).is_ok_and(|mut entries| entries.next().is_some());
+    let detached = std::fs::read_to_string(git.join("HEAD")).is_ok_and(|head| {
+        let head = head.trim();
+        head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    branches || detached
 }
 
 /// A folder FaceShip was put in before, by setup (even an unpacking that was stopped) or as a
@@ -2193,6 +2208,10 @@ fn remove_if_empty(dir: &Path) -> bool {
 /// the next setup knows as its own.
 fn unpack_source(root: &Path) -> AnyResult<()> {
     let Some(source) = SOURCE else { return Ok(()) };
+    // An empty repository in a copy of setup would send the launcher's updates to git, which has nothing there to update.
+    if root.join(MANIFEST).is_file() && root.join(".git").is_dir() && !has_history(root) {
+        let _ = std::fs::remove_dir_all(root.join(".git"));
+    }
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(source))?;
     std::fs::create_dir_all(root)?;
     let manifest = root.join(MANIFEST);
@@ -2709,6 +2728,24 @@ mod tests {
         std::fs::create_dir_all(&install).unwrap();
         std::fs::write(install.join(MANIFEST), "Cargo.toml\ncrates/old/src/lib.rs\n").unwrap();
         (home, install)
+    }
+
+    #[test]
+    fn a_copy_of_setup_with_an_empty_repository_is_unpacked_and_one_with_a_history_is_built_as_it_is() {
+        let (home, install) = old_install("empty-repository");
+        for file in ["game/Cargo.toml", "tools/hd-pack/Cargo.toml"] {
+            let path = install.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        std::fs::create_dir_all(install.join(".git").join("refs").join("heads")).unwrap();
+        std::fs::write(install.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(!has_history(&install));
+        assert_eq!(resolve_folder(&install).unwrap(), (install.clone(), true));
+        std::fs::write(install.join(".git").join("refs").join("heads").join("main"), "0123456789012345678901234567890123456789\n").unwrap();
+        assert!(has_history(&install));
+        assert_eq!(resolve_folder(&install).unwrap(), (install.clone(), false));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
