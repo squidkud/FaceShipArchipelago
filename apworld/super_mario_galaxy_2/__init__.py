@@ -51,6 +51,8 @@ ONE_UP = "1-Up Mushroom"
 STAR_BITS = "50 Star Bits"
 STAR_BITS_SMALL = "10 Star Bits"
 STAR_BITS_BIG = "100 Star Bits"
+STAR_BITS_HUGE = "300 Star Bits"
+STAR_BITS_MAX = "500 Star Bits"
 VICTORY = "Victory"
 # The traps (fillers that hurt): the game applies each one when Mario can take it.
 TRAPS = ["Fire Trap", "Shock Trap", "Freeze Trap", "Spike Trap", "Star Bit Thief", "Quake Trap", "Confusion Trap"]
@@ -878,7 +880,8 @@ class SMG2World(World):
         return SMG2Item(name, classification, item_name_to_id[name], self.player)
 
     def get_filler_item_name(self) -> str:
-        return self.random.choices([ONE_UP, STAR_BITS_SMALL, STAR_BITS, STAR_BITS_BIG], weights=[40, 25, 25, 10])[0]
+        return self.random.choices(
+            [ONE_UP, STAR_BITS_SMALL, STAR_BITS, STAR_BITS_BIG, STAR_BITS_HUGE, STAR_BITS_MAX], weights=[30, 26, 20, 12, 8, 4])[0]
 
     def get_filler_or_trap(self) -> str:
         """A trap (one of the chosen types) with the chance the Trap Percentage says, a plain filler else."""

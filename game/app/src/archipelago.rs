@@ -3475,8 +3475,8 @@ fn put_into_game(c: &mut Cpu, rt: &mut Runtime) {
     // Filler items, once each.
     let one_up = shared.item_id("1-Up Mushroom");
     // The Star Bit fillers, by the number of Star Bits each one gives.
-    let bit_items: [(Option<i64>, u32); 3] =
-        [(shared.item_id("10 Star Bits"), 10), (shared.item_id("50 Star Bits"), 50), (shared.item_id("100 Star Bits"), 100)];
+    let bit_items: Vec<(Option<i64>, u32)> =
+        [10u32, 50, 100, 300, 500].iter().map(|&amount| (shared.item_id(&format!("{amount} Star Bits")), amount)).collect();
     let mut applied = rt.slot.applied;
     while applied < rt.received.len() {
         let item = rt.received[applied].item;
