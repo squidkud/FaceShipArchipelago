@@ -1025,6 +1025,8 @@ struct SelectData {
 
 static SELECT: Mutex<Option<HashMap<String, SelectData>>> = Mutex::new(None);
 /// The Green Stars are on the star select (every game mode but Bowser's).
+/// The goal is a Green Star one (the Power Stars are given, the seed has none to find).
+static GREEN_ONLY: AtomicBool = AtomicBool::new(false);
 static GREEN_SELECT: AtomicBool = AtomicBool::new(false);
 
 fn set_select(slot_data: &sb4_archipelago::serde_json::Value) {
@@ -1048,6 +1050,7 @@ fn set_select(slot_data: &sb4_archipelago::serde_json::Value) {
             map.insert(name.clone(), SelectData { absent: list("absent"), forms, comet_own: list("comet_own"), comet_all });
         }
     }
+    GREEN_ONLY.store(slot_data.get("stars_with_green").and_then(|v| v.as_bool()).unwrap_or(false), Ordering::Relaxed);
     GREEN_SELECT.store(slot_data.get("green_select").and_then(|v| v.as_bool()).unwrap_or(false), Ordering::Relaxed);
     *SELECT.lock().unwrap_or_else(|e| e.into_inner()) = (!map.is_empty()).then_some(map);
 }
@@ -1115,7 +1118,7 @@ pub fn hle_ap_power_star_init(c: &mut Cpu) {
 /// not places of the multiworld, so the row holds the Green Stars only.
 #[unsafe(no_mangle)]
 pub fn hle_ap_panel_icons(c: &mut Cpu) {
-    if ENABLED.load(Ordering::Relaxed) && GREEN_GOAL.load(Ordering::Relaxed) > 0 {
+    if ENABLED.load(Ordering::Relaxed) && GREEN_ONLY.load(Ordering::Relaxed) {
         c.r[6] = 0;
         c.r[7] = 0;
     }
