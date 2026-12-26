@@ -159,13 +159,16 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
                     StarState::Locked
                 };
                 let mut needs = Vec::new();
-                if state == StarState::Doable {
-                    if w != first_world && luma_bits > 0 {
-                        needs.push(format!("feed the Hungry Luma ({luma_bits} Star Bits) if not done"));
-                    }
+                if state == StarState::Doable && (gate > 0 || (w != first_world && luma_bits > 0)) {
+                    // The roads of a world map: a barrier (Power Stars), a Hungry Luma (Star Bits), or either of the two where the map has both.
+                    let mut ways = Vec::new();
                     if gate > 0 {
-                        needs.push(format!("open the barrier ({gate} Power Stars) if not done"));
+                        ways.push(format!("the barrier ({gate} Power Stars)"));
                     }
+                    if w != first_world && luma_bits > 0 {
+                        ways.push(format!("the Hungry Luma ({luma_bits} Star Bits)"));
+                    }
+                    needs.push(format!("open {} in the game if not done", ways.join(" and/or ")));
                 }
                 if state == StarState::Locked {
                     if !open {
@@ -201,13 +204,16 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
                     StarState::Locked
                 };
                 let mut needs = Vec::new();
-                if state == StarState::Doable {
-                    if w != first_world && luma_bits > 0 {
-                        needs.push(format!("feed the Hungry Luma ({luma_bits} Star Bits) if not done"));
-                    }
+                if state == StarState::Doable && (gate > 0 || (w != first_world && luma_bits > 0)) {
+                    // The roads of a world map: a barrier (Power Stars), a Hungry Luma (Star Bits), or either of the two where the map has both.
+                    let mut ways = Vec::new();
                     if gate > 0 {
-                        needs.push(format!("open the barrier ({gate} Power Stars) if not done"));
+                        ways.push(format!("the barrier ({gate} Power Stars)"));
                     }
+                    if w != first_world && luma_bits > 0 {
+                        ways.push(format!("the Hungry Luma ({luma_bits} Star Bits)"));
+                    }
+                    needs.push(format!("open {} in the game if not done", ways.join(" and/or ")));
                 }
                 if state == StarState::Locked {
                     if !open {
