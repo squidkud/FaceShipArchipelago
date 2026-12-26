@@ -48,6 +48,8 @@ MEDAL_SCENARIO = 50
 # The Comet Medals each comet asks to appear, by galaxy (the game's GalaxyDataTable; 0 or less: the galaxy has no comet).
 COMET_NEED: Dict[str, int] = {row["GalaxyName"]: row["CometAppearMedalNum"] for row in DATA.get("tables", {}).get("GalaxyDataTable.bcsv", [])}
 ONE_UP = "1-Up Mushroom"
+LIFE_MUSHROOM = "Life Mushroom"  # six health points until the stage is left
+HEALTH_REFILL = "Health Refill"  # the health meter filled
 STAR_BITS = "50 Star Bits"
 STAR_BITS_SMALL = "10 Star Bits"
 STAR_BITS_BIG = "100 Star Bits"
@@ -907,7 +909,8 @@ class SMG2World(World):
 
     def get_filler_item_name(self) -> str:
         return self.random.choices(
-            [ONE_UP, STAR_BITS_SMALL, STAR_BITS, STAR_BITS_BIG, STAR_BITS_HUGE, STAR_BITS_MAX], weights=[30, 26, 20, 12, 8, 4])[0]
+            [ONE_UP, LIFE_MUSHROOM, HEALTH_REFILL, STAR_BITS_SMALL, STAR_BITS, STAR_BITS_BIG, STAR_BITS_HUGE, STAR_BITS_MAX],
+            weights=[22, 10, 8, 16, 18, 13, 9, 4])[0]
 
     def get_filler_or_trap(self) -> str:
         """A trap (one of the chosen types) with the chance the Trap Percentage says, a plain filler else."""

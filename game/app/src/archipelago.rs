@@ -70,6 +70,8 @@ unsafe extern "Rust" {
     safe fn orig_fn_804d62c0(c: &mut Cpu);
     /// `GameDataFunction::addPlayerLeft(count)`: lives.
     safe fn fn_804d3ae0(c: &mut Cpu);
+    safe fn fn_800502e0(c: &mut Cpu); // MR::changePlayerItemLifeUp: the Life Mushroom's effect
+    safe fn fn_8004fe60(c: &mut Cpu); // MR::incPlayerLife(amount)
     /// `MR::addStarPiece(count)`: Star Bits.
     safe fn fn_800239c0(c: &mut Cpu);
     /// `MarioAccess::getPlayerActor()`: Mario's actor.
@@ -3575,6 +3577,7 @@ fn put_into_game(c: &mut Cpu, rt: &mut Runtime) {
     }
     // Filler items, once each.
     let one_up = shared.item_id("1-Up Mushroom");
+    let (life_mushroom, refill) = (shared.item_id("Life Mushroom"), shared.item_id("Health Refill"));
     // The Star Bit fillers, by the number of Star Bits each one gives.
     let bit_items: Vec<(Option<i64>, u32)> =
         [10u32, 50, 100, 300, 500].iter().map(|&amount| (shared.item_id(&format!("{amount} Star Bits")), amount)).collect();
@@ -3585,6 +3588,15 @@ fn put_into_game(c: &mut Cpu, rt: &mut Runtime) {
             call(c, fn_804d3ae0, 1, 0);
         } else if let Some(&(_, amount)) = bit_items.iter().find(|(id, _)| id.is_some() && *id == Some(item)) {
             call(c, fn_800239c0, amount, 0);
+        } else if Some(item) == life_mushroom || Some(item) == refill {
+            // The health items need Mario in a stage: they wait (and the items behind them) until he is.
+            if trap_target(c).is_none() {
+                break;
+            }
+            if Some(item) == life_mushroom {
+                call(c, fn_800502e0, 0, 0); // the Life Mushroom's own effect: six health points
+            }
+            call(c, fn_8004fe60, 6, 0); // MR::incPlayerLife
         } else if let Some(name) = TRAPS.iter().find(|name| shared.item_id(name) == Some(item)) {
             // A trap Mario cannot take now (hurt, in a cutscene) waits, and so do the items behind it.
             // Marked as done before it runs: a trap that crashes the game must not be replayed at every start.
