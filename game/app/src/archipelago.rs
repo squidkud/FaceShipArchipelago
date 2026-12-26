@@ -3577,15 +3577,18 @@ fn put_into_game(c: &mut Cpu, rt: &mut Runtime) {
     }
     // Filler items, once each.
     let one_up = shared.item_id("1-Up Mushroom");
+    let one_up_three = shared.item_id("3 1-Up Mushrooms");
     let (life_mushroom, refill) = (shared.item_id("Life Mushroom"), shared.item_id("Health Refill"));
     // The Star Bit fillers, by the number of Star Bits each one gives.
     let bit_items: Vec<(Option<i64>, u32)> =
-        [10u32, 50, 100, 300, 500].iter().map(|&amount| (shared.item_id(&format!("{amount} Star Bits")), amount)).collect();
+        [10u32, 50, 100, 300, 500, 1000].iter().map(|&amount| (shared.item_id(&format!("{amount} Star Bits")), amount)).collect();
     let mut applied = rt.slot.applied;
     while applied < rt.received.len() {
         let item = rt.received[applied].item;
         if Some(item) == one_up {
             call(c, fn_804d3ae0, 1, 0);
+        } else if Some(item) == one_up_three {
+            call(c, fn_804d3ae0, 3, 0);
         } else if let Some(&(_, amount)) = bit_items.iter().find(|(id, _)| id.is_some() && *id == Some(item)) {
             call(c, fn_800239c0, amount, 0);
         } else if Some(item) == life_mushroom || Some(item) == refill {
