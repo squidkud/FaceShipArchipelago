@@ -176,6 +176,7 @@ unsafe extern "Rust" {
     safe fn orig_fn_8048f540(c: &mut Cpu);
     safe fn orig_fn_804e3230(c: &mut Cpu);
     safe fn orig_fn_802df5c0(c: &mut Cpu);
+    safe fn orig_fn_80472aa0(c: &mut Cpu);
     safe fn orig_fn_80041d60(c: &mut Cpu);
     safe fn fn_80237570(c: &mut Cpu); // LiveActor::makeActorDead
     safe fn orig_fn_804d8180(c: &mut Cpu);
@@ -1111,6 +1112,20 @@ pub fn hle_ap_power_star_init(c: &mut Cpu) {
             call(c, fn_80237570, this, 0);
         }
     }
+}
+
+/// `GalaxyStatusIcon::control`, each frame: the little icon by each galaxy on the world map (the star, the comet, the crown, the medal of its
+/// state). With the multiworld they say nothing true (the game's own stars are not the multiworld's), so the layout is hidden.
+#[unsafe(no_mangle)]
+pub fn hle_ap_status_icon_control(c: &mut Cpu) {
+    let (this, lr) = (c.r[3], c.lr);
+    orig_fn_80472aa0(c);
+    if ENABLED.load(Ordering::Relaxed) {
+        let root = guest_name(c, "RootPane");
+        call(c, fn_8002edd0, this, root);
+    }
+    c.r[3] = this;
+    c.lr = lr;
 }
 
 /// `MR::addGalaxyPowerStarIcons(buffer, ?, galaxy, pad, placeholders)`: the row of star icons of a galaxy's panel on the world map. The game
