@@ -1115,14 +1115,17 @@ pub fn hle_ap_power_star_init(c: &mut Cpu) {
 }
 
 /// `GalaxyStatusIcon::control`, each frame: the little icon by each galaxy on the world map (the star, the comet, the crown, the medal of its
-/// state). With the multiworld they say nothing true (the game's own stars are not the multiworld's), so the layout is hidden.
+/// state). With the multiworld the star and the comet say nothing true (the game's own stars are not the multiworld's): they are hidden.
 #[unsafe(no_mangle)]
 pub fn hle_ap_status_icon_control(c: &mut Cpu) {
     let (this, lr) = (c.r[3], c.lr);
     orig_fn_80472aa0(c);
     if ENABLED.load(Ordering::Relaxed) {
-        let root = guest_name(c, "RootPane");
-        call(c, fn_8002edd0, this, root);
+        // The star and the comet go; the crown and the medal (the game's own, true ones) stay.
+        for pane in ["PicStar", "PicComet"] {
+            let name = guest_name(c, pane);
+            call(c, fn_8002edd0, this, name);
+        }
     }
     c.r[3] = this;
     c.lr = lr;
