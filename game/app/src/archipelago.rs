@@ -994,6 +994,7 @@ pub fn hle_ap_title_b(c: &mut Cpu) {
 #[derive(Default, Clone)]
 struct SelectData {
     absent: Vec<u32>,
+    #[allow(dead_code)] // the select shows these stars anyway; kept with the data
     forms: HashMap<u32, u32>,
     comet_own: Vec<u32>,
     comet_all: bool,
@@ -1112,17 +1113,13 @@ pub fn hle_ap_comet_flag(c: &mut Cpu) {
     c.lr = lr;
 }
 
-/// The star `n` of the galaxy is on the select: taken, or one the player can go for (it is a place of this game, its forms are held,
-/// and the game's own test says it is open: the comet only with its medal, the Green Stars from the start).
+/// The star `n` of the galaxy is on the select: taken, or one the player can go for (it is a place of this game, and the game's own test
+/// says it is open: the comet only with its medal, the Green Stars from the start).
 fn select_visible(c: &mut Cpu, acc: u32, stage: &str, data: &SelectData, n: u32, green: bool) -> bool {
     if data.absent.contains(&n) {
         return false;
     }
-    if let Some(mask) = data.forms.get(&n) {
-        if mask & FORMS_LOCKED.load(Ordering::Relaxed) & !FORMS_HAVE.load(Ordering::Relaxed) != 0 {
-            return false;
-        }
-    }
+    // (A star whose form is not held is on the select all the same: the tracker says what it asks for.)
     if green {
         return GREEN_SELECT.load(Ordering::Relaxed);
     }
@@ -2114,6 +2111,10 @@ pub fn hle_ap_coin_counter_control(c: &mut Cpu) {
     let seen = saved | (in_stage as u32) << 16 | (before as u32) << 17;
     let old = SEEN.swap(seen, Ordering::Relaxed);
     if old != seen {
+        journal(
+            format!("medal counter: save {saved} (multiworld {}), in stage {in_stage}, touched {before}", MEDALS.load(Ordering::Relaxed)),
+            false,
+        );
         let last = SEEN_SAVED.swap(saved, Ordering::Relaxed);
         // The medal has just been taken: it was not in hand a moment ago, and the save has not changed with it.
         let taken = old != u32::MAX && old >> 16 & 1 == 0 && in_stage;
@@ -2278,8 +2279,19 @@ fn counter(c: &mut Cpu, which: usize, what: &str, lr: u32, count: u32) {
     let skipped = COUNT_SKIP.get().is_some_and(|list| list.contains(&lr));
     // While the stars come back to the ship (and a few seconds after) the counters are the game's own, as in the plain game.
     let returning = FRAME_NOW.load(Ordering::Relaxed) < RETURN_UNTIL.load(Ordering::Relaxed);
-    let counting = COUNTING.load(Ordering::Relaxed) && COUNT_STARS.load(Ordering::Relaxed) && !skipped && !returning;
-    let (saved, mut answer) = (c.r[3], if counting { count } else { c.r[3] });
+    let counting = COUNTING.load(Ordering::Relaxed) && COUNT_STARS.load(Ordering::Relaxed) && !skipped;
+    // While the stars come back to the ship the HUD's counter counts up from the game's own number, as in the plain game; every other
+    // asker (what opens the worlds and the galaxies) never gets more than the multiworld gave.
+    let (saved, mut answer) = (
+        c.r[3],
+        if !counting {
+            c.r[3]
+        } else if returning {
+            if HUD_STAR_COUNTER.contains(&lr) { c.r[3] } else { c.r[3].min(count) }
+        } else {
+            count
+        },
+    );
     // The choice of the scene after the file select sends a save with no star to the first galaxy, and the others to the ship: a
     // new save that skipped the opening (`skip_intro`) is told it has one star there, and only there.
     if lr == AFTER_FILE_SELECT_ASKS_STARS && SKIP_INTRO.load(Ordering::Relaxed) && answer == 0 {
@@ -2305,7 +2317,7 @@ fn counter(c: &mut Cpu, which: usize, what: &str, lr: u32, count: u32) {
                 let _ = writeln!(
                     file,
                     "counter {what} from {lr:08x}: the save says {saved}, the multiworld {count}, answered {answer}{}",
-                    if set.is_some() { " (number set by count_set)" } else if skipped { " (caller skipped)" } else if !counting { " (not counting)" } else { "" }
+                    if set.is_some() { " (number set by count_set)" } else if skipped { " (caller skipped)" } else if !counting { " (not counting)" } else if returning { " (stars coming back to the ship)" } else { "" }
                 );
             }
         }

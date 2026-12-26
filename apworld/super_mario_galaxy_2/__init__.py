@@ -94,6 +94,7 @@ STAR_FORMS: Dict[str, Dict[Any, List[str]]] = {
     "VsKoopaLv3Galaxy": {1: [_DR, _YO, _BL, _DA, _CL], 2: [_DR, _YO, _BL, _DA, _CL], 4: [_DR, _CL]},
     "SecretAthleticGalaxy": {3: [_CL], 4: [_CL]},
     "DimensionBigCastleGalaxy": {"all": [_YO, _CL]},
+    "MagicGalaxy": {"all": [_FI]},  # Battle Belt: every star asks to beat all the enemies
 }
 
 
