@@ -11,6 +11,7 @@ mod debug_ship;
 mod fileselect;
 mod forms;
 mod medal_icon;
+mod medal_model;
 #[cfg(target_os = "android")]
 mod android;
 mod ctl;

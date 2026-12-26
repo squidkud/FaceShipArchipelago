@@ -1,5 +1,5 @@
-//! The small Comet Medal picture under the stage's counters, with the Archipelago logo in place
-//! of the game's.
+//! The Comet Medal, with the Archipelago logo in place of the game's star: the small picture
+//! under the stage's counters, and (`medal_model`) the medal in the stages.
 //!
 //! The picture is `timg/MyIconCometMedal.tpl` (40x40, RGB5A3) in `LayoutData/CometMedalCounter.arc`.
 //! Nothing of the game is shipped: the archive is read from the player's own files, the picture's
@@ -19,8 +19,8 @@ const PIXELS: usize = 40 * 40 * 2;
 const ARCHIVE: &str = "LayoutData/CometMedalCounter.arc";
 const PICTURE: &str = "MyIconCometMedal.tpl";
 
-/// The one-file mod's folder, made (again) from the game's files in `disc`, under `work`; `None`
-/// with the reason in the log when it cannot be.
+/// The mod's folder, made (again) from the game's files in `disc`, under `work`; `None` with
+/// the reason in the log when it cannot be.
 pub fn prepare(disc: &Path, work: &Path) -> Option<PathBuf> {
     match build(disc, work) {
         Ok(dir) => Some(dir),
@@ -32,23 +32,63 @@ pub fn prepare(disc: &Path, work: &Path) -> Option<PathBuf> {
 }
 
 fn build(disc: &Path, work: &Path) -> Result<PathBuf, String> {
-    let source = disc.join("files").join(ARCHIVE);
-    let packed = std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))?;
-    let mut rarc = if packed.starts_with(b"Yaz0") { yaz0_decode(&packed)? } else { packed };
-    let at = find_picture(&rarc)?;
-    let painted = with_logo(&rarc[at + 64..at + 64 + PIXELS]);
-    rarc[at + 64..at + 64 + PIXELS].copy_from_slice(&painted);
     let dir = work.join("medal-icon");
     let _ = std::fs::remove_dir_all(&dir);
     let files = dir.join("AP");
     std::fs::create_dir_all(&files).map_err(|e| format!("{}: {e}", files.display()))?;
     std::fs::create_dir_all(dir.join("riivolution")).map_err(|e| e.to_string())?;
-    std::fs::write(files.join("CometMedalCounter.arc"), yaz0_stored(&rarc)).map_err(|e| e.to_string())?;
+    let mut lines = String::new();
+    // The picture under the counters.
+    match patched(disc, ARCHIVE, |rarc| {
+        let at = find_file(rarc, PICTURE, Some(64 + PIXELS))?;
+        check_picture(&rarc[at..at + 64 + PIXELS])?;
+        let painted = with_logo(&rarc[at + 64..at + 64 + PIXELS]);
+        rarc[at + 64..at + 64 + PIXELS].copy_from_slice(&painted);
+        Ok(())
+    }) {
+        Ok(bytes) => {
+            std::fs::write(files.join("CometMedalCounter.arc"), bytes).map_err(|e| e.to_string())?;
+            lines.push_str(&format!("    <file external=\"CometMedalCounter.arc\" disc=\"/{ARCHIVE}\" />\n"));
+        }
+        Err(why) => eprintln!("[medal icon] the game's picture is kept: {why}"),
+    }
+    // The medal in the stages.
+    match patched(disc, crate::medal_model::ARCHIVE, crate::medal_model::patch) {
+        Ok(bytes) => {
+            std::fs::write(files.join("TicoCoin.arc"), bytes).map_err(|e| e.to_string())?;
+            lines.push_str(&format!("    <file external=\"TicoCoin.arc\" disc=\"/{}\" />\n", crate::medal_model::ARCHIVE));
+        }
+        Err(why) => eprintln!("[medal model] the game's medal is kept: {why}"),
+    }
+    if lines.is_empty() {
+        return Err("nothing to replace".into());
+    }
     let xml = format!(
-        "<wiidisc version=\"1\" root=\"/AP\">\n  <options><section name=\"Archipelago\"><option name=\"Medal icon\"><choice name=\"On\"><patch id=\"medal\" /></choice></option></section></options>\n  <patch id=\"medal\">\n    <file external=\"CometMedalCounter.arc\" disc=\"/{ARCHIVE}\" />\n  </patch>\n</wiidisc>\n"
+        "<wiidisc version=\"1\" root=\"/AP\">\n  <options><section name=\"Archipelago\"><option name=\"Medal\"><choice name=\"On\"><patch id=\"medal\" /></choice></option></section></options>\n  <patch id=\"medal\">\n{lines}  </patch>\n</wiidisc>\n"
     );
-    std::fs::write(dir.join("riivolution/archipelago-medal-icon.xml"), xml).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("riivolution/archipelago-medal.xml"), xml).map_err(|e| e.to_string())?;
     Ok(dir)
+}
+
+/// The game's archive `rel` (under `files`), unpacked, changed by `edit` (in place, its size is
+/// kept) and packed again (stored, not compressed: larger, and read as any other).
+fn patched(disc: &Path, rel: &str, edit: impl FnOnce(&mut Vec<u8>) -> Result<(), String>) -> Result<Vec<u8>, String> {
+    let source = disc.join("files").join(rel);
+    let packed = std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+    let mut rarc = if packed.starts_with(b"Yaz0") { yaz0_decode(&packed)? } else { packed };
+    edit(&mut rarc)?;
+    Ok(yaz0_stored(&rarc))
+}
+
+fn check_picture(tpl: &[u8]) -> Result<(), String> {
+    let image = u32::from_be_bytes(tpl.get(0x0c..0x10).ok_or("short picture")?.try_into().unwrap()) as usize;
+    let head = tpl.get(image..image + 12).ok_or("short picture")?;
+    let (height, width, format) = (u16::from_be_bytes([head[0], head[1]]), u16::from_be_bytes([head[2], head[3]]), u32::from_be_bytes(head[4..8].try_into().unwrap()));
+    let pixels = u32::from_be_bytes(head[8..12].try_into().unwrap()) as usize;
+    if (height, width, format, pixels) != (40, 40, 5, 64) {
+        return Err(format!("the picture is {width}x{height}, format {format}: not the one expected"));
+    }
+    Ok(())
 }
 
 /// The game's medal (its rim and white face) with the star taken out of the middle and the logo
@@ -110,9 +150,14 @@ fn with_logo(tiles: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Where the picture's file starts in the (decompressed) RARC archive, checked to be what is
-/// expected: 40x40, RGB5A3, its pixels at 64 bytes in, 3264 bytes in all.
-fn find_picture(r: &[u8]) -> Result<usize, String> {
+/// Where the file called `name` starts in the (decompressed) RARC archive `r`; with `size`, only
+/// if it is that long.
+pub(crate) fn find_file(r: &[u8], name: &str, size: Option<usize>) -> Result<usize, String> {
+    Ok(find_entry(r, name, size)?.0)
+}
+
+/// Where the file called `name` starts in the archive, and how long it is.
+pub(crate) fn find_entry(r: &[u8], name: &str, size: Option<usize>) -> Result<(usize, usize), String> {
     let be32 = |at: usize| r.get(at..at + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize).ok_or("archive too short");
     let be16 = |at: usize| r.get(at..at + 2).map(|b| u16::from_be_bytes(b.try_into().unwrap()) as usize).ok_or("archive too short");
     if r.get(..4) != Some(b"RARC") {
@@ -123,23 +168,21 @@ fn find_picture(r: &[u8]) -> Result<usize, String> {
     for i in 0..files {
         let entry = files_at + i * 20;
         let name_at = strings + be16(entry + 6)?;
-        let name = r.get(name_at..).and_then(|s| s.split(|&b| b == 0).next()).ok_or("bad name")?;
-        if name != PICTURE.as_bytes() {
+        let found = r.get(name_at..).and_then(|s| s.split(|&b| b == 0).next()).ok_or("bad name")?;
+        if found != name.as_bytes() {
             continue;
         }
-        let (offset, size) = (be32(entry + 8)?, be32(entry + 12)?);
-        let start = data + offset;
-        let tpl = r.get(start..start + size).ok_or("picture outside the archive")?;
-        let image = u32::from_be_bytes(tpl.get(0x0c..0x10).ok_or("short picture")?.try_into().unwrap()) as usize;
-        let head = tpl.get(image..image + 12).ok_or("short picture")?;
-        let (height, width, format) = (u16::from_be_bytes([head[0], head[1]]), u16::from_be_bytes([head[2], head[3]]), u32::from_be_bytes(head[4..8].try_into().unwrap()));
-        let pixels = u32::from_be_bytes(head[8..12].try_into().unwrap()) as usize;
-        if (height, width, format, pixels, size) != (40, 40, 5, 64, 64 + PIXELS) {
-            return Err(format!("the picture is {width}x{height}, format {format}, {size} bytes: not the one expected"));
+        let (offset, length) = (be32(entry + 8)?, be32(entry + 12)?);
+        if size.is_some_and(|size| size != length) {
+            return Err(format!("{name} is {length} bytes, not {}", size.unwrap_or(0)));
         }
-        return Ok(start);
+        let start = data + offset;
+        if r.get(start..start + length).is_none() {
+            return Err(format!("{name} is outside the archive"));
+        }
+        return Ok((start, length));
     }
-    Err(format!("{PICTURE} not in {ARCHIVE}"))
+    Err(format!("{name} is not in the archive"))
 }
 
 fn yaz0_decode(s: &[u8]) -> Result<Vec<u8>, String> {
