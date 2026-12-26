@@ -74,101 +74,204 @@
   110
  ],
  "needs": {
-  "YosshiHomeGalaxy": [],
-  "VsKoopaJrLv1Galaxy": [
-   0,
-   1
+  "YosshiHomeGalaxy": [
+   []
   ],
-  "IslandFleetGalaxy": [],
+  "VsKoopaJrLv1Galaxy": [
+   [
+    0,
+    1
+   ]
+  ],
+  "IslandFleetGalaxy": [
+   []
+  ],
   "RedBlueExGalaxy": [
-   0
+   [
+    0
+   ]
   ],
   "MokumokuValleyGalaxy": [
-   0
+   [
+    0
+   ]
   ],
   "DigMineGalaxy": [
-   0
+   [
+    0
+   ]
   ],
   "AbekobeGalaxy": [
-   0
+   [
+    0
+   ]
   ],
-  "HomeCenterGalaxy": [],
-  "BigWaterFallGalaxy": [],
-  "GoroRockGalaxy": [],
-  "JungleGliderGalaxy": [],
-  "StarCreekGalaxy": [],
-  "FlowerHighlandGalaxy": [],
+  "HomeCenterGalaxy": [
+   []
+  ],
+  "BigWaterFallGalaxy": [
+   []
+  ],
+  "GoroRockGalaxy": [
+   []
+  ],
+  "JungleGliderGalaxy": [
+   []
+  ],
+  "StarCreekGalaxy": [
+   []
+  ],
+  "FlowerHighlandGalaxy": [
+   []
+  ],
   "VsKoopaLv1Galaxy": [
-   2
+   [
+    2
+   ]
   ],
-  "BigTree2Galaxy": [],
-  "GhostConveyorGalaxy": [],
-  "TimerSwitchingPlatformGalaxy": [],
-  "CloudGardenGalaxy": [],
-  "WhiteSnowGalaxy": [],
-  "TamakoroPlanetGalaxy": [],
+  "BigTree2Galaxy": [
+   []
+  ],
+  "GhostConveyorGalaxy": [
+   []
+  ],
+  "TimerSwitchingPlatformGalaxy": [
+   []
+  ],
+  "CloudGardenGalaxy": [
+   []
+  ],
+  "WhiteSnowGalaxy": [
+   []
+  ],
+  "TamakoroPlanetGalaxy": [
+   []
+  ],
   "KoopaJrLv2Galaxy": [
-   3
+   [
+    3
+   ]
   ],
-  "BigGalaxy": [],
-  "MysteryCandyGalaxy": [],
-  "OmoteuLandGalaxy": [],
-  "HoneyBeeVillageGalaxy": [],
-  "TropicalResortGalaxy": [],
-  "WanwanFactoryGalaxy": [],
+  "BigGalaxy": [
+   []
+  ],
+  "MysteryCandyGalaxy": [
+   []
+  ],
+  "OmoteuLandGalaxy": [
+   []
+  ],
+  "HoneyBeeVillageGalaxy": [
+   []
+  ],
+  "TropicalResortGalaxy": [
+   []
+  ],
+  "WanwanFactoryGalaxy": [
+   []
+  ],
   "VsKoopaGravityGalaxy": [
-   4
+   [
+    4
+   ]
   ],
-  "ThunderFleetGalaxy": [],
-  "ChallengeGliderGalaxy": [],
-  "TeresaLabyrinthGalaxy": [],
-  "QuicksandGalaxy": [],
-  "ChaosGravityGalaxy": [],
-  "KachikochiLavaGalaxy": [],
+  "ThunderFleetGalaxy": [
+   []
+  ],
+  "ChallengeGliderGalaxy": [
+   []
+  ],
+  "TeresaLabyrinthGalaxy": [
+   []
+  ],
+  "QuicksandGalaxy": [
+   []
+  ],
+  "ChaosGravityGalaxy": [
+   []
+  ],
+  "KachikochiLavaGalaxy": [
+   []
+  ],
   "VsKoopaJrLv3Galaxy": [
-   5
+   [
+    5
+   ]
   ],
-  "MemoryRoadGalaxy": [],
-  "TwisterTowerGalaxy": [],
-  "AncientExcavationGalaxy": [],
-  "LongForCastleGalaxy": [],
-  "MagicGalaxy": [],
-  "UnderGroundDangeonGalaxy": [],
+  "MemoryRoadGalaxy": [
+   []
+  ],
+  "TwisterTowerGalaxy": [
+   []
+  ],
+  "AncientExcavationGalaxy": [
+   []
+  ],
+  "LongForCastleGalaxy": [
+   [
+    7
+   ],
+   [
+    6
+   ]
+  ],
+  "MagicGalaxy": [
+   []
+  ],
+  "UnderGroundDangeonGalaxy": [
+   []
+  ],
   "VsKoopaLv3Galaxy": [
-   8
+   [
+    8
+   ]
   ],
   "SwitchMoveBlockGalaxy": [
-   9,
-   10,
-   11,
-   12,
-   13
+   [
+    9,
+    10,
+    11,
+    12,
+    13
+   ]
   ],
   "TamakoroSliderGalaxy": [
-   9
+   [
+    9
+   ]
   ],
   "SecretAthleticGalaxy": [
-   9,
-   10
+   [
+    9,
+    10
+   ]
   ],
   "MadnessOnimasuGalaxy": [
-   9,
-   10,
-   11
+   [
+    9,
+    10,
+    11
+   ]
   ],
-  "MarioOnMarioGalaxy": [],
+  "MarioOnMarioGalaxy": [
+   []
+  ],
   "KingOfKingsGalaxy": [
-   9,
-   10,
-   11,
-   12
+   [
+    9,
+    10,
+    11,
+    12
+   ]
   ],
   "DimensionBigCastleGalaxy": [
-   9,
-   10,
-   11,
-   12,
-   13
+   [
+    9,
+    10,
+    11,
+    12,
+    13
+   ]
   ]
  }
 }

@@ -781,7 +781,9 @@ class SMG2World(World):
 
     def gate_need(self, slot: str) -> int:
         """The Power Stars needed to go through every barrier on the way to the galaxy of the ship that is called `slot`."""
-        return max((self.gate_needs[i] for i in GATES["needs"].get(slot, [])), default=0)
+        # each way to the place is a set of barriers (the roads of a map can be taken either way): the cheapest way is the one that counts
+        ways = GATES["needs"].get(slot) or [[]]
+        return min(max((self.gate_needs[i] for i in way), default=0) for way in ways)
 
     # --- logic --------------------------------------------------------------------------------------------------
     def boss_location(self, world: int) -> str:

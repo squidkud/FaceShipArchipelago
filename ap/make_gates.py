@@ -11,6 +11,7 @@ with a galaxy on some points (`Galaxy.bcsv`) and a barrier (`StarCheckPoint`: th
 Only these numbers and the links between barriers and galaxies are kept, no other data of the disc.
 """
 import collections
+import itertools
 import json
 import struct
 import sys
@@ -148,8 +149,29 @@ def main():
             order.append([world, index])
             vanilla.append(need)
         ids = {point: first + i for i, (point, _) in enumerate(sorted(gates.items(), key=lambda kv: kv[1][0]))}
+        # The ways to a galaxy: each is a set of barriers that is enough to go through (the roads can be passed from either side), and only
+        # the sets that no smaller set of the list is part of are kept. [[]] is a galaxy with a road that has no barrier.
+        points = sorted(gates)
+        def reach_with(open_points):
+            blocked = set(points) - set(open_points)
+            seen, todo = {entry}, [entry]
+            while todo:
+                u = todo.pop()
+                for v in adj[u]:
+                    if v not in seen and v not in blocked:
+                        seen.add(v)
+                        todo.append(v)
+            return seen
         for name, point in galaxies:
-            needs[name] = sorted(ids[g] for g in gates if point == g or point not in reach(g))
+            found = []
+            for size in range(len(points) + 1):
+                for combo in itertools.combinations(points, size):
+                    ids_of = sorted(ids[g] for g in combo)
+                    if any(set(f) <= set(ids_of) for f in found):
+                        continue
+                    if point in reach_with(combo):
+                        found.append(ids_of)
+            needs[name] = found
     out.write_text(json.dumps({"order": order, "vanilla": vanilla, "needs": needs}, indent=1), encoding="utf-8")
     print(f"{len(order)} barriers, {len(needs)} galaxies written to {out}")
     return 0
