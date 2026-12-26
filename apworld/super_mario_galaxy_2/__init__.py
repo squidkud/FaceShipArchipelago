@@ -376,6 +376,15 @@ class PowerStars(Range):
     default = 120
 
 
+class GreenStarsNeeded(Range):
+    """With `goal: green_stars`, how many of the Green Stars of the game (`green_stars`) you have to take to finish (0: all of them). The other
+    Green Stars stay places of the multiworld, to take or not."""
+    display_name = "Green Stars Needed"
+    range_start = 0
+    range_end = 120
+    default = 0
+
+
 class GreenStarsMode(Choice):
     """How many Green Stars the game has, and who decides. The seed then picks WHICH Green Stars they are (among the 120): only those are
     places of the multiworld, and the others are not shown in the game (not on the star select, not in the tracker).
@@ -494,6 +503,7 @@ class SMG2Options(PerGameCommonOptions):
     power_stars: PowerStars
     green_stars_mode: GreenStarsMode
     green_stars: GreenStars
+    green_stars_needed: GreenStarsNeeded
     world_unlock: WorldUnlock
     star_requirements: StarRequirements
     world_star_requirements: WorldStarRequirements
@@ -719,6 +729,12 @@ class SMG2World(World):
         """The Grandmaster Galaxy asks for every star, as in the game (every Power Star and every Green Star of the seed)."""
         return self.all_stars or (self.green_only and self.gm_goal)
 
+    def greens_needed(self) -> int:
+        """The Green Stars that end the game (the goal's, and what the Grandmaster Galaxy asks): all of the seed, or the player's number."""
+        have = len(self.green_chosen)
+        wanted = self.options.green_stars_needed.value
+        return min(wanted, have) if wanted else have
+
     def star_total(self) -> int:
         """The stars the barriers and the worlds can ask for: the Power Stars of the items (with the Green Stars alone they are all given, and
         the Green Stars count with them, so the asks go over 120)."""
@@ -854,7 +870,7 @@ class SMG2World(World):
             gate = self.gate_need(place[galaxy["internal"]])  # the barriers are on the road to the place of the ship, not to the galaxy
             if galaxy["internal"] == GRANDMASTER and self.gm_needs_all:
                 # (with the Green Stars alone the barrier counts both kinds, so what the galaxy asks is every star of the seed)
-                power, green = (o.power_stars.value if self.green_only else max(o.power_stars.value, gate)), o.green_stars.value
+                power, green = (o.power_stars.value if self.green_only else max(o.power_stars.value, gate)), (self.greens_needed() if self.green_only else o.green_stars.value)
                 rule = lambda state, power=power, green=green: state.has(POWER_STAR, player, power) and state.has(GREEN_STAR, player, green)
             elif gate:
                 rule = lambda state, gate=gate: self.has_stars(state, gate)
@@ -890,7 +906,7 @@ class SMG2World(World):
             # the 120th Green Star: all the Green Stars are items, so the game is over when every one of them is in hand
             victory = SMG2Location(player, "Game Complete", None, menu)
             victory.place_locked_item(SMG2Item(VICTORY, ItemClassification.progression, None, player))
-            greens = len(self.green_chosen)
+            greens = self.greens_needed()
             victory.access_rule = lambda state, greens=greens: state.has(GREEN_STAR, player, greens)
             menu.locations.append(victory)
         shop = Region("Luma Shop", player, self.multiworld)
@@ -983,7 +999,7 @@ class SMG2World(World):
                 entry["luma"] = GATES["luma"][place[internal]]  # "must": the Hungry Luma is on every road; "either": a road without it exists
             if internal == GRANDMASTER and self.gm_needs_all:
                 entry["gate"] = o.power_stars.value if self.green_only else max(o.power_stars.value, gate)
-                entry["green"] = o.green_stars.value
+                entry["green"] = self.greens_needed() if self.green_only else o.green_stars.value
             if self.medal_exists(internal):
                 entry["medal_forms"] = [f for f in MEDAL_FORMS.get(internal, []) if f in self.locked_forms]
             comets = [n for n in range(1, count + 1) if self.medals and KINDS.get(internal, {}).get(str(n), {}).get("comet")]
@@ -1013,7 +1029,7 @@ class SMG2World(World):
             "seed": self.multiworld.seed_name,
             "green_goal": o.green_goal.current_key if self.green_only else "",
             "stars_with_green": self.green_only,  # the barriers and the worlds count the Power Stars and the Green Stars together
-            "goal_green_total": len(greens) if (self.green_only and not goal_stage) else 0,
+            "goal_green_total": self.greens_needed() if (self.green_only and not goal_stage) else 0,
             "green_locations": greens if self.green_in_game else [],
             "green_select": self.green_in_game,
             # with the Green Stars alone the Power Stars count as taken: the game's save gets them
