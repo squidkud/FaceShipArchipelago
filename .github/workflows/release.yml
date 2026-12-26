@@ -17,6 +17,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: The version is the project's own
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          own="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          [ "$own" = "$VERSION" ] || { echo "the project is version $own, not $VERSION"; exit 1; }
       - name: Build the APWorld
         run: |
           mkdir -p dist

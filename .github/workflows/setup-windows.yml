@@ -40,7 +40,6 @@ jobs:
           git archive --format=zip -o "$RUNNER_TEMP/source.zip" HEAD
           rustup toolchain install stable --profile minimal
           rustup default stable
-          export SB4_SETUP_TAG="$TAG"
           export SB4_SETUP_SOURCE="$(cygpath -w "$RUNNER_TEMP/source.zip")"
           cargo build --release --locked -p sb4 --features gui
           mkdir -p out
