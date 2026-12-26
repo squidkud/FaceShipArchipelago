@@ -636,6 +636,11 @@ class SMG2World(World):
             for world, need in enumerate(o.world_star_requirements.value, 1):
                 if int(need) > o.power_stars.value:
                     raise OptionError(f"{self.player_name}: world {world} asks {need} Power Stars but there are only {o.power_stars.value} among the items.")
+            # With the worlds opened by stars the walk is world 1, 2, 3...: asks that do not grow along it put a far world before the near ones.
+            asks = [int(n) for n in o.world_star_requirements.value[1:]]
+            if any(b < a for a, b in zip(asks, asks[1:])):
+                logging.warning(f"{self.player_name}: world_star_requirements do not grow from world to world in the order the worlds are visited "
+                                f"({asks}): some worlds will open before the ones that come first.")
         # `random` picks at generation (the seed decides).
         start = o.starting_world.value if o.starting_world != StartingWorld.option_random_world else self.random.randint(1, 7)
         self.first_world = start if o.world_unlock == WorldUnlock.option_keys else 1
