@@ -62,7 +62,7 @@ fn an_app_has_its_own_game_files_screen() {
     h.click(line(7));
     assert_eq!(h.state.screen, Screen::Home);
     // No Updates screen: Quit is the line after Music.
-    h.click(Id::new("home_menu").with(6usize));
+    h.click(Id::new("home_menu").with(5usize));
     assert!(h.state.want_quit);
 }
 

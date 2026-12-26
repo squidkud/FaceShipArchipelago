@@ -247,7 +247,6 @@ impl State {
             MenuItem::new("Play").silent(),
             MenuItem::new("Archipelago Settings"),
             MenuItem::new("Game Files"),
-            MenuItem::new("Mods"),
             MenuItem::new("Settings"),
             MenuItem::new("Music"),
         ];
@@ -276,11 +275,10 @@ impl State {
             Some(0) => self.want_play = true,
             Some(1) => self.go(Screen::Archipelago, cx.time),
             Some(2) => self.go(Screen::Files, cx.time),
-            Some(3) => self.go(Screen::Mods, cx.time),
-            Some(4) => self.go(Screen::Settings, cx.time),
-            Some(5) => self.go(Screen::Music, cx.time),
+            Some(3) => self.go(Screen::Settings, cx.time),
+            Some(4) => self.go(Screen::Music, cx.time),
             Some(i) if i == quit => self.want_quit = true,
-            Some(6) => self.go(Screen::Updates, cx.time),
+            Some(5) => self.go(Screen::Updates, cx.time),
             _ => {}
         }
         self.home_status(ui, cx, l);

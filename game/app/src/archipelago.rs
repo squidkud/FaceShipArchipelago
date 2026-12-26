@@ -3461,14 +3461,17 @@ fn put_into_game(c: &mut Cpu, rt: &mut Runtime) {
         }
     }
     // Filler items, once each.
-    let (one_up, bits) = (shared.item_id("1-Up Mushroom"), shared.item_id("50 Star Bits"));
+    let one_up = shared.item_id("1-Up Mushroom");
+    // The Star Bit fillers, by the number of Star Bits each one gives.
+    let bit_items: [(Option<i64>, u32); 3] =
+        [(shared.item_id("10 Star Bits"), 10), (shared.item_id("50 Star Bits"), 50), (shared.item_id("100 Star Bits"), 100)];
     let mut applied = rt.slot.applied;
     while applied < rt.received.len() {
         let item = rt.received[applied].item;
         if Some(item) == one_up {
             call(c, fn_804d3ae0, 1, 0);
-        } else if Some(item) == bits {
-            call(c, fn_800239c0, 50, 0);
+        } else if let Some(&(_, amount)) = bit_items.iter().find(|(id, _)| id.is_some() && *id == Some(item)) {
+            call(c, fn_800239c0, amount, 0);
         } else if let Some(name) = TRAPS.iter().find(|name| shared.item_id(name) == Some(item)) {
             // A trap Mario cannot take now (hurt, in a cutscene) waits, and so do the items behind it.
             // Marked as done before it runs: a trap that crashes the game must not be replayed at every start.

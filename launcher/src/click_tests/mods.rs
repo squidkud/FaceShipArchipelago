@@ -192,7 +192,8 @@ fn wait(h: &mut Harness, what: &str, done: impl Fn(&Harness) -> bool) {
 fn gamebanana_shows_each_mod_with_its_picture_and_installs_it_with_a_click() {
     let mut h = Harness::new("mods-gamebanana");
     h.state.mods.source = source();
-    h.click(Id::new("home_menu").with(3usize));
+    h.state.go(Screen::Mods, h.time);
+    h.frame(vec![]);
     assert_eq!(h.state.screen, Screen::Mods);
     h.click(Id::new("mods_menu").with(1usize));
     assert_eq!(h.state.mods.view, View::Browse);
@@ -443,7 +444,8 @@ fn uninstall_asks_first_and_moves_the_mods_folder_to_the_bin() {
     h.state.mods.source = source();
     let kept = mod_folder(&mut h, "Kept Mod", false);
     let gone = mod_folder(&mut h, "Saving Mod", true);
-    h.click(Id::new("home_menu").with(3usize));
+    h.state.go(Screen::Mods, h.time);
+    h.frame(vec![]);
     h.click(Id::new("mods_menu").with(0usize));
     assert_eq!(h.state.mods.view, View::Installed);
     h.frame(vec![]);

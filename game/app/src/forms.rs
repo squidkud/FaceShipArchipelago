@@ -109,6 +109,21 @@ pub fn hle_form_dash(c: &mut Cpu) {
     orig_fn_804225f0(c);
 }
 
+/// The start and the size of the virtual table of `DashFruit` (the Dash Pepper).
+const DASH_VTABLE: (u32, u32) = (0x8069_F180, 0xd8);
+
+/// `StemFruit`'s "can it be taken now" (the nerve is Wait, Trampled, Spin or Shake), which the grabs and the pulls of the stem ask for:
+/// a Dash Pepper whose item was not received answers no, so Yoshi cannot take it at all. The other stem fruits are left alone.
+#[unsafe(no_mangle)]
+pub fn hle_form_dash_pick(c: &mut Cpu) {
+    let vptr = c.mem.r32(c.r[3]);
+    if vptr >= DASH_VTABLE.0 && vptr < DASH_VTABLE.0 + DASH_VTABLE.1 && form_locked(DASH) {
+        c.r[3] = 0;
+        return;
+    }
+    orig_fn_8031c780(c);
+}
+
 /// The Spin Drill (`ItemDrill::receiveMsgItemGet`): it stays where it is.
 #[unsafe(no_mangle)]
 pub fn hle_form_drill(c: &mut Cpu) {
@@ -127,4 +142,5 @@ unsafe extern "Rust" {
     safe fn orig_fn_802c4800(c: &mut Cpu);
     safe fn orig_fn_80272d60(c: &mut Cpu);
     safe fn orig_fn_804225f0(c: &mut Cpu);
+    safe fn orig_fn_8031c780(c: &mut Cpu);
 }

@@ -226,7 +226,7 @@ impl Harness {
 
     fn open_settings(&mut self, tab: Tab) {
         if self.state.screen != Screen::Settings {
-            self.click(Id::new("home_menu").with(4usize));
+            self.click(Id::new("home_menu").with(3usize));
         }
         let index = crate::state::settings_tabs().iter().position(|t| *t == tab).unwrap();
         self.click(Id::new("settings_menu").with(index));
@@ -245,7 +245,7 @@ fn home_menu_opens_the_right_screens() {
     let mut h = Harness::new("home");
     assert_eq!(h.state.screen, Screen::Home);
     let home = |i: usize| Id::new("home_menu").with(i);
-    // Play 0, Archipelago Settings 1, Game Files 2, Mods 3, Settings 4, Music 5, Updates 6, Quit 7.
+    // Play 0, Archipelago Settings 1, Game Files 2, Settings 3, Music 4, Updates 5, Quit 6 (the Mods screen has no line).
     h.click(home(1));
     assert_eq!(h.state.screen, Screen::Archipelago);
     h.click(Id::new("settings_menu").with(1usize));
@@ -255,19 +255,15 @@ fn home_menu_opens_the_right_screens() {
     h.click(Id::new("files_menu").with(7usize));
     assert_eq!(h.state.screen, Screen::Home);
     h.click(home(3));
-    assert_eq!(h.state.screen, Screen::Mods);
-    h.click(Id::new("mods_menu").with(3usize));
-    assert_eq!(h.state.screen, Screen::Home);
-    h.click(home(4));
     assert_eq!((h.state.screen, h.state.tab), (Screen::Settings, Tab::Display));
     // Back comes after the pages.
     h.click(Id::new("settings_menu").with(crate::state::settings_tabs().len()));
     assert_eq!(h.state.screen, Screen::Home);
-    h.click(home(5));
+    h.click(home(4));
     assert_eq!(h.state.screen, Screen::Music);
     h.click(Id::new("music_menu").with(2usize));
     assert_eq!(h.state.screen, Screen::Home);
-    h.click(home(6));
+    h.click(home(5));
     assert_eq!(h.state.screen, Screen::Updates);
     // Back is the last line of the Updates menu: Check, Update Now, the three settings, the two
     // things an update builds, Back.
@@ -276,7 +272,7 @@ fn home_menu_opens_the_right_screens() {
     assert!(!h.state.want_play);
     h.click(home(0));
     assert!(h.state.want_play);
-    h.click(home(7));
+    h.click(home(6));
     assert!(h.state.want_quit);
 }
 
@@ -309,11 +305,11 @@ fn nothing_moves_on_the_window_while_the_game_runs() {
 fn the_keys_move_through_menus_and_pages() {
     let mut h = Harness::new("keys");
     h.pointer_away();
-    // Home: Down four times is Settings (past Archipelago, Game Files and Mods); Enter opens it.
-    for _ in 0..4 {
+    // Home: Down three times is Settings (past Archipelago and Game Files); Enter opens it.
+    for _ in 0..3 {
         h.key(Key::ArrowDown);
     }
-    assert_eq!(h.state.cursors[0], 4);
+    assert_eq!(h.state.cursors[0], 3);
     h.key(Key::Enter);
     assert_eq!(h.state.screen, Screen::Settings);
 
@@ -352,7 +348,7 @@ fn the_keys_move_through_menus_and_pages() {
     assert_eq!(h.state.screen, Screen::Home);
     // On Home, Escape goes to Quit, and Escape on Quit quits.
     h.key(Key::Escape);
-    assert_eq!(h.state.cursors[0], 7);
+    assert_eq!(h.state.cursors[0], 6);
     assert!(!h.state.want_quit);
     h.key(Key::Escape);
     assert!(h.state.want_quit);
@@ -362,7 +358,7 @@ fn the_keys_move_through_menus_and_pages() {
 fn updates_harness(name: &str, state: &str) -> Harness {
     let mut h = Harness::new(name);
     assert!(crate::updates::pretend(&mut h.state.updates, state));
-    h.click(Id::new("home_menu").with(6usize));
+    h.click(Id::new("home_menu").with(5usize));
     assert_eq!(h.state.screen, Screen::Updates);
     h
 }
@@ -1245,8 +1241,8 @@ fn the_keys_open_and_pick_from_lists() {
     h.state.settings.display.window_mode = WindowMode::Windowed;
     (h.state.settings.display.width, h.state.settings.display.height) = (current.width, current.height);
     h.pointer_away();
-    // Settings: past Archipelago, Game Files and Mods.
-    for _ in 0..4 {
+    // Settings: past Archipelago and Game Files.
+    for _ in 0..3 {
         h.key(Key::ArrowDown);
     }
     h.key(Key::Enter);
@@ -1918,7 +1914,7 @@ fn controls_page_binds_clears_and_resets() {
 #[test]
 fn music_screen_switches_tracks_and_remembers_them() {
     let mut h = Harness::new("music");
-    h.click(Id::new("home_menu").with(5usize));
+    h.click(Id::new("home_menu").with(4usize));
     assert_eq!(h.state.screen, Screen::Music);
 
     h.click(Id::new(("track", 1usize)));
@@ -2056,7 +2052,7 @@ fn bar_on(h: &Harness, menu: &str) -> Option<usize> {
 #[test]
 fn the_pointer_lights_menu_items_without_turning_pages() {
     let mut h = Harness::new("hover");
-    h.click(Id::new("home_menu").with(4usize));
+    h.click(Id::new("home_menu").with(3usize));
     assert_eq!((h.state.screen, h.state.tab), (Screen::Settings, Tab::Display));
     let menu = |i: usize| Id::new("settings_menu").with(i);
 
@@ -2110,7 +2106,7 @@ fn the_pointer_lights_menu_items_without_turning_pages() {
 fn a_menus_bar_stays_where_the_pointer_left_it() {
     let mut h = Harness::new("stays");
     let item = |i: usize| Id::new("home_menu").with(i);
-    for i in [4usize, 2] {
+    for i in [3usize, 2] {
         h.hover(item(i));
         h.pointer_away();
         for _ in 0..3 {
@@ -2120,27 +2116,27 @@ fn a_menus_bar_stays_where_the_pointer_left_it() {
     }
     // Escape goes to Quit; pointed away from it, Escape goes back to it instead of quitting.
     h.key(Key::Escape);
-    assert_eq!((bar_on(&h, "home_menu"), h.state.want_quit), (Some(7), false));
+    assert_eq!((bar_on(&h, "home_menu"), h.state.want_quit), (Some(6), false));
     h.hover(item(0));
     h.pointer_away();
     h.frame(vec![]);
     assert_eq!(bar_on(&h, "home_menu"), Some(0));
     h.key(Key::Escape);
-    assert_eq!((bar_on(&h, "home_menu"), h.state.want_quit), (Some(7), false));
+    assert_eq!((bar_on(&h, "home_menu"), h.state.want_quit), (Some(6), false));
     h.key(Key::Escape);
     assert!(h.state.want_quit);
     h.state.want_quit = false;
     // With the pointer only resting on Quit, the first Escape goes there and the second quits.
     h.hover(item(0));
-    h.hover(item(7));
+    h.hover(item(6));
     h.key(Key::Escape);
-    assert_eq!((bar_on(&h, "home_menu"), h.state.want_quit), (Some(7), false));
+    assert_eq!((bar_on(&h, "home_menu"), h.state.want_quit), (Some(6), false));
     h.key(Key::Escape);
     assert!(h.state.want_quit);
     h.state.want_quit = false;
 
     // A screen left and opened again has its bar on its cursor, not where the pointer was.
-    h.click(item(5));
+    h.click(item(4));
     assert_eq!(h.state.screen, Screen::Music);
     h.hover(Id::new("music_menu").with(1usize));
     h.pointer_away();
@@ -2240,8 +2236,8 @@ fn the_scroll_bar_handle_follows_the_pointer() {
 fn going_into_a_page_with_the_keys_changes_no_setting() {
     let mut h = Harness::new("enter_page");
     h.pointer_away();
-    // Settings: past Archipelago, Game Files and Mods.
-    for _ in 0..4 {
+    // Settings: past Archipelago and Game Files.
+    for _ in 0..3 {
         h.key(Key::ArrowDown);
     }
     h.key(Key::Enter);

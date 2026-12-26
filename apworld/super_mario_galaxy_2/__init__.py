@@ -49,6 +49,8 @@ MEDAL_SCENARIO = 50
 COMET_NEED: Dict[str, int] = {row["GalaxyName"]: row["CometAppearMedalNum"] for row in DATA.get("tables", {}).get("GalaxyDataTable.bcsv", [])}
 ONE_UP = "1-Up Mushroom"
 STAR_BITS = "50 Star Bits"
+STAR_BITS_SMALL = "10 Star Bits"
+STAR_BITS_BIG = "100 Star Bits"
 VICTORY = "Victory"
 # The traps (fillers that hurt): the game applies each one when Mario can take it.
 TRAPS = ["Fire Trap", "Shock Trap", "Freeze Trap", "Spike Trap", "Star Bit Thief", "Quake Trap", "Confusion Trap"]
@@ -77,7 +79,7 @@ STAR_FORMS: Dict[str, Dict[Any, List[str]]] = {
     "WhiteSnowGalaxy": {1: [_FI], 4: [_FI], 5: [_FI], 2: [_RO]},
     "KoopaJrLv2Galaxy": {"all": [_YO]},
     "OmoteuLandGalaxy": {2: [_DR], 3: [_DR]},
-    "TropicalResortGalaxy": {1: [_YO], 3: [_YO, _DA], 4: [_YO], 5: [_YO], 2: [_CL], 6: [_CL]},
+    "TropicalResortGalaxy": {1: [_YO, _BL], 3: [_YO, _DA], 4: [_YO], 5: [_YO], 2: [_CL], 6: [_CL]},
     "WanwanFactoryGalaxy": {2: [_SP], 6: [_SP]},
     "MysteryCandyGalaxy": {"all": [_YO, _BU]},
     "HoneyBeeVillageGalaxy": {1: [_B], 3: [_B], 4: [_B]},
@@ -839,7 +841,7 @@ class SMG2World(World):
         return SMG2Item(name, classification, item_name_to_id[name], self.player)
 
     def get_filler_item_name(self) -> str:
-        return self.random.choices([ONE_UP, STAR_BITS], weights=[70, 30])[0]
+        return self.random.choices([ONE_UP, STAR_BITS_SMALL, STAR_BITS, STAR_BITS_BIG], weights=[40, 25, 25, 10])[0]
 
     def get_filler_or_trap(self) -> str:
         """A trap (one of the chosen types) with the chance the Trap Percentage says, a plain filler else."""
