@@ -714,6 +714,11 @@ class SMG2World(World):
     def locations_before(self, world: int) -> int:
         return sum(SCENARIOS.get(g["internal"], 0) for g in GALAXIES if g["world"] < world)
 
+    @property
+    def gm_needs_all(self) -> bool:
+        """The Grandmaster Galaxy asks for every star, as in the game (every Power Star and every Green Star of the seed)."""
+        return self.all_stars or (self.green_only and self.gm_goal)
+
     def star_total(self) -> int:
         """The stars the barriers and the worlds can ask for: the Power Stars of the items (with the Green Stars alone they are all given, and
         the Green Stars count with them, so the asks go over 120)."""
@@ -847,8 +852,9 @@ class SMG2World(World):
             self.multiworld.regions.append(region)
             rule = None
             gate = self.gate_need(place[galaxy["internal"]])  # the barriers are on the road to the place of the ship, not to the galaxy
-            if galaxy["internal"] == GRANDMASTER and self.all_stars:
-                power, green = max(o.power_stars.value, gate), o.green_stars.value
+            if galaxy["internal"] == GRANDMASTER and self.gm_needs_all:
+                # (with the Green Stars alone the barrier counts both kinds, so what the galaxy asks is every star of the seed)
+                power, green = (o.power_stars.value if self.green_only else max(o.power_stars.value, gate)), o.green_stars.value
                 rule = lambda state, power=power, green=green: state.has(POWER_STAR, player, power) and state.has(GREEN_STAR, player, green)
             elif gate:
                 rule = lambda state, gate=gate: self.has_stars(state, gate)
@@ -975,8 +981,8 @@ class SMG2World(World):
             entry: Dict[str, Any] = {"world": BY_INTERNAL[place[internal]][1]["world"], "gate": gate}
             if GATES.get("luma", {}).get(place[internal]):
                 entry["luma"] = GATES["luma"][place[internal]]  # "must": the Hungry Luma is on every road; "either": a road without it exists
-            if internal == GRANDMASTER and self.all_stars:
-                entry["gate"] = max(o.power_stars.value, gate)
+            if internal == GRANDMASTER and self.gm_needs_all:
+                entry["gate"] = o.power_stars.value if self.green_only else max(o.power_stars.value, gate)
                 entry["green"] = o.green_stars.value
             if self.medal_exists(internal):
                 entry["medal_forms"] = [f for f in MEDAL_FORMS.get(internal, []) if f in self.locked_forms]
