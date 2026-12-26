@@ -2087,11 +2087,13 @@ fn own_picture(c: &mut Cpu, own: u32) {
             return;
         };
         // A picture of the game's own kind (`ResTIMG`): a 0x20 header, then the pixels.
+        // The graphics chip reads a picture from an address in steps of 32: the pixels are put on one.
         let size = 0x20 + pixels.len() as u32;
-        let image = call(c, fn_80501850, size, 0);
-        if image == 0 || !Mem::is_ram(image, size) {
+        let room = call(c, fn_80501850, size + 0x40, 0);
+        if room == 0 || !Mem::is_ram(room, size + 0x40) {
             return;
         }
+        let image = (room + 0x20 + 31) / 32 * 32 - 0x20;
         for off in (0..size).step_by(4) {
             c.mem.w32(image + off, 0);
         }
