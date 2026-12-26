@@ -198,7 +198,8 @@ fn draw_board(ctx: &egui::Context, cx: &Cx, keys: NavInput, pad_pointer: Option<
                         let title = if st.medal { format!("{} - Comet Medal", galaxy.name) } else { format!("{} - Star {}{}", galaxy.name, j + 1, kind) };
                         let what = match st.mark {
                             Mark::Done => "done".to_string(),
-                            Mark::Doable => "can be done now".to_string(),
+                            Mark::Doable if st.needs.is_empty() => "can be done now".to_string(),
+                            Mark::Doable => format!("can be done now: {}", st.needs.join(", ")),
                             Mark::Locked if st.needs.is_empty() => "not doable yet".to_string(),
                             Mark::Locked => format!("needs {}", st.needs.join(", ")),
                         };

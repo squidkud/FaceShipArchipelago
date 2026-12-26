@@ -114,7 +114,19 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
             None => String::new(),
         };
         let mut world = WorldView { name: WORLD_NAMES[w as usize - 1].to_string(), open, needs, galaxies: Vec::new() };
-        for galaxy in &shared.galaxies {
+        // The galaxies of a world are listed in the order of the places they are in on the ship (the world map's order), not the order of
+        // the file: with the galaxies shuffled, the file's order is the one of the galaxies' own places and would look random.
+        let place_of = |internal: &str| -> usize {
+            let slot = slot_data.pointer("/galaxy_slots").and_then(Value::as_object).and_then(|m| m.iter().find(|(_, v)| v.as_str() == Some(internal)).map(|(k, _)| k.clone()));
+            let slot = slot.as_deref().unwrap_or(internal);
+            shared.galaxies.iter().position(|g| g.internal == slot).unwrap_or(usize::MAX)
+        };
+        // What has to be done in the game itself, with the stars at hand (the multiworld counts the stars, the game wants the barrier opened
+        // and the Hungry Luma fed).
+        let luma_bits = slot_data.get("hungry_lumas").and_then(Value::as_array).and_then(|a| a.get(w as usize - 1)).and_then(Value::as_u64).unwrap_or(0);
+        let mut ordered: Vec<&_> = shared.galaxies.iter().collect();
+        ordered.sort_by_key(|g| place_of(&g.internal));
+        for galaxy in ordered {
             let count = scenarios.and_then(|s| s.get(&galaxy.internal)).and_then(Value::as_u64).unwrap_or(0) as u32;
             let entry = tracker.and_then(|t| t.pointer(&format!("/galaxies/{}", galaxy.internal)));
             if count == 0 || entry.and_then(|e| e.get("world")).and_then(Value::as_u64) != Some(w) {
@@ -147,6 +159,14 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
                     StarState::Locked
                 };
                 let mut needs = Vec::new();
+                if state == StarState::Doable {
+                    if w != first_world && luma_bits > 0 {
+                        needs.push(format!("feed the Hungry Luma ({luma_bits} Star Bits) if not done"));
+                    }
+                    if gate > 0 {
+                        needs.push(format!("open the barrier ({gate} Power Stars) if not done"));
+                    }
+                }
                 if state == StarState::Locked {
                     if !open {
                         needs.push(if world.needs.is_empty() { format!("{} is shut", world.name) } else { format!("{} is shut: needs {}", world.name, world.needs) });
@@ -181,6 +201,14 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
                     StarState::Locked
                 };
                 let mut needs = Vec::new();
+                if state == StarState::Doable {
+                    if w != first_world && luma_bits > 0 {
+                        needs.push(format!("feed the Hungry Luma ({luma_bits} Star Bits) if not done"));
+                    }
+                    if gate > 0 {
+                        needs.push(format!("open the barrier ({gate} Power Stars) if not done"));
+                    }
+                }
                 if state == StarState::Locked {
                     if !open {
                         needs.push(if world.needs.is_empty() { format!("{} is shut", world.name) } else { format!("{} is shut: needs {}", world.name, world.needs) });

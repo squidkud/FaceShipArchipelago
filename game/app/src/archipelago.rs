@@ -169,6 +169,9 @@ unsafe extern "Rust" {
     safe fn orig_fn_8048e6a0(c: &mut Cpu);
     safe fn orig_fn_804d2bf0(c: &mut Cpu);
     safe fn orig_fn_804d2dd0(c: &mut Cpu);
+    safe fn orig_fn_8034f300(c: &mut Cpu);
+    safe fn orig_fn_804e32a0(c: &mut Cpu);
+    safe fn fn_80237570(c: &mut Cpu); // LiveActor::makeActorDead
     safe fn orig_fn_804d8180(c: &mut Cpu);
     safe fn orig_fn_804d81b0(c: &mut Cpu);
     safe fn orig_fn_80068fb0(c: &mut Cpu);
@@ -1053,6 +1056,25 @@ fn comet_there(stage: &str) -> bool {
     MEDAL_OWNED.lock().map(|m| m.iter().any(|g| g == stage)).unwrap_or(false)
 }
 
+/// `MiniComet::appear`: the little animation of a comet arriving on the world map (it only plays and goes away). With the multiworld the
+/// comets come with the Comet Medals, so it is not played: the object stays where it was, dead.
+#[unsafe(no_mangle)]
+pub fn hle_ap_minicomet_appear(c: &mut Cpu) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        orig_fn_804e32a0(c);
+    }
+}
+
+/// `KinopioPostman::init`: with the multiworld the Toad postman and his letters are not there (the letters tell nothing the multiworld uses).
+#[unsafe(no_mangle)]
+pub fn hle_ap_postman_init(c: &mut Cpu) {
+    let this = c.r[3];
+    orig_fn_8034f300(c);
+    if ENABLED.load(Ordering::Relaxed) {
+        call(c, fn_80237570, this, 0);
+    }
+}
+
 /// `GameDataFunction::isOnGameEventFlagFinalGalaxyAppearance`: with the multiworld the Grandmaster Galaxy is shut by the world's key and
 /// the star barriers (the multiworld's logic), not by the game's own event (120 stars taken in the save).
 #[unsafe(no_mangle)]
@@ -1233,8 +1255,9 @@ pub fn hle_ap_select_appear(c: &mut Cpu) {
                 }
             }
             slot += 1;
-        } else if call(c, fn_80024d60, name, 0) & 0xff != 0 && call(c, fn_804d2010, at, n) & 0xff != 0 {
-            // the hidden star (a star that is not a normal one) shows when the normal stars are all taken
+        } else if call(c, fn_80024d60, name, 0) & 0xff != 0 && (call(c, fn_804d2010, at, n) & 0xff != 0 || !data.absent.contains(&n)) {
+            // the hidden star (a star that is not a normal one, the one a letter on the ship brings) is there when it is a place of this
+            // game, the letter or not
             let hidden = call(c, fn_80057cd0, name, n).wrapping_sub(1);
             call(c, fn_8002ed90, this, pane_hidden);
             let place = c.mem.r32(TABLE1 + hidden * 4);
