@@ -1153,7 +1153,7 @@ pub fn hle_ap_comet_flag(c: &mut Cpu) {
 
 /// The star `n` of the galaxy is on the select: taken, or one the player can go for (it is a place of this game, and the game's own test
 /// says it is open: the comet only with its medal, the Green Stars from the start).
-fn select_visible(c: &mut Cpu, acc: u32, stage: &str, data: &SelectData, n: u32, green: bool) -> bool {
+fn select_visible(_c: &mut Cpu, acc: u32, stage: &str, data: &SelectData, n: u32, green: bool) -> bool {
     if data.absent.contains(&n) {
         return false;
     }
@@ -1164,7 +1164,11 @@ fn select_visible(c: &mut Cpu, acc: u32, stage: &str, data: &SelectData, n: u32,
     if data.comet_own.contains(&n) && !comet_there(stage) {
         return false;
     }
-    call(c, fn_804d2010, acc, n) & 0xff != 0
+    // The game's own test (`isOpenScenario`) is not asked for the stars that are places of this game: it says no to a star that its story
+    // opens later (the Bowser galaxies, the stars that come after another), and with the multiworld the star is there to be taken, or the
+    // select of a galaxy would be empty. (The comets still wait for their medal, above.)
+    let _ = acc;
+    true
 }
 
 /// A word of guest memory to hand the game's functions a pointer to (the accessors are passed by address).
