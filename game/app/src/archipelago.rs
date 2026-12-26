@@ -175,6 +175,7 @@ unsafe extern "Rust" {
     safe fn orig_fn_804e32a0(c: &mut Cpu);
     safe fn orig_fn_8048f540(c: &mut Cpu);
     safe fn orig_fn_804e3230(c: &mut Cpu);
+    safe fn orig_fn_802df5c0(c: &mut Cpu);
     safe fn orig_fn_80041d60(c: &mut Cpu);
     safe fn fn_80237570(c: &mut Cpu); // LiveActor::makeActorDead
     safe fn orig_fn_804d8180(c: &mut Cpu);
@@ -1083,6 +1084,29 @@ pub fn hle_ap_minicomet_init(c: &mut Cpu) {
     orig_fn_804e3230(c);
     if ENABLED.load(Ordering::Relaxed) {
         call(c, fn_80237570, this, 0);
+    }
+}
+
+/// `PowerStar::init`: a Green Star placed in the level (`+0x135` is its `GreenStar` flag, `+0x90` its number) that is not a place of this
+/// multiworld (the Green Stars the seed did not pick) is no use: it is put to rest at once, so the level holds only the ones that count.
+#[unsafe(no_mangle)]
+pub fn hle_ap_power_star_init(c: &mut Cpu) {
+    let this = c.r[3];
+    orig_fn_802df5c0(c);
+    if !ENABLED.load(Ordering::Relaxed) || c.mem.r8(this + 0x135) == 0 {
+        return;
+    }
+    let number = c.mem.r32(this + 0x90) as i32;
+    if number <= 0 {
+        return;
+    }
+    let stage_at = call(c, fn_80056550, 0, 0);
+    let stage = if Mem::is_ram(stage_at, 1) { c.mem.read_cstr(stage_at, 64) } else { String::new() };
+    if let Some(data) = select_data(&stage) {
+        if data.absent.contains(&(number as u32)) {
+            journal(format!("green star {number} of {stage} is not in the multiworld: removed from the level"), true);
+            call(c, fn_80237570, this, 0);
+        }
     }
 }
 
