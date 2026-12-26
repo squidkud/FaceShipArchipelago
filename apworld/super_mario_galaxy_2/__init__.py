@@ -536,8 +536,15 @@ class SMG2World(World):
     first_world: int
     outfits: Dict[str, str]  # the color of Mario's and of Luigi's outfit (`random` already drawn)
 
+    @staticmethod
+    def interpret_slot_data(slot_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Universal Tracker: what the seed drew (Green Stars, galaxies, requirements..) is what its copy of the world is made with."""
+        return slot_data
+
     def generate_early(self) -> None:
         o = self.options
+        # Universal Tracker makes the world again with the slot data of the game: what the seed drew is then not drawn again.
+        again = getattr(self.multiworld, "re_gen_passthrough", {}).get(self.game) or {}
         if not DATA.get("verified"):
             raise OptionError(
                 f"{self.player_name}: this APWorld has no star counts from a disc. Run ap-dump on your disc and ap/make_data.py "
@@ -568,6 +575,9 @@ class SMG2World(World):
             green_count = o.green_stars.value or (len(all_greens) if self.green_only else 0)
         green_count = max(0, min(green_count, len(all_greens)))
         self.green_chosen = set(self.random.sample(all_greens, green_count)) if green_count < len(all_greens) else set(all_greens)
+        if again:
+            by_code = {location_code(i, n): (g["internal"], n) for i, g in enumerate(GALAXIES) for n in range(1, SCENARIOS.get(g["internal"], 0) + 1)}
+            self.green_chosen = {by_code[code] for code in again.get("green_locations", []) if code in by_code}
         if mode != GreenStarsMode.option_custom and not self.all_stars:
             logging.info(f"{self.player_name}: the seed picked {green_count} Green Stars for the game.")
         self.green_in_game = bool(self.green_chosen)  # (with the Bowser goal and 0 Green Stars, there are none in the game)
@@ -638,6 +648,15 @@ class SMG2World(World):
         if goal == Goal.option_bowser:
             self.gate_needs[8] = o.bowser_stars.value  # the last barrier on the way to Bowser's Galaxy Generator
         self.luma_needs = self.star_bits_per_luma()
+        if again:
+            self.first_world = again.get("starting_world", self.first_world)
+            self.galaxy_slots = again.get("galaxy_slots", self.galaxy_slots)
+            self.music = again.get("music", self.music)
+            self.skies = again.get("skies", self.skies)
+            if o.world_unlock == WorldUnlock.option_stars and len(again.get("world_star_requirements", [])) == 7:
+                self.star_needs = {w: again["world_star_requirements"][w - 1] for w in range(1, 8)}
+            self.gate_needs = again.get("star_gates", self.gate_needs)
+            self.luma_needs = again.get("hungry_lumas", self.luma_needs)
 
     def star_exists(self, internal: str, n: int) -> bool:
         """The star is a place of the multiworld (with the Green Stars alone only these and the two of the Grandmaster Galaxy count)."""
