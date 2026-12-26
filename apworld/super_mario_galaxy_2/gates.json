@@ -295,5 +295,216 @@
   "VsKoopaLv3Galaxy": "either",
   "SwitchMoveBlockGalaxy": "must",
   "DimensionBigCastleGalaxy": "must"
+ },
+ "before": {
+  "YosshiHomeGalaxy": [],
+  "VsKoopaJrLv1Galaxy": [
+   "YosshiHomeGalaxy",
+   "IslandFleetGalaxy",
+   "RedBlueExGalaxy",
+   "MokumokuValleyGalaxy",
+   "DigMineGalaxy",
+   "AbekobeGalaxy"
+  ],
+  "IslandFleetGalaxy": [],
+  "RedBlueExGalaxy": [
+   "YosshiHomeGalaxy",
+   "IslandFleetGalaxy"
+  ],
+  "MokumokuValleyGalaxy": [
+   "YosshiHomeGalaxy",
+   "IslandFleetGalaxy",
+   "RedBlueExGalaxy",
+   "DigMineGalaxy"
+  ],
+  "DigMineGalaxy": [
+   "YosshiHomeGalaxy",
+   "IslandFleetGalaxy"
+  ],
+  "AbekobeGalaxy": [
+   "YosshiHomeGalaxy",
+   "IslandFleetGalaxy",
+   "RedBlueExGalaxy",
+   "MokumokuValleyGalaxy",
+   "DigMineGalaxy"
+  ],
+  "HomeCenterGalaxy": [],
+  "BigWaterFallGalaxy": [
+   "HomeCenterGalaxy"
+  ],
+  "GoroRockGalaxy": [
+   "HomeCenterGalaxy"
+  ],
+  "JungleGliderGalaxy": [
+   "HomeCenterGalaxy",
+   "BigWaterFallGalaxy",
+   "GoroRockGalaxy"
+  ],
+  "StarCreekGalaxy": [
+   "HomeCenterGalaxy",
+   "BigWaterFallGalaxy",
+   "GoroRockGalaxy"
+  ],
+  "FlowerHighlandGalaxy": [
+   "HomeCenterGalaxy",
+   "BigWaterFallGalaxy",
+   "GoroRockGalaxy"
+  ],
+  "VsKoopaLv1Galaxy": [
+   "HomeCenterGalaxy",
+   "BigWaterFallGalaxy",
+   "GoroRockGalaxy",
+   "JungleGliderGalaxy",
+   "StarCreekGalaxy",
+   "FlowerHighlandGalaxy"
+  ],
+  "BigTree2Galaxy": [],
+  "GhostConveyorGalaxy": [
+   "BigTree2Galaxy",
+   "CloudGardenGalaxy"
+  ],
+  "TimerSwitchingPlatformGalaxy": [
+   "BigTree2Galaxy",
+   "GhostConveyorGalaxy",
+   "CloudGardenGalaxy",
+   "WhiteSnowGalaxy"
+  ],
+  "CloudGardenGalaxy": [],
+  "WhiteSnowGalaxy": [
+   "BigTree2Galaxy",
+   "CloudGardenGalaxy"
+  ],
+  "TamakoroPlanetGalaxy": [
+   "BigTree2Galaxy",
+   "GhostConveyorGalaxy",
+   "CloudGardenGalaxy",
+   "WhiteSnowGalaxy"
+  ],
+  "KoopaJrLv2Galaxy": [
+   "BigTree2Galaxy",
+   "GhostConveyorGalaxy",
+   "CloudGardenGalaxy",
+   "WhiteSnowGalaxy"
+  ],
+  "BigGalaxy": [],
+  "MysteryCandyGalaxy": [
+   "BigGalaxy"
+  ],
+  "OmoteuLandGalaxy": [
+   "BigGalaxy"
+  ],
+  "HoneyBeeVillageGalaxy": [
+   "BigGalaxy",
+   "MysteryCandyGalaxy",
+   "OmoteuLandGalaxy"
+  ],
+  "TropicalResortGalaxy": [
+   "BigGalaxy",
+   "MysteryCandyGalaxy",
+   "OmoteuLandGalaxy",
+   "HoneyBeeVillageGalaxy"
+  ],
+  "WanwanFactoryGalaxy": [
+   "BigGalaxy",
+   "MysteryCandyGalaxy",
+   "OmoteuLandGalaxy",
+   "HoneyBeeVillageGalaxy"
+  ],
+  "VsKoopaGravityGalaxy": [
+   "BigGalaxy",
+   "MysteryCandyGalaxy",
+   "OmoteuLandGalaxy",
+   "HoneyBeeVillageGalaxy",
+   "TropicalResortGalaxy",
+   "WanwanFactoryGalaxy"
+  ],
+  "ThunderFleetGalaxy": [],
+  "ChallengeGliderGalaxy": [
+   "ThunderFleetGalaxy"
+  ],
+  "TeresaLabyrinthGalaxy": [
+   "ThunderFleetGalaxy"
+  ],
+  "QuicksandGalaxy": [
+   "ThunderFleetGalaxy"
+  ],
+  "ChaosGravityGalaxy": [
+   "ThunderFleetGalaxy"
+  ],
+  "KachikochiLavaGalaxy": [
+   "ThunderFleetGalaxy"
+  ],
+  "VsKoopaJrLv3Galaxy": [
+   "ThunderFleetGalaxy",
+   "ChallengeGliderGalaxy",
+   "TeresaLabyrinthGalaxy",
+   "QuicksandGalaxy",
+   "ChaosGravityGalaxy",
+   "KachikochiLavaGalaxy"
+  ],
+  "MemoryRoadGalaxy": [
+   "TwisterTowerGalaxy",
+   "AncientExcavationGalaxy"
+  ],
+  "TwisterTowerGalaxy": [],
+  "AncientExcavationGalaxy": [
+   "TwisterTowerGalaxy"
+  ],
+  "LongForCastleGalaxy": [
+   "MemoryRoadGalaxy",
+   "TwisterTowerGalaxy",
+   "AncientExcavationGalaxy"
+  ],
+  "MagicGalaxy": [
+   "MemoryRoadGalaxy",
+   "TwisterTowerGalaxy",
+   "AncientExcavationGalaxy"
+  ],
+  "UnderGroundDangeonGalaxy": [
+   "MemoryRoadGalaxy",
+   "TwisterTowerGalaxy",
+   "AncientExcavationGalaxy"
+  ],
+  "VsKoopaLv3Galaxy": [
+   "MemoryRoadGalaxy",
+   "TwisterTowerGalaxy",
+   "AncientExcavationGalaxy",
+   "MagicGalaxy",
+   "UnderGroundDangeonGalaxy"
+  ],
+  "SwitchMoveBlockGalaxy": [
+   "TamakoroSliderGalaxy",
+   "SecretAthleticGalaxy",
+   "MadnessOnimasuGalaxy",
+   "MarioOnMarioGalaxy",
+   "KingOfKingsGalaxy"
+  ],
+  "TamakoroSliderGalaxy": [
+   "MarioOnMarioGalaxy"
+  ],
+  "SecretAthleticGalaxy": [
+   "TamakoroSliderGalaxy",
+   "MarioOnMarioGalaxy"
+  ],
+  "MadnessOnimasuGalaxy": [
+   "TamakoroSliderGalaxy",
+   "SecretAthleticGalaxy",
+   "MarioOnMarioGalaxy"
+  ],
+  "MarioOnMarioGalaxy": [],
+  "KingOfKingsGalaxy": [
+   "TamakoroSliderGalaxy",
+   "SecretAthleticGalaxy",
+   "MadnessOnimasuGalaxy",
+   "MarioOnMarioGalaxy"
+  ],
+  "DimensionBigCastleGalaxy": [
+   "SwitchMoveBlockGalaxy",
+   "TamakoroSliderGalaxy",
+   "SecretAthleticGalaxy",
+   "MadnessOnimasuGalaxy",
+   "MarioOnMarioGalaxy",
+   "KingOfKingsGalaxy"
+  ]
  }
 }

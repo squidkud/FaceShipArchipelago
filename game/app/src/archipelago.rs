@@ -1051,7 +1051,10 @@ fn set_select(slot_data: &sb4_archipelago::serde_json::Value) {
             map.insert(name.clone(), SelectData { absent: list("absent"), forms, comet_own: list("comet_own"), comet_all });
         }
     }
-    GREEN_ONLY.store(slot_data.get("stars_with_green").and_then(|v| v.as_bool()).unwrap_or(false), Ordering::Relaxed);
+    // (A seed from before the key was in the slot data: with the Green Stars alone no Power Star is a place of the game, so Bowser's Galaxy
+    // Generator has no first star.)
+    let no_power_stars = map.get("VsKoopaLv3Galaxy").is_some_and(|d| d.absent.contains(&1));
+    GREEN_ONLY.store(slot_data.get("stars_with_green").and_then(|v| v.as_bool()).unwrap_or(no_power_stars), Ordering::Relaxed);
     GREEN_SELECT.store(slot_data.get("green_select").and_then(|v| v.as_bool()).unwrap_or(false), Ordering::Relaxed);
     *SELECT.lock().unwrap_or_else(|e| e.into_inner()) = (!map.is_empty()).then_some(map);
 }

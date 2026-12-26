@@ -126,6 +126,24 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
         // What has to be done in the game itself, with the stars at hand (the multiworld counts the stars, the game wants the barrier opened
         // and the Hungry Luma fed).
         let luma_bits = slot_data.get("hungry_lumas").and_then(Value::as_array).and_then(|a| a.get(w as usize - 1)).and_then(Value::as_u64).unwrap_or(0);
+        // A galaxy is cleared when a star of it is taken, or can be (one of its stars of the multiworld whose forms are in hand; a galaxy with
+        // no star in the multiworld is not asked for). The roads open one galaxy after the other: the galaxies before one must be cleared.
+        let cleared = |internal: &str| -> bool {
+            let count = scenarios.and_then(|s| s.get(internal)).and_then(Value::as_u64).unwrap_or(0) as u32;
+            let entry = tracker.and_then(|t| t.pointer(&format!("/galaxies/{internal}")));
+            let list = |key: &str| -> Vec<u64> { entry.and_then(|e| e.get(key)).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default() };
+            let (absent, comet) = (list("absent"), list("comet_own"));
+            let stars: Vec<u32> = (1..=count).filter(|n| !absent.contains(&(*n as u64)) && !comet.contains(&(*n as u64))).collect();
+            stars.is_empty()
+                || stars.iter().any(|&n| {
+                    checked_of(internal, n)
+                        || entry
+                            .and_then(|e| e.pointer(&format!("/forms/{n}")))
+                            .and_then(Value::as_array)
+                            .is_none_or(|f| f.iter().filter_map(Value::as_str).all(|name| have.items.contains(name)))
+                })
+        };
+        let name_of = |internal: &str| shared.galaxies.iter().find(|g| g.internal == internal).map(|g| g.name.clone()).unwrap_or_else(|| internal.to_string());
         let mut ordered: Vec<&_> = shared.galaxies.iter().collect();
         ordered.sort_by_key(|g| place_of(&g.internal));
         for galaxy in ordered {
@@ -141,7 +159,9 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
             let absent: Vec<u64> = entry.and_then(|e| e.get("absent")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
             let own_medal = format!("Comet Medal: {}", galaxy.name);
             let green_need = entry.and_then(|e| e.get("green")).and_then(Value::as_u64).unwrap_or(0) as u32;
-            let galaxy_open = open && counted >= gate && have.green >= green_need;
+            let before: Vec<String> = entry.and_then(|e| e.get("before")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+            let uncleared: Vec<String> = before.iter().filter(|b| !cleared(b)).map(|b| name_of(b)).collect();
+            let galaxy_open = open && counted >= gate && have.green >= green_need && uncleared.is_empty();
             let greens = greens_of(count);
             let mut stars = Vec::new();
             for n in 1..=count {
@@ -184,6 +204,9 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
                     }
                     if have.green < green_need {
                         needs.push(format!("{green_need} Green Stars (you have {})", have.green));
+                    }
+                    if !uncleared.is_empty() {
+                        needs.push(format!("clear {} first (the road to it opens through it)", uncleared.join(", ")));
                     }
                     if needs_own && !have.items.contains(&own_medal) {
                         needs.push(own_medal.clone());
@@ -232,6 +255,9 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
                     }
                     if have.green < green_need {
                         needs.push(format!("{green_need} Green Stars (you have {})", have.green));
+                    }
+                    if !uncleared.is_empty() {
+                        needs.push(format!("clear {} first (the road to it opens through it)", uncleared.join(", ")));
                     }
                     needs.extend(medal_forms.iter().filter(|name| !have.items.contains(**name)).map(|name| name.to_string()));
                 }
@@ -283,6 +309,24 @@ mod tests {
         assert!(v.worlds[0].galaxies[1].stars.iter().all(|s| s.state == StarState::Locked));
         assert_eq!((v.done, v.total), (1, 16));
         assert_eq!(v.items.iter().filter(|(n, got)| n == "Yoshi" && !got).count(), 1);
+    }
+
+    #[test]
+    fn a_galaxy_waits_for_the_galaxies_before_it_to_be_cleared() {
+        let mut data = data();
+        // Yoshi's galaxy is on the road after the Island Fleet, whose stars all ask for a form that is not in hand.
+        data["tracker"]["galaxies"]["YosshiHomeGalaxy"]["gate"] = json!(0);
+        data["tracker"]["galaxies"]["YosshiHomeGalaxy"]["before"] = json!(["IslandFleetGalaxy"]);
+        data["tracker"]["galaxies"]["IslandFleetGalaxy"]["forms"] = json!({"1": ["Cloud Flower"], "2": ["Cloud Flower"], "3": ["Cloud Flower"], "4": ["Cloud Flower"], "5": ["Cloud Flower"], "6": ["Cloud Flower"]});
+        let items: HashSet<String> = ["Yoshi".to_string()].into();
+        let checked = HashSet::new();
+        let have = Have { stars: 0, green: 0, medals: 0, items: &items, checked: &checked };
+        let v = view(&data, &["Yoshi".to_string(), "Cloud Flower".to_string()], &have);
+        assert!(v.worlds[0].galaxies[1].stars.iter().all(|s| s.state == StarState::Locked));
+        let items: HashSet<String> = ["Yoshi".to_string(), "Cloud Flower".to_string()].into();
+        let have = Have { stars: 0, green: 0, medals: 0, items: &items, checked: &checked };
+        let v = view(&data, &["Yoshi".to_string(), "Cloud Flower".to_string()], &have);
+        assert_eq!(v.worlds[0].galaxies[1].stars[0].state, StarState::Doable);
     }
 
     #[test]

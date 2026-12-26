@@ -8,6 +8,7 @@ with a galaxy on some points (`Galaxy.bcsv`) and a barrier (`StarCheckPoint`: th
   - `order`: the barriers, as [world, index in the world], in the order of the numbers of `vanilla`;
   - `vanilla`: what each barrier asks in the game;
   - `needs`: for each galaxy, the ways to it (sets of barriers that are enough);
+  - `before`: for each galaxy, the galaxies nearer to the start of its map that its road goes by (they are to be cleared first);
   - `luma`: for a galaxy behind a Hungry Luma of the world map: `must` (every road has it) or `either` (a road without it exists too).
 Only these numbers and the links between barriers and galaxies are kept, no other data of the disc.
 """
@@ -105,7 +106,7 @@ def main():
         print(__doc__)
         return 2
     folder, out = Path(sys.argv[1]), Path(sys.argv[2])
-    order, vanilla, needs, luma = [], [], {}, {}
+    order, vanilla, needs, luma, before = [], [], {}, {}, {}
     for world in range(1, 8):
         files = rarc(folder / f"WorldMap0{world}.arc")
         links = bcsv(files["PointLink.bcsv"], ["PointIndexA", "PointIndexB"])
@@ -199,7 +200,27 @@ def main():
                     if point in reach_with(combo):
                         found.append(ids_of)
             needs[name] = found
-    out.write_text(json.dumps({"order": order, "vanilla": vanilla, "needs": needs, "luma": luma}, indent=1), encoding="utf-8")
+        # The galaxies before a galaxy (all that is nearer to the start on the map, and reached through barriers the galaxy's own road
+        # passes as well): the roads open one galaxy after the other, so the one before must be cleared, and with the roads going either way
+        # the safe thing is to ask every galaxy before it.
+        depth, todo = {entry: 0}, [entry]
+        while todo:
+            u = todo.pop(0)
+            for v in sorted(adj[u]):
+                if v not in depth:
+                    depth[v] = depth[u] + 1
+                    todo.append(v)
+        point_of = dict(galaxies)
+        for name, point in galaxies:
+            mine = [set(w) for w in needs[name]] or [set()]
+            list_before = []
+            for other, other_point in galaxies:
+                if other == name or depth.get(other_point, 99) >= depth.get(point, 99):
+                    continue
+                if any(set(w) <= m for w in (needs[other] or [[]]) for m in mine):
+                    list_before.append(other)
+            before[name] = list_before
+    out.write_text(json.dumps({"order": order, "vanilla": vanilla, "needs": needs, "luma": luma, "before": before}, indent=1), encoding="utf-8")
     print(f"{len(order)} barriers, {len(needs)} galaxies written to {out}")
     return 0
 

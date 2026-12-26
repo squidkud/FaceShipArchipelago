@@ -7,7 +7,7 @@ import json
 import logging
 import pkgutil
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from BaseClasses import Item, ItemClassification, Location, Region, Tutorial
 from Options import Choice, OptionError, OptionList, OptionSet, PerGameCommonOptions, Range, Toggle
@@ -556,6 +556,7 @@ class SMG2World(World):
         return slot_data
 
     def generate_early(self) -> None:
+        self.clear_cache: Dict[str, List[Tuple[str, ...]]] = {}
         o = self.options
         # Universal Tracker makes the world again with the slot data of the game: what the seed drew is then not drawn again.
         again = getattr(self.multiworld, "re_gen_passthrough", {}).get(self.game) or {}
@@ -825,6 +826,32 @@ class SMG2World(World):
         ways = GATES["needs"].get(slot) or [[]]
         return min(max((self.gate_needs[i] for i in way), default=0) for way in ways)
 
+    def before_slots(self, slot: str) -> List[str]:
+        """The places of the ship nearer to the start of the map than `slot`, on the road to it: their galaxies are cleared first."""
+        return list(GATES.get("before", {}).get(slot, []))
+
+    def clear_options(self, internal: str) -> List[Tuple[str, ...]]:
+        """What clearing the galaxy takes: for each of its stars that is a place of the multiworld, the forms it asks (the galaxy is cleared when
+        one star is in hand). A galaxy with no star in the multiworld is not asked for (the game's roads cannot be told by it)."""
+        options: List[Tuple[str, ...]] = []
+        for n in range(1, SCENARIOS.get(internal, 0) + 1):
+            if not self.star_exists(internal, n):
+                continue
+            kind = KINDS.get(internal, {}).get(str(n), {})
+            if kind.get("comet"):
+                continue  # a comet star comes after its own medal: it does not open the way
+            options.append(tuple(f for f in forms_for(internal, n) if f in self.locked_forms))
+        return options
+
+    def cleared(self, state, internal: str) -> bool:
+        options = self.clear_cache.get(internal)
+        if options is None:
+            options = self.clear_cache[internal] = self.clear_options(internal)
+        if not options:
+            return True
+        player = self.player
+        return any(all(state.has(f, player) for f in forms) for forms in options)
+
     # --- logic --------------------------------------------------------------------------------------------------
     def boss_location(self, world: int) -> str:
         """The first star of the galaxy that is at the end of a world (what the Grand Star of the world is taken in)."""
@@ -883,6 +910,11 @@ class SMG2World(World):
                 rule = lambda state, power=power, green=green: state.has(POWER_STAR, player, power) and state.has(GREEN_STAR, player, green)
             elif gate:
                 rule = lambda state, gate=gate: self.has_stars(state, gate)
+            # the galaxies before it on the map are cleared first (the roads open one galaxy after the other)
+            earlier = [self.galaxy_slots[x] for x in self.before_slots(place[galaxy["internal"]]) if x in self.galaxy_slots]
+            if earlier and galaxy["internal"] != GRANDMASTER:
+                base = rule
+                rule = lambda state, base=base, earlier=tuple(earlier): (base is None or base(state)) and all(self.cleared(state, e) for e in earlier)
             worlds[BY_INTERNAL[place[galaxy["internal"]]][1]["world"]].connect(region, rule=rule)
             rules: Dict[int, Any] = {}
             for n in range(1, count + 1):
@@ -1017,6 +1049,7 @@ class SMG2World(World):
             else:
                 entry["comet_own"] = comets  # a comet star asks for the Comet Medal of its galaxy
             entry["absent"] = [n for n in range(1, count + 1) if not self.star_exists(internal, n)]
+            entry["before"] = [self.galaxy_slots[x] for x in self.before_slots(place[internal]) if x in self.galaxy_slots] if internal != GRANDMASTER else []
             forms = {str(n): [f for f in forms_for(internal, n) if f in self.locked_forms] for n in range(1, count + 1)}
             entry["forms"] = {n: names for n, names in forms.items() if names}
             galaxies[internal] = entry
