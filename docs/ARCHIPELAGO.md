@@ -94,7 +94,8 @@ Super Mario Galaxy 2:
   hungry_lumas: vanilla    # goinfres lumas des cartes : vanilla, custom, random_low, random_medium ou random_high
   hungry_luma_requirements: [300, 700, 1000, 1200, 1500, 1800, 2000]   # Star Bits, mondes 1 à 7 ; lu seulement avec custom
   power_stars: 120          # étoiles de puissance dans le jeu (60 à 120)
-  green_stars: 0            # étoiles vertes (0 à 120)
+  green_stars_mode: custom  # nombre d'étoiles vertes : custom, random_low (1-40), random_medium (1-120) ou random_high (80-120)
+  green_stars: 0            # avec custom : nombre d'étoiles vertes dans le jeu (0 à 120 ; le seed choisit lesquelles, les autres n'apparaissent pas)
   # Transformations et Yoshi à débloquer : `all`, ou chacun séparément.
   # Noms : Bee Mushroom, Boo Mushroom, Spring Mushroom, Fire Flower, Rock Mushroom, Cloud Flower, Rainbow Star,
   #        Yoshi, Dash Pepper, Blimp Fruit, Bulb Berry, Spin Drill

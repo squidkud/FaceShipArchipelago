@@ -370,8 +370,25 @@ class PowerStars(Range):
     default = 120
 
 
+class GreenStarsMode(Choice):
+    """How many Green Stars the game has, and who decides. The seed then picks WHICH Green Stars they are (among the 120): only those are
+    places of the multiworld, and the others are not shown in the game (not on the star select, not in the tracker).
+    custom: the number of `green_stars` (with `goal: green_stars`, 0 means all 120).
+    random_low: the seed picks a number from 1 to 40.
+    random_medium: the seed picks a number from 1 to 120.
+    random_high: the seed picks a number from 80 to 120.
+    With `goal: all_stars` every Green Star is in the game, whatever this says."""
+    display_name = "Green Stars Mode"
+    option_custom = 0
+    option_random_low = 1
+    option_random_medium = 2
+    option_random_high = 3
+    default = 0
+
+
 class GreenStars(Range):
-    """How many Green Stars are among the items (0: no Green Stars in the game, with the Bowser goal; more: they are places of the multiworld, and the select shows them)."""
+    """With `green_stars_mode: custom`, how many Green Stars the game has, picked by the seed among the 120 (0: none with the Bowser goal, all 120 with `goal: green_stars`).
+    They are places of the multiworld, and the select shows them; their items are among the multiworld's. The other Green Stars are not in the game."""
     display_name = "Green Stars"
     range_start = 0
     range_end = 120
@@ -469,6 +486,7 @@ class SMG2Options(PerGameCommonOptions):
     green_goal: GreenGoal
     bowser_stars: BowserStars
     power_stars: PowerStars
+    green_stars_mode: GreenStarsMode
     green_stars: GreenStars
     world_unlock: WorldUnlock
     star_requirements: StarRequirements
@@ -532,7 +550,25 @@ class SMG2World(World):
         self.green_only = goal == Goal.option_green_stars
         self.all_stars = goal == Goal.option_all_stars
         self.gm_goal = self.all_stars or (self.green_only and o.green_goal == GreenGoal.option_grandmaster_comet)
-        self.green_in_game = goal != Goal.option_bowser or o.green_stars.value > 0  # (with the Bowser goal, the player chooses with green_stars)
+        # The Green Stars of the game: how many (the player's number, or the seed's pick), then which ones (the seed's pick among all of them).
+        all_greens = [(g["internal"], n) for g in GALAXIES for n in range(1, SCENARIOS.get(g["internal"], 0) + 1)
+                      if KINDS.get(g["internal"], {}).get(str(n), {}).get("type") == "Green"]
+        mode = o.green_stars_mode.value
+        if self.all_stars:
+            green_count = len(all_greens)
+        elif mode == GreenStarsMode.option_random_low:
+            green_count = self.random.randint(1, 40)
+        elif mode == GreenStarsMode.option_random_medium:
+            green_count = self.random.randint(1, len(all_greens))
+        elif mode == GreenStarsMode.option_random_high:
+            green_count = self.random.randint(80, len(all_greens))
+        else:
+            green_count = o.green_stars.value or (len(all_greens) if self.green_only else 0)
+        green_count = max(0, min(green_count, len(all_greens)))
+        self.green_chosen = set(self.random.sample(all_greens, green_count)) if green_count < len(all_greens) else set(all_greens)
+        if mode != GreenStarsMode.option_custom and not self.all_stars:
+            logging.info(f"{self.player_name}: the seed picked {green_count} Green Stars for the game.")
+        self.green_in_game = bool(self.green_chosen)  # (with the Bowser goal and 0 Green Stars, there are none in the game)
         # the Green Stars are places (and, but with the Power Stars given, items) of the game
         # The medals: all of them are items and places, except with the Green Stars alone (the 48 are given with the Grandmaster comet goal,
         # and the one of the Grandmaster Galaxy is then the only item and place).
@@ -542,7 +578,7 @@ class SMG2World(World):
         self.n_locations = sum(1 for g in GALAXIES for n in range(1, SCENARIOS.get(g["internal"], 0) + 1) if self.star_exists(g["internal"], n))
         self.n_locations += sum(1 for g in GALAXIES if self.medal_exists(g["internal"]))
         # The items that must be places of their own (stars, keys, forms, medals) take the shelves of the shop when the galaxies are too few.
-        wanted = keys + len(self.medals_in_pool) + (self.stars_of_kind("Green") if self.green_only else min(o.power_stars.value, 120) + (self.stars_of_kind("Green") if self.all_stars else 0)) + 3
+        wanted = keys + len(self.medals_in_pool) + (len(self.green_chosen) if self.green_only else min(o.power_stars.value, 120) + (len(self.green_chosen) if self.all_stars else 0)) + 3
         if self.n_locations + o.shop_items.value < wanted:
             more = min(20, wanted - self.n_locations)
             logging.warning(f"{self.player_name}: shop_items raised from {o.shop_items.value} to {more}: the items need the places.")
@@ -554,7 +590,7 @@ class SMG2World(World):
             # the Green Stars are the items.
             self.power_given = 120 + (0 if self.gm_goal else SCENARIOS.get(GRANDMASTER, 0))
             o.power_stars.value = 120
-            o.green_stars.value = self.stars_of_kind("Green")
+            o.green_stars.value = len(self.green_chosen)
             self.power_in_pool, self.green_in_pool = 0, o.green_stars.value
             if self.green_in_pool > room:
                 raise OptionError(f"{self.player_name}: the Green Stars do not fit in the places of the multiworld (shop_items too low?).")
@@ -565,9 +601,9 @@ class SMG2World(World):
                 # (the stars of the Grandmaster Galaxy cannot open it) with some room to spare, or a world alone could not be made.
                 room -= SCENARIOS.get(GRANDMASTER, 0) + 10  # its stars and some room
                 o.power_stars.value = min(120, self.stars_of_kind("Normal") + self.stars_of_kind("Hidden"), room)
-                o.green_stars.value = max(0, min(self.stars_of_kind("Green"), room - o.power_stars.value))
-            elif not self.green_in_game:
-                o.green_stars.value = 0  # no Green Stars in the game
+                o.green_stars.value = max(0, min(len(self.green_chosen), room - o.power_stars.value))
+            else:
+                o.green_stars.value = len(self.green_chosen)  # (0 when there are none in the game)
             if o.power_stars.value + o.green_stars.value > room:
                 # more items than places for them: the Green Stars give way first, then the Power Stars
                 green = max(0, room - o.power_stars.value)
@@ -604,7 +640,7 @@ class SMG2World(World):
     def star_exists(self, internal: str, n: int) -> bool:
         """The star is a place of the multiworld (with the Green Stars alone only these and the two of the Grandmaster Galaxy count)."""
         if KINDS.get(internal, {}).get(str(n), {}).get("type") == "Green":
-            return self.green_in_game
+            return (internal, n) in self.green_chosen
         if self.green_only:
             return internal == GRANDMASTER and self.gm_goal
         return True
@@ -799,7 +835,7 @@ class SMG2World(World):
             # the 120th Green Star: all the Green Stars are items, so the game is over when every one of them is in hand
             victory = SMG2Location(player, "Game Complete", None, menu)
             victory.place_locked_item(SMG2Item(VICTORY, ItemClassification.progression, None, player))
-            greens = sum(1 for g in GALAXIES for n in range(1, SCENARIOS.get(g["internal"], 0) + 1) if KINDS.get(g["internal"], {}).get(str(n), {}).get("type") == "Green")
+            greens = len(self.green_chosen)
             victory.access_rule = lambda state, greens=greens: state.has(GREEN_STAR, player, greens)
             menu.locations.append(victory)
         shop = Region("Luma Shop", player, self.multiworld)
@@ -913,7 +949,7 @@ class SMG2World(World):
     def fill_slot_data(self) -> Dict[str, Any]:
         o = self.options
         goal_stage, goal_scenario = self.goal_star()
-        greens = [location_code(i, n) for i, g in enumerate(GALAXIES) for n in range(1, SCENARIOS.get(g["internal"], 0) + 1) if KINDS.get(g["internal"], {}).get(str(n), {}).get("type") == "Green"]
+        greens = [location_code(i, n) for i, g in enumerate(GALAXIES) for n in range(1, SCENARIOS.get(g["internal"], 0) + 1) if (g["internal"], n) in self.green_chosen]
         return {
             "seed": self.multiworld.seed_name,
             "green_goal": o.green_goal.current_key if self.green_only else "",

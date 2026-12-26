@@ -224,7 +224,8 @@ Every option of the APWorld. Defaults are in brackets.
 | `green_goal` | `last_green_star` [default], `grandmaster_comet` | with `green_stars`, how it ends |
 | `bowser_stars` | 0–120 [70], `random` works | Power Stars asked by the last barrier before Bowser's Galaxy Generator |
 | `power_stars` | 60–120 [120] | Power Stars among the items |
-| `green_stars` | 0–120 [0] | Green Stars among the items (0: none in the game with the Bowser goal) |
+| `green_stars_mode` | `custom` [default], `random_low` (1–40), `random_medium` (1–120), `random_high` (80–120) | how many Green Stars the game has: your number, or the seed's pick |
+| `green_stars` | 0–120 [0] | with `custom`, how many Green Stars the game has (0: none with the Bowser goal, all 120 with `goal: green_stars`). The seed picks which ones; the others are not places of the multiworld and are not shown in the game (not on the star select, not in the tracker). `all_stars` always has all 120 |
 | `world_unlock` | `stars` [default], `keys` | how worlds open |
 | `starting_world` | `world_1` … `world_6`, `world_s`, `random_world` | with keys, the world open from the start |
 | `star_requirements` | `vanilla` [default], `custom`, `shuffled` | with stars, how many each world asks |
@@ -250,6 +251,7 @@ Super Mario Galaxy 2:
   goal: bowser
   bowser_stars: 70
   power_stars: 120
+  green_stars_mode: custom   # or random_low, random_medium, random_high
   green_stars: 0
   world_unlock: keys
   starting_world: random_world
