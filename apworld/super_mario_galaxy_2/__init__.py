@@ -634,8 +634,8 @@ class SMG2World(World):
             self.power_in_pool, self.green_in_pool = o.power_stars.value, o.green_stars.value
         if o.world_unlock == WorldUnlock.option_stars and o.star_requirements == StarRequirements.option_custom:
             for world, need in enumerate(o.world_star_requirements.value, 1):
-                if int(need) > o.power_stars.value:
-                    raise OptionError(f"{self.player_name}: world {world} asks {need} Power Stars but there are only {o.power_stars.value} among the items.")
+                if int(need) > self.star_total():
+                    raise OptionError(f"{self.player_name}: world {world} asks {need} stars but there are only {self.star_total()} among the items.")
             # With the worlds opened by stars the walk is world 1, 2, 3...: asks that do not grow along it put a far world before the near ones.
             asks = [int(n) for n in o.world_star_requirements.value[1:]]
             if any(b < a for a, b in zip(asks, asks[1:])):
@@ -714,9 +714,17 @@ class SMG2World(World):
     def locations_before(self, world: int) -> int:
         return sum(SCENARIOS.get(g["internal"], 0) for g in GALAXIES if g["world"] < world)
 
+    def star_total(self) -> int:
+        """The stars the barriers and the worlds can ask for: the Power Stars of the items (with the Green Stars alone they are all given, and
+        the Green Stars count with them, so the asks go over 120)."""
+        return self.options.power_stars.value + (len(self.green_chosen) if self.green_only else 0)
+
+    def has_stars(self, state, need: int) -> bool:
+        return (state.count(POWER_STAR, self.player) + (state.count(GREEN_STAR, self.player) if self.green_only else 0)) >= need
+
     def stars_per_world(self) -> Dict[int, int]:
         o = self.options
-        total = o.power_stars.value
+        total = self.star_total()
         if o.star_requirements == StarRequirements.option_custom:
             return {w: int(o.world_star_requirements.value[w - 1]) for w in range(1, 8)}
         if o.star_requirements == StarRequirements.option_shuffled:
@@ -755,6 +763,8 @@ class SMG2World(World):
         """The star barriers grow in a straight line from the starting world onwards, or with the keys from the first barrier of each world to the last (from 3 Power Stars to the most the game asks, kept
         reachable with fewer `power_stars`). Only the barrier before Bowser's Galaxy Generator is the player's (`bowser_stars`)."""
         count, top = len(GATES["vanilla"]), min(max(GATES["vanilla"]), self.options.power_stars.value)
+        if self.green_only:
+            top = max(3, self.star_total() * max(GATES["vanilla"]) // 120)  # the Green Stars count too: the barriers go over 120
         ramp = [max(1, round(3 + (top - 3) * k / (count - 1))) for k in range(count)]
         return self.along_the_walk(ramp)
 
@@ -810,8 +820,8 @@ class SMG2World(World):
         boss = self.boss_galaxy_before(world)
         if boss:
             boss_location = location_name(BY_INTERNAL[boss][1], 1)
-            return lambda state: state.can_reach_location(boss_location, player) and state.has(POWER_STAR, player, need)
-        return (lambda state: state.has(POWER_STAR, player, need)) if need else None
+            return lambda state: state.can_reach_location(boss_location, player) and self.has_stars(state, need)
+        return (lambda state: self.has_stars(state, need)) if need else None
 
     def create_regions(self) -> None:
         player, o = self.player, self.options
@@ -841,7 +851,7 @@ class SMG2World(World):
                 power, green = max(o.power_stars.value, gate), o.green_stars.value
                 rule = lambda state, power=power, green=green: state.has(POWER_STAR, player, power) and state.has(GREEN_STAR, player, green)
             elif gate:
-                rule = lambda state, gate=gate: state.has(POWER_STAR, player, gate)
+                rule = lambda state, gate=gate: self.has_stars(state, gate)
             worlds[BY_INTERNAL[place[galaxy["internal"]]][1]["world"]].connect(region, rule=rule)
             rules: Dict[int, Any] = {}
             for n in range(1, count + 1):
@@ -996,6 +1006,7 @@ class SMG2World(World):
         return {
             "seed": self.multiworld.seed_name,
             "green_goal": o.green_goal.current_key if self.green_only else "",
+            "stars_with_green": self.green_only,  # the barriers and the worlds count the Power Stars and the Green Stars together
             "goal_green_total": len(greens) if (self.green_only and not goal_stage) else 0,
             "green_locations": greens if self.green_in_game else [],
             "green_select": self.green_in_game,

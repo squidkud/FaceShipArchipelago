@@ -81,6 +81,8 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
     let keys_mode = slot_data.get("world_unlock").and_then(Value::as_str) == Some("keys");
     let first_world = slot_data.get("starting_world").and_then(Value::as_u64).unwrap_or(1);
     let scenarios = slot_data.get("scenarios");
+    // With the Green Stars alone the barriers and the worlds count the Power Stars and the Green Stars together.
+    let counted = have.stars + if slot_data.get("stars_with_green").and_then(Value::as_bool).unwrap_or(false) { have.green } else { 0 };
     let mut out = View { stars: have.stars, green: have.green, ..View::default() };
     // Every form, bright when it works (its item received, or it was never locked), then the keys of the worlds.
     for form in FORMS.iter() {
@@ -106,7 +108,7 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
         let open = w == first_world
             || match key {
                 Some(key) => have.items.contains(key),
-                None => have.stars >= need && boss.is_none_or(|b| checked_of(b, 1)),
+                None => counted >= need && boss.is_none_or(|b| checked_of(b, 1)),
             };
         let needs = match key {
             Some(key) => key.to_string(),
@@ -139,7 +141,7 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
             let absent: Vec<u64> = entry.and_then(|e| e.get("absent")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
             let own_medal = format!("Comet Medal: {}", galaxy.name);
             let green_need = entry.and_then(|e| e.get("green")).and_then(Value::as_u64).unwrap_or(0) as u32;
-            let galaxy_open = open && have.stars >= gate && have.green >= green_need;
+            let galaxy_open = open && counted >= gate && have.green >= green_need;
             let greens = greens_of(count);
             let mut stars = Vec::new();
             for n in 1..=count {
@@ -177,8 +179,8 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
                     if !open {
                         needs.push(if world.needs.is_empty() { format!("{} is shut", world.name) } else { format!("{} is shut: needs {}", world.name, world.needs) });
                     }
-                    if have.stars < gate {
-                        needs.push(format!("{gate} Power Stars (you have {})", have.stars));
+                    if counted < gate {
+                        needs.push(format!("{gate} Power Stars (you have {counted})"));
                     }
                     if have.green < green_need {
                         needs.push(format!("{green_need} Green Stars (you have {})", have.green));
@@ -225,8 +227,8 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
                     if !open {
                         needs.push(if world.needs.is_empty() { format!("{} is shut", world.name) } else { format!("{} is shut: needs {}", world.name, world.needs) });
                     }
-                    if have.stars < gate {
-                        needs.push(format!("{gate} Power Stars (you have {})", have.stars));
+                    if counted < gate {
+                        needs.push(format!("{gate} Power Stars (you have {counted})"));
                     }
                     if have.green < green_need {
                         needs.push(format!("{green_need} Green Stars (you have {})", have.green));
