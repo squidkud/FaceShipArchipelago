@@ -775,6 +775,7 @@ pub fn start(dir: &Path, room: &sb4_settings::ArchipelagoSettings) {
     }
     set_colors(&slot.colors);
     log(dir, &format!("FaceShip Archipelago: connecting as {} to {}", parsed.config.slot, parsed.config.server));
+    log(dir, &format!("this log is {}", dir.join("archipelago.log").display()));
     let slot_name = parsed.config.slot.clone();
     *SLOT_NAME.lock().unwrap_or_else(|e| e.into_inner()) = slot_name.clone();
     let client = Client::start(parsed.config);
@@ -2762,7 +2763,7 @@ impl Runtime {
                     self.to_apply.push(*id);
                 }
                 sb4_look::notices::push(sb4_look::notices::Kind::Info, format!("Connected to Archipelago as {}", self.slot_name));
-                log(&self.dir, &format!("connected as slot {slot} ({} players), {} locations already checked, goal star {} #{}", players.len(), checked.len(), self.goal.0, self.goal.1));
+                log(&self.dir, &format!("connected as slot {slot} ({} players), {} locations already checked, goal star {} #{}, seed {seed}", players.len(), checked.len(), self.goal.0, self.goal.1));
             }
             Event::Items { start, items } => {
                 // What the server's console gave since the last list (its items have no location): a notice, not at the first list.
