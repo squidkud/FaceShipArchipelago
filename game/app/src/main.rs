@@ -10,6 +10,7 @@ mod archipelago;
 mod debug_ship;
 mod fileselect;
 mod forms;
+mod medal_icon;
 #[cfg(target_os = "android")]
 mod android;
 mod ctl;
@@ -1698,6 +1699,14 @@ fn main() -> ExitCode {
     } else {
         options.mods.clone()
     };
+    // The Archipelago logo for the small Comet Medal picture under the counters, as a one-file mod
+    // made from the player's own game files; after the others, so a mod of the player's wins.
+    let mut mods = mods;
+    if !options.no_mods {
+        if let Some(dir) = medal_icon::prepare(&disc, &settings_file.with_file_name("generated")) {
+            mods.push(dir);
+        }
+    }
     sb4_hw::mods::set(mods);
     let (boot_bin, bi2_bin, fst_bin, ios) = match boot::read_boot_files(&disc) {
         Ok(files) => files,
