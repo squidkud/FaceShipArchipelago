@@ -174,6 +174,8 @@ unsafe extern "Rust" {
     safe fn orig_fn_8034f300(c: &mut Cpu);
     safe fn orig_fn_804e32a0(c: &mut Cpu);
     safe fn orig_fn_8048f540(c: &mut Cpu);
+    safe fn orig_fn_804e3230(c: &mut Cpu);
+    safe fn orig_fn_80041d60(c: &mut Cpu);
     safe fn fn_80237570(c: &mut Cpu); // LiveActor::makeActorDead
     safe fn orig_fn_804d8180(c: &mut Cpu);
     safe fn orig_fn_804d81b0(c: &mut Cpu);
@@ -1071,6 +1073,29 @@ pub fn hle_ap_minicomet_appear(c: &mut Cpu) {
     if !ENABLED.load(Ordering::Relaxed) {
         orig_fn_804e32a0(c);
     }
+}
+
+/// `MiniComet::init`: the comet icon floating by a galaxy on the world map (a yellow star): the object comes alive as soon as it is made (the
+/// `appear` above is only its animation), so with the multiworld it is put to rest right after.
+#[unsafe(no_mangle)]
+pub fn hle_ap_minicomet_init(c: &mut Cpu) {
+    let this = c.r[3];
+    orig_fn_804e3230(c);
+    if ENABLED.load(Ordering::Relaxed) {
+        call(c, fn_80237570, this, 0);
+    }
+}
+
+/// `MR::addGalaxyPowerStarIcons(buffer, ?, galaxy, pad, placeholders)`: the row of star icons of a galaxy's panel on the world map. The game
+/// keeps three places for the normal stars and a grey star for each one that is not there. With the Green Stars alone the Power Stars are
+/// not places of the multiworld, so the row holds the Green Stars only.
+#[unsafe(no_mangle)]
+pub fn hle_ap_panel_icons(c: &mut Cpu) {
+    if ENABLED.load(Ordering::Relaxed) && GREEN_GOAL.load(Ordering::Relaxed) > 0 {
+        c.r[6] = 0;
+        c.r[7] = 0;
+    }
+    orig_fn_80041d60(c);
 }
 
 /// `ScenarioSelectLayout::exeAppearCometWarning`: the "comet detected" notice that shows when a galaxy's select opens. With the multiworld
