@@ -201,6 +201,7 @@ unsafe extern "Rust" {
     safe fn orig_fn_80145750(c: &mut Cpu);
     safe fn orig_fn_80020e90(c: &mut Cpu);
     safe fn orig_fn_804d2300(c: &mut Cpu);
+    safe fn orig_fn_804d1d70(c: &mut Cpu);
     /// `MR::getJMapInfoDemoSkip(iter)`: whether a cutscene can be skipped.
     safe fn orig_fn_8002d090(c: &mut Cpu);
     /// What the game does to open a scenario of a galaxy (here: the comet of the Grandmaster Galaxy).
@@ -1149,6 +1150,19 @@ pub fn hle_ap_panel_icons(c: &mut Cpu) {
         c.r[7] = 0;
     }
     orig_fn_80041d60(c);
+}
+
+/// `GalaxyStatusAccessor::hasPowerStar(star)`, asked by the row of star icons of a panel (the two calls of `addGalaxyPowerStarIcons`, at
+/// 0x80041da4 and 0x80041ebc). The save holds the Power Stars that were received, so the game draws a star it thinks is taken for each
+/// of them, whether the star is a place of the multiworld or not. With the Green Stars alone the answer is "no" there: the star then
+/// goes through `isOpenScenario`, which says what the multiworld says.
+#[unsafe(no_mangle)]
+pub fn hle_ap_has_power_star(c: &mut Cpu) {
+    if ENABLED.load(Ordering::Relaxed) && GREEN_ONLY.load(Ordering::Relaxed) && (c.lr == 0x80041da8 || c.lr == 0x80041ec0) {
+        c.r[3] = 0;
+        return;
+    }
+    orig_fn_804d1d70(c);
 }
 
 /// `ScenarioSelectLayout::exeAppearCometWarning`: the "comet detected" notice that shows when a galaxy's select opens. With the multiworld
