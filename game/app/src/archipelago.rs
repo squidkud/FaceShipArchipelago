@@ -946,12 +946,21 @@ pub fn hle_ap_medal_get(c: &mut Cpu) {
     orig_fn_804d8150(c);
 }
 
+/// Where `CometMedalCounter::control` asks whether the stage's medal is in hand (the return address of its call).
+const COMET_MEDAL_INDICATOR_ASKS: u32 = 0x8046_4d9c;
+
 /// `GameSequenceFunction::isCollectTicoCoinInStage`: the medal of the stage is "in hand" (counter, picture) only when the multiworld gave
 /// the medal of this very galaxy; the check itself went out when it was touched.
 #[unsafe(no_mangle)]
 pub fn hle_ap_medal_in_stage(c: &mut Cpu) {
     let lr = c.lr;
     orig_fn_804d8180(c);
+    // The stage's own indicator (the ring under the counters) fills as soon as the medal is touched: it is the place's check, which is
+    // already sent, not the medal's item.
+    if lr == COMET_MEDAL_INDICATOR_ASKS {
+        c.lr = lr;
+        return;
+    }
     if c.r[3] & 0xff != 0 && ENABLED.load(Ordering::Relaxed) && MEDALS_ON.load(Ordering::Relaxed) {
         let taken = c.r[3];
         let here = here(c).map(|(stage, _)| MEDAL_OWNED.lock().map(|m| m.contains(&stage)).unwrap_or(false)).unwrap_or(false);
@@ -1702,6 +1711,10 @@ unsafe extern "Rust" {
     safe fn orig_fn_80465780(c: &mut Cpu);
     /// `operator new(size)`.
     safe fn fn_80501850(c: &mut Cpu);
+    /// `MR::createLytTexMap(ResTIMG*)`: a layout texture from a picture in memory.
+    safe fn fn_8002f4a0(c: &mut Cpu);
+    /// `MR::replacePaneTexture(layout, pane name, texture, index)`.
+    safe fn fn_8002f640(c: &mut Cpu);
     /// `StarCounter::StarCounter(this)`.
     safe fn fn_80496f90(c: &mut Cpu);
     /// `NameObj::initWithoutIter(this)`.
@@ -1768,7 +1781,7 @@ static CONTROLLER: AtomicU32 = AtomicU32::new(0);
 const COIN_COUNTER_NAME: u32 = 0x806f_1f68;
 
 /// Where the medal counter's layout goes: from the place of the coin counter (bottom right) to the third row on the left.
-const MEDAL_COUNTER_AT: (f32, f32) = (-456.0, 224.0);
+const MEDAL_COUNTER_AT: (f32, f32) = (-486.0, 224.0);
 
 /// The picture's place (the layout's own is next to the Power Star counter's): the third row.
 const MEDAL_ICON_AT: (f32, f32) = (1.0, -44.0);
@@ -2050,6 +2063,51 @@ fn follow_hud(c: &mut Cpu, medal: u32) {
     }
 }
 
+/// The texture of the medal with the logo (`MR::createLytTexMap`), made once.
+static LOGO_TEXMAP: AtomicU32 = AtomicU32::new(0);
+
+/// The stage's own medal indicator shows the medal with the Archipelago logo, not the game's: its picture pane is given that texture.
+/// The counters keep the game's medal.
+fn own_picture(c: &mut Cpu, own: u32) {
+    let mut texture = LOGO_TEXMAP.load(Ordering::Relaxed);
+    if texture == 0 {
+        let Some(pixels) = crate::medal_icon::picture() else {
+            return;
+        };
+        // A picture of the game's own kind (`ResTIMG`): a 0x20 header, then the pixels.
+        let size = 0x20 + pixels.len() as u32;
+        let image = call(c, fn_80501850, size, 0);
+        if image == 0 || !Mem::is_ram(image, size) {
+            return;
+        }
+        for off in (0..size).step_by(4) {
+            c.mem.w32(image + off, 0);
+        }
+        c.mem.w8(image, 5); // RGB5A3
+        c.mem.w8(image + 1, 1); // with alpha
+        c.mem.w16(image + 2, 40);
+        c.mem.w16(image + 4, 40);
+        c.mem.w8(image + 0x14, 1); // linear
+        c.mem.w8(image + 0x15, 1);
+        c.mem.w8(image + 0x18, 1); // one level
+        c.mem.w32(image + 0x1c, 0x20);
+        c.mem.write_bytes(image + 0x20, pixels);
+        texture = call(c, fn_8002f4a0, image, 0);
+        if texture == 0 {
+            return;
+        }
+        LOGO_TEXMAP.store(texture, Ordering::Relaxed);
+        journal("medal indicator: the logo's picture is made".to_string(), false);
+    }
+    let lr = c.lr;
+    c.r[3] = own;
+    c.r[4] = guest_name(c, "PicMedal");
+    c.r[5] = texture;
+    c.r[6] = 0;
+    fn_8002f640(c);
+    c.lr = lr;
+}
+
 /// The coin counter without its picture: neither the coin's nor the total's.
 fn medal_icon(c: &mut Cpu, object: u32) {
     for pane in ["ShaCoin", "ShaTCoin"] {
@@ -2094,6 +2152,7 @@ pub fn hle_ap_coin_counter_control(c: &mut Cpu) {
         let own = if controller != 0 { c.mem.r32(controller + 0x48) } else { 0 };
         if own != 0 && own != icon && c.mem.r8(own + 0x24) == 0 {
             place(c, own, (MEDAL_ICON_AT.0 + 26.5, MEDAL_ICON_AT.1 - 42.5), true);
+            own_picture(c, own);
         }
         let medal_pane = guest_name(c, "Medal");
         let pane = call(c, fn_80030b10, icon, medal_pane);

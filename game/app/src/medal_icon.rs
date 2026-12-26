@@ -1,5 +1,6 @@
-//! The Comet Medal, with the Archipelago logo in place of the game's star: the small picture
-//! under the stage's counters, and (`medal_model`) the medal in the stages.
+//! The Comet Medal, with the Archipelago logo in place of the game's star: the picture of the
+//! stage's own medal indicator (the ring under the counters, which shows the medal once it is
+//! touched), and (`medal_model`) the medal in the stages.
 //!
 //! The picture is `timg/MyIconCometMedal.tpl` (40x40, RGB5A3) in `LayoutData/CometMedalCounter.arc`.
 //! Nothing of the game is shipped: the archive is read from the player's own files, the picture's
@@ -17,7 +18,7 @@ const LOGO_SIZE: usize = 22;
 const PIXELS: usize = 40 * 40 * 2;
 
 const ARCHIVE: &str = "LayoutData/CometMedalCounter.arc";
-const PICTURE: &str = "MyIconCometMedal.tpl";
+const PICTURE_FILE: &str = "MyIconCometMedal.tpl";
 
 /// The mod's folder, made (again) from the game's files in `disc`, under `work`; `None` with
 /// the reason in the log when it cannot be.
@@ -38,17 +39,12 @@ fn build(disc: &Path, work: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&files).map_err(|e| format!("{}: {e}", files.display()))?;
     std::fs::create_dir_all(dir.join("riivolution")).map_err(|e| e.to_string())?;
     let mut lines = String::new();
-    // The picture under the counters.
-    match patched(disc, ARCHIVE, |rarc| {
-        let at = find_file(rarc, PICTURE, Some(64 + PIXELS))?;
-        check_picture(&rarc[at..at + 64 + PIXELS])?;
-        let painted = with_logo(&rarc[at + 64..at + 64 + PIXELS]);
-        rarc[at + 64..at + 64 + PIXELS].copy_from_slice(&painted);
-        Ok(())
-    }) {
-        Ok(bytes) => {
-            std::fs::write(files.join("CometMedalCounter.arc"), bytes).map_err(|e| e.to_string())?;
-            lines.push_str(&format!("    <file external=\"CometMedalCounter.arc\" disc=\"/{ARCHIVE}\" />\n"));
+    // The picture of the stage's own indicator (the ring that fills when the medal is touched): the
+    // medal with the logo, put on its pane by the game's own call (`archipelago.rs`); the layout's
+    // archive is left as it is, the counters keep the game's picture.
+    match picture_from(disc) {
+        Ok(pixels) => {
+            let _ = PICTURE.set(pixels);
         }
         Err(why) => eprintln!("[medal icon] the game's picture is kept: {why}"),
     }
@@ -68,6 +64,23 @@ fn build(disc: &Path, work: &Path) -> Result<PathBuf, String> {
     );
     std::fs::write(dir.join("riivolution/archipelago-medal.xml"), xml).map_err(|e| e.to_string())?;
     Ok(dir)
+}
+
+/// The medal's picture with the logo, 40x40 RGB5A3 (3200 bytes), once made.
+static PICTURE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// The medal's picture with the logo in it, if it could be made.
+pub fn picture() -> Option<&'static [u8]> {
+    PICTURE.get().map(Vec::as_slice)
+}
+
+fn picture_from(disc: &Path) -> Result<Vec<u8>, String> {
+    let source = disc.join("files").join(ARCHIVE);
+    let packed = std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+    let rarc = if packed.starts_with(b"Yaz0") { yaz0_decode(&packed)? } else { packed };
+    let at = find_file(&rarc, PICTURE_FILE, Some(64 + PIXELS))?;
+    check_picture(&rarc[at..at + 64 + PIXELS])?;
+    Ok(with_logo(&rarc[at + 64..at + 64 + PIXELS]))
 }
 
 /// The game's archive `rel` (under `files`), unpacked, changed by `edit` (in place, its size is
