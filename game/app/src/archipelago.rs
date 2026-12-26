@@ -202,6 +202,7 @@ unsafe extern "Rust" {
     safe fn orig_fn_80020e90(c: &mut Cpu);
     safe fn orig_fn_804d2300(c: &mut Cpu);
     safe fn orig_fn_804d1d70(c: &mut Cpu);
+    safe fn orig_fn_80024f60(c: &mut Cpu);
     /// `MR::getJMapInfoDemoSkip(iter)`: whether a cutscene can be skipped.
     safe fn orig_fn_8002d090(c: &mut Cpu);
     /// What the game does to open a scenario of a galaxy (here: the comet of the Grandmaster Galaxy).
@@ -1159,10 +1160,23 @@ pub fn hle_ap_panel_icons(c: &mut Cpu) {
 #[unsafe(no_mangle)]
 pub fn hle_ap_has_power_star(c: &mut Cpu) {
     if ENABLED.load(Ordering::Relaxed) && GREEN_ONLY.load(Ordering::Relaxed) && (c.lr == 0x80041da8 || c.lr == 0x80041ec0) {
+        journal(format!("panel row: star {} is taken in the save, drawn as not taken (from {:#x})", c.r[4] as i32, c.lr), true);
         c.r[3] = 0;
         return;
     }
     orig_fn_804d1d70(c);
+}
+
+/// `MR::isOnGalaxyFlagComet(galaxy)`, asked by the row of star icons of a panel (0x80041ff0) for a star of a comet: the game draws the
+/// icon of a comet star when the galaxy's comet is on. With the Green Stars alone the comet stars are not places of the multiworld.
+#[unsafe(no_mangle)]
+pub fn hle_ap_panel_comet_flag(c: &mut Cpu) {
+    if ENABLED.load(Ordering::Relaxed) && GREEN_ONLY.load(Ordering::Relaxed) && c.lr == 0x80041ff4 {
+        journal(format!("panel row: the comet of the galaxy is on, the comet star is not drawn (from {:#x})", c.lr), true);
+        c.r[3] = 0;
+        return;
+    }
+    orig_fn_80024f60(c);
 }
 
 /// `ScenarioSelectLayout::exeAppearCometWarning`: the "comet detected" notice that shows when a galaxy's select opens. With the multiworld
