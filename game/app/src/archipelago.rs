@@ -1200,10 +1200,12 @@ pub fn hle_ap_open_scenario(c: &mut Cpu) {
         if let Some(data) = select_data(&stage) {
             let taken = call(c, fn_804d1d70, acc, n) & 0xff != 0;
             let shown = taken || select_visible(c, acc, &stage, &data, n, lr == PANEL_GREENS);
+            eprintln!("[archipelago] panel {stage} star {n} {} taken={taken} absent={:?} green_select={} game_says={result} -> {shown}", if lr == PANEL_GREENS { "green" } else { "normal" }, data.absent, GREEN_SELECT.load(Ordering::Relaxed));
             c.r[3] = shown as u32;
             c.lr = lr;
             return;
         }
+        eprintln!("[archipelago] panel {stage:?} star {n}: no data, game says {result}");
         c.r[3] = result;
     }
     c.lr = lr;
