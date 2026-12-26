@@ -26,7 +26,7 @@ use sb4_archipelago::data::shared;
 use sb4_archipelago::state::{self, Slot, State as Saved};
 use sb4_archipelago::{Client, Event, NetItem};
 use sb4_runtime::{Cpu, Mem, Ps};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -542,7 +542,7 @@ const MEDAL_SCENARIO: i64 = 50;
 pub(crate) static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// For each counter hook: how many times the game has asked, and the last answer written down.
 /// The callers (return addresses) of the counter functions that have been written down.
-static SEEN_CALLERS: Mutex<BTreeSet<(usize, u32)>> = Mutex::new(BTreeSet::new());
+static SEEN_CALLERS: Mutex<BTreeMap<(usize, u32), u32>> = Mutex::new(BTreeMap::new());
 /// Callers (return addresses) that always get the save's own star count, because the game decides story things by that count
 /// and crashes with a count the save never went through (tried in game: the load of a save stopped during the black fade
 /// as long as any of them got the multiworld count). Only the screens that show the count are left to the multiworld:
@@ -1507,7 +1507,7 @@ pub fn hle_ap_demo_skip_now(c: &mut Cpu) {
             let returning = is_returning_demo(c, current);
             journal(format!("cutscene of the ship {} ({})", raw_name(c, current), if returning { "played" } else { "skipped at once" }), true);
             if returning {
-                RETURN_UNTIL.store(FRAME_NOW.load(Ordering::Relaxed) + 900, Ordering::Relaxed);
+                RETURN_UNTIL.store(FRAME_NOW.load(Ordering::Relaxed) + 180, Ordering::Relaxed);
                 static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let n = FRAMES.fetch_add(1, Ordering::Relaxed);
                 if n % 120 == 0 {
@@ -2351,7 +2351,7 @@ fn counter(c: &mut Cpu, which: usize, what: &str, lr: u32, count: u32) {
         return;
     }
     let skipped = COUNT_SKIP.get().is_some_and(|list| list.contains(&lr));
-    // While the stars come back to the ship (and a few seconds after) the counters are the game's own, as in the plain game.
+    // While the stars come back to the ship (and three seconds after) the counters are the game's own, as in the plain game.
     let returning = FRAME_NOW.load(Ordering::Relaxed) < RETURN_UNTIL.load(Ordering::Relaxed);
     let counting = COUNTING.load(Ordering::Relaxed) && COUNT_STARS.load(Ordering::Relaxed) && !skipped;
     // While the stars come back to the ship the HUD's counter counts up from the game's own number, as in the plain game; every other
@@ -2383,9 +2383,11 @@ fn counter(c: &mut Cpu, which: usize, what: &str, lr: u32, count: u32) {
         answer = number;
     }
     let hits = COUNTER_HITS[which].fetch_add(1, Ordering::Relaxed);
-    let new_caller = SEEN_CALLERS.lock().unwrap_or_else(|e| e.into_inner()).insert((which, lr));
-    let changed = COUNTER_LAST[which].swap(answer, Ordering::Relaxed) != answer;
-    if (new_caller || changed) && hits < 2000 {
+    // What each caller was answered last: the log says it when it changes (not when two callers alternate).
+    let last = SEEN_CALLERS.lock().unwrap_or_else(|e| e.into_inner()).insert((which, lr), answer);
+    let (new_caller, changed) = (last.is_none(), last.is_some_and(|before| before != answer));
+    COUNTER_LAST[which].store(answer, Ordering::Relaxed);
+    if (new_caller || changed) && hits < 200_000 {
         if let Some(dir) = LOG_DIR.get() {
             if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("archipelago.log")) {
                 let _ = writeln!(
