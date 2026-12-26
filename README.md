@@ -162,6 +162,7 @@ Settings page also has an **Advanced** box where you can type these lines, one p
 | `swap_saves` | true | one save per multiworld |
 | `open_luigi_door` | true | the ship's Luigi door is open from the start, and Luigi stays Luigi (the game normally puts Mario back until the story ends) |
 | `zoom_out` | true | the world map's Zoom Out button is there from world 1 |
+| `barrier_count` | false | the world map's star barriers read the multiworld's stars (Power and Green together) instead of the save's count; needed for barriers over 120 with `goal: green_stars`. Untested: if a save stops loading, turn it off |
 | `fast_demos` | false | holding **+** during a cutscene runs it about eight times faster |
 | `real_freeze` | true | the Freeze Trap freezes Mario in every galaxy; set `false` if a galaxy crashes on load |
 | `shop_luma` | true | the Luma shop's Luma stands on the ship deck |

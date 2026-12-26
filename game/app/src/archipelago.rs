@@ -557,6 +557,7 @@ static SEEN_CALLERS: Mutex<BTreeMap<(usize, u32), u32>> = Mutex::new(BTreeMap::n
 ///  - `804bf33c`: `fn_804BF300`, runs when the ship is entered
 ///  - `804d6310`: `GameSequenceFunction::requestChangeStageAfterFileSelect`, picks the stage after the file select
 ///  - `804e5ba8`: `MiniStarCheckPoint::init`
+const MINI_STAR_CHECK_POINT_INIT: u32 = 0x804e_5ba8;
 const ALWAYS_REAL_COUNT: [u32; 5] = [0x8035_b300, 0x8035_3938, 0x804b_f33c, 0x804d_6310, 0x804e_5ba8];
 /// `count_skip` of `archipelago.toml`, with `ALWAYS_REAL_COUNT`.
 static COUNT_SKIP: OnceLock<Vec<u32>> = OnceLock::new();
@@ -715,6 +716,10 @@ pub fn start(dir: &Path, room: &sb4_settings::ArchipelagoSettings) {
     // sets it right afterwards): a ship that loads before the connection still has it.
     crate::debug_ship::SHOP.store(true, Ordering::Relaxed);
     let mut skip = ALWAYS_REAL_COUNT.to_vec();
+    if parsed.barrier_count {
+        // The star barriers (`MiniStarCheckPoint::init`) read the multiworld's count too: untested in game, the load of a save may stop.
+        skip.retain(|a| *a != MINI_STAR_CHECK_POINT_INIT);
+    }
     skip.extend(parsed.count_skip.iter().copied());
     let _ = COUNT_SKIP.set(skip);
     let _ = COUNT_SET.set(parsed.count_set.clone());

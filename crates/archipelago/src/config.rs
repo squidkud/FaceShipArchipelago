@@ -34,6 +34,8 @@ pub struct FileConfig {
     pub open_luigi_door: bool,
     /// The world map shows its Zoom Out button from the first world.
     pub zoom_out: bool,
+    /// `barrier_count` (off by default): the star barriers of the world maps read the multiworld's stars (Power and Green) instead of the save's.
+    pub barrier_count: bool,
     /// The test ground on the Starship (power-ups, Yoshi, stars around Mario's place on the deck).
     pub debug_ship: bool,
     /// The colour of the shop's Luma on the ship (the number a Luma of the placement has as its first parameter).
@@ -63,7 +65,7 @@ fn is_off(value: &str) -> bool {
 }
 
 pub fn parse(text: &str, game: &str, uuid: &str) -> FileConfig {
-    let mut out = FileConfig { enabled: true, count_stars: true, apply_stars: true, fast_demos: false, warp_menu: false, skip_intro: true, swap_saves: true, open_luigi_door: true, zoom_out: true, debug_ship: false, shop_color: 3, shop_luma: true, real_freeze: true, count_skip: Vec::new(), count_set: Vec::new(), world_map_sky: None, mario_color: None, luigi_color: None, world_keys: None, locked_forms: None, config: Config { game: game.to_string(), uuid: uuid.to_string(), ..Config::default() } };
+    let mut out = FileConfig { enabled: true, count_stars: true, apply_stars: true, fast_demos: false, warp_menu: false, skip_intro: true, swap_saves: true, open_luigi_door: true, zoom_out: true, barrier_count: false, debug_ship: false, shop_color: 3, shop_luma: true, real_freeze: true, count_skip: Vec::new(), count_set: Vec::new(), world_map_sky: None, mario_color: None, luigi_color: None, world_keys: None, locked_forms: None, config: Config { game: game.to_string(), uuid: uuid.to_string(), ..Config::default() } };
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
@@ -88,6 +90,7 @@ pub fn parse(text: &str, game: &str, uuid: &str) -> FileConfig {
             "swap_saves" => out.swap_saves = !is_off(&value),
             "open_luigi_door" => out.open_luigi_door = !is_off(&value),
             "zoom_out" => out.zoom_out = !is_off(&value),
+            "barrier_count" => out.barrier_count = !is_off(&value),
             "debug_ship" => out.debug_ship = !is_off(&value),
             "real_freeze" => out.real_freeze = !is_off(&value),
             "shop_luma" => out.shop_luma = !is_off(&value),
