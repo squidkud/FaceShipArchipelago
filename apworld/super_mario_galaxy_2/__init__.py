@@ -754,6 +754,10 @@ class SMG2World(World):
                 cap = max(1, min(total, self.locations_before(w) // 2))
                 last = min(cap, max(last, self.random.randint(0, cap)))
                 needs[w] = last
+            if self.green_only:
+                # (the Power Stars are given: the asks of the worlds go from 120 up, and the Green Stars open them)
+                greens = len(self.green_chosen)
+                needs = {w: (0 if w == 1 else 120 + round(greens * need / max(1, total))) for w, need in needs.items()}
             return needs
         return {**{w: 0 for w in range(1, 7)}, 7: total}  # vanilla: the boss gates the worlds, the special world wants the stars
 
@@ -784,9 +788,14 @@ class SMG2World(World):
         """The star barriers grow in a straight line from the starting world onwards, or with the keys from the first barrier of each world to the last (from 3 Power Stars to the most the game asks, kept
         reachable with fewer `power_stars`). Only the barrier before Bowser's Galaxy Generator is the player's (`bowser_stars`)."""
         count, top = len(GATES["vanilla"]), min(max(GATES["vanilla"]), self.options.power_stars.value)
+        low = 3
         if self.green_only:
-            top = max(3, self.star_total() * max(GATES["vanilla"]) // 120)  # the Green Stars count too: the barriers go over 120
-        ramp = [max(1, round(3 + (top - 3) * k / (count - 1))) for k in range(count)]
+            # The 120 Power Stars are given: a barrier under 120 would be open from the start. Here the Green Stars are what opens them, so
+            # the barriers climb from just over 120 to nearly all the stars of the seed.
+            greens = len(self.green_chosen)
+            low = 120 + max(1, greens // 14)
+            top = max(low, 120 + max(1, greens * 9 // 10))
+        ramp = [max(1, round(low + (top - low) * k / (count - 1))) for k in range(count)]
         return self.along_the_walk(ramp)
 
     def star_bits_per_luma(self) -> List[int]:
