@@ -730,13 +730,20 @@ class SMG2World(World):
         for index, (world, _) in enumerate(GATES["order"]):
             by_world.setdefault(world, []).append(index)
         result, values = [0] * len(sorted_gates), iter(sorted(sorted_gates))
+        if self.options.world_unlock == WorldUnlock.option_keys:
+            # With the keys the worlds come in any order: the first barrier of every world is among the lowest, the second ones come after, and so on
+            # (so that a world whose key comes early does not ask what the last world of a walk would).
+            ranked = sorted(((place, rank, index) for rank, world in enumerate(self.world_walk()) for place, index in enumerate(by_world.get(world, []))))
+            for _, _, index in ranked:
+                result[index] = next(values)
+            return result
         for world in self.world_walk():
             for index in by_world.get(world, []):
                 result[index] = next(values)
         return result
 
     def stars_per_gate(self) -> List[int]:
-        """The star barriers grow in a straight line from the starting world onwards (from 3 Power Stars to the most the game asks, kept
+        """The star barriers grow in a straight line from the starting world onwards, or with the keys from the first barrier of each world to the last (from 3 Power Stars to the most the game asks, kept
         reachable with fewer `power_stars`). Only the barrier before Bowser's Galaxy Generator is the player's (`bowser_stars`)."""
         count, top = len(GATES["vanilla"]), min(max(GATES["vanilla"]), self.options.power_stars.value)
         ramp = [max(1, round(3 + (top - 3) * k / (count - 1))) for k in range(count)]
