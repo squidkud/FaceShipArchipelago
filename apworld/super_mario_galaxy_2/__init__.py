@@ -20,6 +20,7 @@ def _load(name: str) -> dict:
 
 SHARED = _load("shared.json")
 DATA = _load("galaxy_data.json")
+MEDAL_SCENARIOS = _load("medal_scenarios.json")  # the scenarios in which a galaxy's Comet Medal can be taken (ap/make_medals.py)
 GATES = _load("gates.json")  # the star barriers of the world maps (ap/make_gates.py)
 
 GAME = SHARED["game"]
@@ -438,6 +439,15 @@ class TrapTypes(OptionSet):
     default = frozenset(TRAPS)
 
 
+class CometMedals(Toggle):
+    """The 49 Comet Medals are items and places of the multiworld (the comet of a galaxy appears when its medal is received).
+    off: the medals stay the game's own (taking the medal of a galaxy opens the comet of that galaxy at once, and the client says so);
+    they are no places and no items. With `goal: green_stars` and `green_goal: grandmaster_comet` the medals are always in the
+    multiworld (the goal needs them)."""
+    display_name = "Comet Medals In The Multiworld"
+    default = True
+
+
 class ShopItems(Range):
     """How many items the Luma Shop sells. The Luma on the Starship's deck opens it: each shelf is a location that holds an item of the
     multiworld and costs Star Bits."""
@@ -516,6 +526,7 @@ class SMG2Options(PerGameCommonOptions):
     unlock_transformations: UnlockTransformations
     trap_percentage: TrapPercentage
     trap_types: TrapTypes
+    comet_medals: CometMedals
     shop_items: ShopItems
     shop_min_price: ShopMinPrice
     shop_max_price: ShopMaxPrice
@@ -599,13 +610,22 @@ class SMG2World(World):
         # the Green Stars are places (and, but with the Power Stars given, items) of the game
         # The medals: all of them are items and places, except with the Green Stars alone (the 48 are given with the Grandmaster comet goal,
         # and the one of the Grandmaster Galaxy is then the only item and place).
-        self.medals = not self.green_only or self.gm_goal
+        # (With the option off the medals are the game's own; the Grandmaster comet goal of the Green Stars needs them in the multiworld.)
+        self.medals = bool(o.comet_medals.value) or (self.green_only and self.gm_goal)
+        self.comet_vanilla = not self.medals
         self.medals_given = [g["internal"] for g in GALAXIES if SCENARIOS.get(g["internal"], 0) and g["internal"] != GRANDMASTER] if (self.green_only and self.gm_goal) else []
-        self.medals_in_pool = [g["internal"] for g in GALAXIES if SCENARIOS.get(g["internal"], 0) and g["internal"] not in self.medals_given] if self.medals else []
+        # A comet Green Star whose galaxy has no medal to take (the medal is in no star of the pool) could never be reached: it is dropped.
+        self.green_chosen = {(g, n) for (g, n) in self.green_chosen if not self.is_comet_star(g, n) or g in self.medals_given or g == GRANDMASTER or self.medal_takeable(g)}
+        # A medal is in the multiworld only if its galaxy can be gone into: with the Green Stars alone, a galaxy with no star in the pool has no
+        # star on the select, so its medal cannot be taken.
+        self.medals_in_pool = [g["internal"] for g in GALAXIES if SCENARIOS.get(g["internal"], 0) and g["internal"] not in self.medals_given and self.medal_takeable(g["internal"])] if self.medals else []
         self.n_locations = sum(1 for g in GALAXIES for n in range(1, SCENARIOS.get(g["internal"], 0) + 1) if self.star_exists(g["internal"], n))
         self.n_locations += sum(1 for g in GALAXIES if self.medal_exists(g["internal"]))
         # The items that must be places of their own (stars, keys, forms, medals) take the shelves of the shop when the galaxies are too few.
-        wanted = keys + len(self.medals_in_pool) + (len(self.green_chosen) if self.green_only else min(o.power_stars.value, 120) + (len(self.green_chosen) if self.all_stars else 0)) + 3
+        # (the stars of the last world are out of reach while the others are collected: they are no room for the stars that open it)
+        last_world = max(g["world"] for g in GALAXIES)
+        behind = sum(1 for g in GALAXIES if g["world"] == last_world for n in range(1, SCENARIOS.get(g["internal"], 0) + 1) if self.star_exists(g["internal"], n))
+        wanted = keys + len(self.medals_in_pool) + (len(self.green_chosen) if self.green_only else min(o.power_stars.value, 120) + (len(self.green_chosen) if self.all_stars else 0)) + 3 + behind
         if self.n_locations + o.shop_items.value < wanted:
             more = min(20, wanted - self.n_locations)
             logging.warning(f"{self.player_name}: shop_items raised from {o.shop_items.value} to {more}: the items need the places.")
@@ -678,7 +698,7 @@ class SMG2World(World):
             self.gate_needs = again.get("star_gates", self.gate_needs)
             self.luma_needs = again.get("hungry_lumas", self.luma_needs)
 
-    def star_exists(self, internal: str, n: int) -> bool:
+    def star_base(self, internal: str, n: int) -> bool:
         """The star is a place of the multiworld (with the Green Stars alone only these and the two of the Grandmaster Galaxy count)."""
         if KINDS.get(internal, {}).get(str(n), {}).get("type") == "Green":
             return (internal, n) in self.green_chosen
@@ -686,10 +706,31 @@ class SMG2World(World):
             return internal == GRANDMASTER and self.gm_goal
         return True
 
+    def is_comet_star(self, internal: str, n: int) -> bool:
+        return bool(KINDS.get(internal, {}).get(str(n), {}).get("comet"))
+
+    def star_exists(self, internal: str, n: int) -> bool:
+        """...and a comet star needs the medal of its galaxy, which has to be takeable in a star that is not a comet one."""
+        if not self.star_base(internal, n):
+            return False
+        if self.is_comet_star(internal, n) and internal != GRANDMASTER and internal not in self.medals_given:
+            return self.medal_takeable(internal)
+        return True
+
+    def has_star(self, internal: str) -> bool:
+        """The galaxy has a star in the multiworld (so the player can go into it)."""
+        return any(self.star_exists(internal, n) for n in range(1, SCENARIOS.get(internal, 0) + 1))
+
+    def medal_takeable(self, internal: str) -> bool:
+        """The Comet Medal is in the scenario of at least one star of the multiworld that is no comet star (a galaxy not in the table has it everywhere)."""
+        only = MEDAL_SCENARIOS.get(internal)
+        return any(self.star_base(internal, n) and not self.is_comet_star(internal, n) and (only is None or n in only)
+                   for n in range(1, SCENARIOS.get(internal, 0) + 1))
+
     def medal_exists(self, internal: str) -> bool:
         if not SCENARIOS.get(internal, 0) or not self.medals:
             return False
-        return internal not in self.medals_given
+        return internal not in self.medals_given and self.medal_takeable(internal)
 
     @staticmethod
     def stars_of_kind(kind: str) -> int:
@@ -1071,6 +1112,10 @@ class SMG2World(World):
                 entry["green"] = self.greens_needed() if self.green_only else o.green_stars.value
             if self.medal_exists(internal):
                 entry["medal_forms"] = [f for f in MEDAL_FORMS.get(internal, []) if f in self.locked_forms]
+            if self.comet_vanilla:
+                # the game's own medals: the comet of a galaxy opens when the medal of this galaxy is taken (not for the Grandmaster comet)
+                if internal != GRANDMASTER:
+                    entry["comet_saved"] = [n for n in range(1, count + 1) if KINDS.get(internal, {}).get(str(n), {}).get("comet")]
             comets = [n for n in range(1, count + 1) if self.medals and KINDS.get(internal, {}).get(str(n), {}).get("comet")]
             if internal == GRANDMASTER:
                 entry["comet"] = {str(n): COMET_COUNT for n in comets}  # the Grandmaster comet asks for all the medals
@@ -1122,6 +1167,7 @@ class SMG2World(World):
             "open_luigi_door": True,
             "unlock_transformations": list(self.locked_forms),
             "comet_medals": self.medals,
+            "comet_vanilla": self.comet_vanilla,
             "medals_given": self.medals_given,
             "shop_prices": self.shop_prices(),
             "tracker": self.tracker_data(),

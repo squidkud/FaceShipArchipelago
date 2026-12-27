@@ -239,6 +239,7 @@ Every option of the APWorld. Defaults are in brackets.
 | `unlock_transformations` | list, or `all` | forms that need their item: Bee Mushroom, Boo Mushroom, Spring Mushroom, Fire Flower, Rock Mushroom, Cloud Flower, Rainbow Star, Yoshi, Dash Pepper, Blimp Fruit, Bulb Berry, Spin Drill |
 | `trap_percentage` | 0–100 [0] | share of filler items that become traps |
 | `trap_types` | list [all] | Fire, Shock, Freeze, Spike, Star Bit Thief, Quake, Confusion |
+| `comet_medals` | true / false [true] | true: the 49 Comet Medals are items and places of the multiworld. false: the medals stay the game's own (the client says when one is taken, and the comet stars of that galaxy open at once). With `green_stars` they only count if the medal can be taken in a star of the pool; the Grandmaster comet goal keeps them in anyway |
 | `shop_items` | 1–20 [8] | shelves in the Luma shop |
 | `shop_min_price`, `shop_max_price` | [100], [2000] | Star Bit prices, rising evenly from min to max |
 | `mario_color`, `luigi_color` | `default`, `red`, `green`, `blue`, `yellow`, `purple`, `orange`, `pink`, `black`, `white`, `random_color` | outfit color (shirt and cap; overalls and skin are unchanged; transformation suits are not recolored) |

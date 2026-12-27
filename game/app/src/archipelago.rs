@@ -551,6 +551,8 @@ static MEDALS: AtomicU32 = AtomicU32::new(0);
 /// ...and which: the galaxies (their folder's names) whose own Comet Medal item was received.
 static MEDAL_OWNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static MEDALS_ON: AtomicBool = AtomicBool::new(false);
+/// With the game's own medals (`comet_vanilla` in the slot data): the comet of a galaxy opens as soon as the medal of that galaxy is taken.
+static COMET_SAVED_MODE: AtomicBool = AtomicBool::new(false);
 /// The scenario number that the medal of a galaxy has as a location (the stars are 1 to 6).
 const MEDAL_SCENARIO: i64 = 50;
 /// Where `archipelago.log` is, for the hooks that cannot take the runtime's lock.
@@ -1027,6 +1029,8 @@ struct SelectData {
     #[allow(dead_code)] // the select shows these stars anyway; kept with the data
     forms: HashMap<u32, u32>,
     comet_own: Vec<u32>,
+    /// The comet stars of the galaxy with the game's own medals: they wait for the medal of the galaxy.
+    comet_saved: Vec<u32>,
     comet_all: bool,
 }
 
@@ -1054,12 +1058,13 @@ fn set_select(slot_data: &sb4_archipelago::serde_json::Value) {
                 })
                 .unwrap_or_default();
             let comet_all = entry.get("comet").and_then(|c| c.as_object()).is_some_and(|c| !c.is_empty());
-            map.insert(name.clone(), SelectData { absent: list("absent"), forms, comet_own: list("comet_own"), comet_all });
+            map.insert(name.clone(), SelectData { absent: list("absent"), forms, comet_own: list("comet_own"), comet_saved: list("comet_saved"), comet_all });
         }
     }
     // (A seed from before the key was in the slot data: with the Green Stars alone no Power Star is a place of the game, so Bowser's Galaxy
     // Generator has no first star.)
     let no_power_stars = map.get("VsKoopaLv3Galaxy").is_some_and(|d| d.absent.contains(&1));
+    COMET_SAVED_MODE.store(slot_data.get("comet_vanilla").and_then(|v| v.as_bool()).unwrap_or(false), Ordering::Relaxed);
     GREEN_ONLY.store(slot_data.get("stars_with_green").and_then(|v| v.as_bool()).unwrap_or(no_power_stars), Ordering::Relaxed);
     GREEN_SELECT.store(slot_data.get("green_select").and_then(|v| v.as_bool()).unwrap_or(false), Ordering::Relaxed);
     *SELECT.lock().unwrap_or_else(|e| e.into_inner()) = (!map.is_empty()).then_some(map);
@@ -1072,8 +1077,24 @@ fn select_data(stage: &str) -> Option<SelectData> {
     SELECT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(stage).cloned())
 }
 
-/// The comet of a galaxy is there when the Comet Medal of the galaxy was received (the Grandmaster comet: all of them).
-fn comet_there(stage: &str) -> bool {
+/// The Comet Medal of the galaxy is saved in the game (its own flag, `isOnGalaxyFlagTicoCoin`).
+fn medal_saved(c: &mut Cpu, stage: &str) -> bool {
+    let saved = c.r[1];
+    c.r[1] -= 192;
+    let at = stage_name(c, stage);
+    c.r[3] = at;
+    orig_fn_804d2b20(c);
+    let on = c.r[3] & 0xff != 0;
+    c.r[1] = saved;
+    on
+}
+
+/// The comet of a galaxy is there when the Comet Medal of the galaxy was received (the Grandmaster comet: all of them); with the game's own
+/// medals, when the medal of the galaxy is saved.
+fn comet_there(c: &mut Cpu, stage: &str) -> bool {
+    if COMET_SAVED_MODE.load(Ordering::Relaxed) && !MEDALS_ON.load(Ordering::Relaxed) {
+        return medal_saved(c, stage);
+    }
     if stage == "DimensionBigCastleGalaxy" {
         return MEDALS.load(Ordering::Relaxed) >= shared().galaxies.len() as u32;
     }
@@ -1317,7 +1338,7 @@ pub fn hle_ap_medal_shown(c: &mut Cpu) {
     let stage = (ENABLED.load(Ordering::Relaxed) && MEDALS_ON.load(Ordering::Relaxed) && matches!(lr, 0x804a_9654 | 0x8045_e530) && Mem::is_ram(name, 1)).then(|| c.mem.read_cstr(name, 64));
     orig_fn_804d2b20(c);
     if let Some(stage) = stage {
-        c.r[3] = comet_there(&stage) as u32;
+        c.r[3] = comet_there(c, &stage) as u32;
     }
     c.lr = lr;
 }
@@ -1326,12 +1347,12 @@ pub fn hle_ap_medal_shown(c: &mut Cpu) {
 #[unsafe(no_mangle)]
 pub fn hle_ap_comet_flag(c: &mut Cpu) {
     let lr = c.lr;
-    let stage = (ENABLED.load(Ordering::Relaxed) && MEDALS_ON.load(Ordering::Relaxed) && Mem::is_ram(c.r[3], 1)).then(|| c.mem.read_cstr(c.r[3], 64));
+    let stage = (ENABLED.load(Ordering::Relaxed) && (MEDALS_ON.load(Ordering::Relaxed) || COMET_SAVED_MODE.load(Ordering::Relaxed)) && Mem::is_ram(c.r[3], 1)).then(|| c.mem.read_cstr(c.r[3], 64));
     orig_fn_804d2bf0(c);
     if let Some(stage) = stage {
         if let Some(data) = select_data(&stage) {
-            if data.comet_all || !data.comet_own.is_empty() {
-                c.r[3] = comet_there(&stage) as u32;
+            if data.comet_all || !data.comet_own.is_empty() || !data.comet_saved.is_empty() {
+                c.r[3] = comet_there(c, &stage) as u32;
             }
         }
     }
@@ -1340,7 +1361,7 @@ pub fn hle_ap_comet_flag(c: &mut Cpu) {
 
 /// The star `n` of the galaxy is on the select: taken, or one the player can go for (it is a place of this game, and the game's own test
 /// says it is open: the comet only with its medal, the Green Stars from the start).
-fn select_visible(_c: &mut Cpu, acc: u32, stage: &str, data: &SelectData, n: u32, green: bool) -> bool {
+fn select_visible(c: &mut Cpu, acc: u32, stage: &str, data: &SelectData, n: u32, green: bool) -> bool {
     if data.absent.contains(&n) {
         return false;
     }
@@ -1348,7 +1369,7 @@ fn select_visible(_c: &mut Cpu, acc: u32, stage: &str, data: &SelectData, n: u32
     if green {
         return GREEN_SELECT.load(Ordering::Relaxed);
     }
-    if data.comet_own.contains(&n) && !comet_there(stage) {
+    if (data.comet_own.contains(&n) || data.comet_saved.contains(&n)) && !comet_there(c, stage) {
         return false;
     }
     // The game's own test (`isOpenScenario`) is not asked for the stars that are places of this game: it says no to a star that its story
@@ -1509,12 +1530,24 @@ pub fn hle_ap_medals(c: &mut Cpu) {
 /// `GameDataFunction::onGalaxyFlagTicoCoin(galaxy)`: the Comet Medal of the galaxy is saved. It is a check of the multiworld.
 #[unsafe(no_mangle)]
 pub fn hle_ap_medal_taken(c: &mut Cpu) {
-    let name = c.r[3];
+    let (name, lr) = (c.r[3], c.lr);
     let stage = (ENABLED.load(Ordering::Relaxed) && MEDALS_ON.load(Ordering::Relaxed)).then(|| c.mem.read_cstr(name, 64));
+    // The game's own medals: the first time the medal of a galaxy is saved, its comet opens (the client says so).
+    let own = (stage.is_none() && ENABLED.load(Ordering::Relaxed) && COMET_SAVED_MODE.load(Ordering::Relaxed) && Mem::is_ram(name, 1)).then(|| c.mem.read_cstr(name, 64));
+    let was = own.as_ref().map(|s| medal_saved(c, s));
+    c.r[3] = name;
     orig_fn_804d2af0(c);
+    if let (Some(stage), Some(false)) = (own, was) {
+        if let Some(g) = shared().galaxies.iter().find(|g| g.internal == stage) {
+            if SELECT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&stage)).is_some_and(|d| !d.comet_saved.is_empty()) {
+                sb4_look::notices::push(sb4_look::notices::Kind::Info, format!("Comet Medal of {}: its comet is open", g.name));
+            }
+        }
+    }
     if let Some(stage) = stage {
         star_taken(&stage, MEDAL_SCENARIO);
     }
+    c.lr = lr;
 }
 
 /// The game gives a bronze star: only written down.
