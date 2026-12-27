@@ -51,7 +51,13 @@ fn build(disc: &Path, work: &Path) -> Result<PathBuf, String> {
     // The medal in the stages.
     match patched(disc, crate::medal_model::ARCHIVE, crate::medal_model::patch) {
         Ok(bytes) => {
-            std::fs::write(files.join("TicoCoin.arc"), bytes).map_err(|e| e.to_string())?;
+            std::fs::write(files.join("TicoCoin.arc"), &bytes).map_err(|e| e.to_string())?;
+            // The game's own medal, packed the same way (so of the same size): put in the mod's place when the seed leaves the medals vanilla.
+            if let Ok(original) = patched(disc, crate::medal_model::ARCHIVE, |_| Ok(())) {
+                if original.len() == bytes.len() && std::fs::write(dir.join("TicoCoin.original.arc"), &original).is_ok() {
+                    let _ = MODEL_FILES.set((files.join("TicoCoin.arc"), dir.join("TicoCoin.original.arc"), bytes));
+                }
+            }
             lines.push_str(&format!("    <file external=\"TicoCoin.arc\" disc=\"/{}\" />\n", crate::medal_model::ARCHIVE));
         }
         Err(why) => eprintln!("[medal model] the game's medal is kept: {why}"),
@@ -64,6 +70,19 @@ fn build(disc: &Path, work: &Path) -> Result<PathBuf, String> {
     );
     std::fs::write(dir.join("riivolution/archipelago-medal.xml"), xml).map_err(|e| e.to_string())?;
     Ok(dir)
+}
+
+/// The mod's medal model, the game's own (in a file next to it) and the mod's bytes.
+static MODEL_FILES: std::sync::OnceLock<(PathBuf, PathBuf, Vec<u8>)> = std::sync::OnceLock::new();
+
+/// The medal of the stages: with the Archipelago logo (`custom`) or the game's own. The mod's file is written again with the one wanted,
+/// which is of the same size; the stages that load afterwards have it. Does nothing when the mod's medal was not made.
+pub fn set_model(custom: bool) {
+    let Some((target, original, bytes)) = MODEL_FILES.get() else { return };
+    let result = if custom { std::fs::write(target, bytes) } else { std::fs::copy(original, target).map(|_| ()) };
+    if let Err(e) = result {
+        eprintln!("[medal model] the medal of the stages could not be changed: {e}");
+    }
 }
 
 /// The medal's picture with the logo, 40x40 RGB5A3 (3200 bytes), once made.

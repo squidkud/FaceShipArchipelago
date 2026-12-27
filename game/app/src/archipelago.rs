@@ -1064,7 +1064,12 @@ fn set_select(slot_data: &sb4_archipelago::serde_json::Value) {
     // (A seed from before the key was in the slot data: with the Green Stars alone no Power Star is a place of the game, so Bowser's Galaxy
     // Generator has no first star.)
     let no_power_stars = map.get("VsKoopaLv3Galaxy").is_some_and(|d| d.absent.contains(&1));
-    COMET_SAVED_MODE.store(slot_data.get("comet_vanilla").and_then(|v| v.as_bool()).unwrap_or(false), Ordering::Relaxed);
+    let vanilla = slot_data.get("comet_vanilla").and_then(|v| v.as_bool()).unwrap_or(false);
+    COMET_SAVED_MODE.store(vanilla, Ordering::Relaxed);
+    // With the medals left to the game, the stages have the game's medal (and its picture); else the one with the Archipelago logo.
+    if MODEL_CUSTOM.swap(!vanilla, Ordering::Relaxed) == vanilla {
+        crate::medal_icon::set_model(!vanilla);
+    }
     GREEN_ONLY.store(slot_data.get("stars_with_green").and_then(|v| v.as_bool()).unwrap_or(no_power_stars), Ordering::Relaxed);
     GREEN_SELECT.store(slot_data.get("green_select").and_then(|v| v.as_bool()).unwrap_or(false), Ordering::Relaxed);
     *SELECT.lock().unwrap_or_else(|e| e.into_inner()) = (!map.is_empty()).then_some(map);
@@ -2332,12 +2337,17 @@ pub fn draw_own_picture(c: &mut Cpu, this: u32) {
     }
 }
 
+/// The medal of the stages is the one with the logo (as the mod made it) or the game's.
+static MODEL_CUSTOM: AtomicBool = AtomicBool::new(true);
 /// The texture of the medal with the logo (`MR::createLytTexMap`), made once.
 static LOGO_TEXMAP: AtomicU32 = AtomicU32::new(0);
 
 /// The stage's own medal indicator shows the medal with the Archipelago logo, not the game's: its picture pane is given that texture.
 /// The counters keep the game's medal.
 fn own_picture(c: &mut Cpu, own: u32) {
+    if COMET_SAVED_MODE.load(Ordering::Relaxed) {
+        return; // the medals are the game's own: so is the picture
+    }
     let mut texture = LOGO_TEXMAP.load(Ordering::Relaxed);
     if texture == 0 {
         let Some(pixels) = crate::medal_icon::picture() else {
