@@ -1187,12 +1187,24 @@ const PLAIN_RETURN_DEMO: &[u8] = b"\x83p\x83\x8f\x81[\x83X\x83^\x81[\x8bA\x8a\xd
 /// Where the game keeps the name of the plain return (its data, in the same table as the one of the presentation).
 const PLAIN_RETURN_DEMO_AT: u32 = 0x80680dc4;
 
+/// The conversation that follows the return of the stars when a new inhabitant has come (Lubba speaks, the camera looks at him): the names of
+/// its event ("顔惑星注目会話イベント301") and of its demo ("注目会話デモ"), Shift-JIS.
+const NPC_TALK_EVENT: &[u8] = b"\x8a\xe7\x98f\x90\xaf\x92\x8d\x96\xda\x89\xef\x98b\x83C\x83x\x83\x93\x83g";
+const NPC_TALK_DEMO: &[u8] = b"\x92\x8d\x96\xda\x89\xef\x98b\x83f\x83\x82";
+
 /// `DemoStartRequestUtil::startDemoSystem(object, name, ...)`, where every start of a cutscene goes through: the return of the stars with the presentation of a new inhabitant is started as the plain return (the
 /// same actors are registered for both), so that the stars come back without Lubba coming to speak.
 #[unsafe(no_mangle)]
 pub fn hle_ap_try_start_demo(c: &mut Cpu) {
     if ENABLED.load(Ordering::Relaxed) && Mem::is_ram(c.r[4], 1) {
         journal(format!("a cutscene starts: {} (from {:#x})", raw_name(c, c.r[4]), c.lr), true);
+    }
+    if ENABLED.load(Ordering::Relaxed) && SKIP_INTRO.load(Ordering::Relaxed) && Mem::is_ram(c.r[4], 32) {
+        let name = c.mem.read_bytes(c.r[4], 32);
+        if name.starts_with(NPC_TALK_EVENT) || name.starts_with(NPC_TALK_DEMO) {
+            journal(format!("the conversation about a new inhabitant is not started ({})", raw_name(c, c.r[4])), true);
+            return;
+        }
     }
     if ENABLED.load(Ordering::Relaxed) && SKIP_INTRO.load(Ordering::Relaxed) && Mem::is_ram(c.r[4], NPC_RETURN_DEMO.len() as u32) && Mem::is_ram(PLAIN_RETURN_DEMO_AT, PLAIN_RETURN_DEMO.len() as u32) {
         if c.mem.read_bytes(c.r[4], NPC_RETURN_DEMO.len() as u32) == NPC_RETURN_DEMO && c.mem.read_bytes(PLAIN_RETURN_DEMO_AT, PLAIN_RETURN_DEMO.len() as u32) == PLAIN_RETURN_DEMO {
