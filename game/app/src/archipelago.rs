@@ -195,6 +195,7 @@ unsafe extern "Rust" {
     /// `MR::tryFrameToBlankCinemaFrame()`.
     /// The game's test of whether the cutscene being played is skipped now (A pressed, and the cutscene seen before).
     safe fn orig_fn_80020690(c: &mut Cpu);
+    safe fn orig_fn_8001f790(c: &mut Cpu);
     safe fn orig_fn_80057cd0(c: &mut Cpu);
     safe fn orig_fn_804d2d90(c: &mut Cpu);
     safe fn orig_fn_80024cc0(c: &mut Cpu);
@@ -1177,6 +1178,26 @@ pub fn hle_ap_panel_comet_flag(c: &mut Cpu) {
         return;
     }
     orig_fn_80024f60(c);
+}
+
+/// The name of the return of the stars with the presentation of a new inhabitant of the ship ("パワースター帰還[NPC紹介]": Lubba comes to
+/// speak and takes Mario to the other side of the ship), and the name of the plain return, whose text is the start of the first (Shift-JIS).
+const NPC_RETURN_DEMO: &[u8] = b"\x83p\x83\x8f\x81[\x83X\x83^\x81[\x8bA\x8a\xd2[NPC\x8f\xd0\x89\xee]\0";
+const PLAIN_RETURN_DEMO: &[u8] = b"\x83p\x83\x8f\x81[\x83X\x83^\x81[\x8bA\x8a\xd2\0";
+/// Where the game keeps the name of the plain return (its data, in the same table as the one of the presentation).
+const PLAIN_RETURN_DEMO_AT: u32 = 0x80680dc4;
+
+/// `MR::tryStartDemo(actor, name)`: the return of the stars with the presentation of a new inhabitant is started as the plain return (the
+/// same actors are registered for both), so that the stars come back without Lubba coming to speak.
+#[unsafe(no_mangle)]
+pub fn hle_ap_try_start_demo(c: &mut Cpu) {
+    if ENABLED.load(Ordering::Relaxed) && SKIP_INTRO.load(Ordering::Relaxed) && Mem::is_ram(c.r[4], NPC_RETURN_DEMO.len() as u32) && Mem::is_ram(PLAIN_RETURN_DEMO_AT, PLAIN_RETURN_DEMO.len() as u32) {
+        if c.mem.read_bytes(c.r[4], NPC_RETURN_DEMO.len() as u32) == NPC_RETURN_DEMO && c.mem.read_bytes(PLAIN_RETURN_DEMO_AT, PLAIN_RETURN_DEMO.len() as u32) == PLAIN_RETURN_DEMO {
+            journal("the return of the stars with a presentation by Lubba starts as the plain return".to_string(), true);
+            c.r[4] = PLAIN_RETURN_DEMO_AT;
+        }
+    }
+    orig_fn_8001f790(c);
 }
 
 /// `ScenarioSelectLayout::exeAppearCometWarning`: the "comet detected" notice that shows when a galaxy's select opens. With the multiworld
