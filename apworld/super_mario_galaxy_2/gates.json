@@ -300,32 +300,22 @@
   "YosshiHomeGalaxy": [],
   "VsKoopaJrLv1Galaxy": [
    "YosshiHomeGalaxy",
-   "IslandFleetGalaxy",
-   "RedBlueExGalaxy",
    "MokumokuValleyGalaxy",
-   "DigMineGalaxy",
-   "AbekobeGalaxy"
+   "DigMineGalaxy"
   ],
   "IslandFleetGalaxy": [],
   "RedBlueExGalaxy": [
-   "YosshiHomeGalaxy",
-   "IslandFleetGalaxy"
+   "YosshiHomeGalaxy"
   ],
   "MokumokuValleyGalaxy": [
    "YosshiHomeGalaxy",
-   "IslandFleetGalaxy",
-   "RedBlueExGalaxy",
    "DigMineGalaxy"
   ],
   "DigMineGalaxy": [
-   "YosshiHomeGalaxy",
-   "IslandFleetGalaxy"
+   "YosshiHomeGalaxy"
   ],
   "AbekobeGalaxy": [
    "YosshiHomeGalaxy",
-   "IslandFleetGalaxy",
-   "RedBlueExGalaxy",
-   "MokumokuValleyGalaxy",
    "DigMineGalaxy"
   ],
   "HomeCenterGalaxy": [],
@@ -336,88 +326,35 @@
    "HomeCenterGalaxy"
   ],
   "JungleGliderGalaxy": [
-   "HomeCenterGalaxy",
-   "BigWaterFallGalaxy",
-   "GoroRockGalaxy"
+   "HomeCenterGalaxy"
   ],
   "StarCreekGalaxy": [
-   "HomeCenterGalaxy",
-   "BigWaterFallGalaxy",
-   "GoroRockGalaxy"
+   "HomeCenterGalaxy"
   ],
   "FlowerHighlandGalaxy": [
-   "HomeCenterGalaxy",
-   "BigWaterFallGalaxy",
-   "GoroRockGalaxy"
+   "HomeCenterGalaxy"
   ],
   "VsKoopaLv1Galaxy": [
-   "HomeCenterGalaxy",
-   "BigWaterFallGalaxy",
-   "GoroRockGalaxy",
-   "JungleGliderGalaxy",
-   "StarCreekGalaxy",
-   "FlowerHighlandGalaxy"
+   "HomeCenterGalaxy"
   ],
   "BigTree2Galaxy": [],
-  "GhostConveyorGalaxy": [
-   "BigTree2Galaxy",
-   "CloudGardenGalaxy"
-  ],
+  "GhostConveyorGalaxy": [],
   "TimerSwitchingPlatformGalaxy": [
-   "BigTree2Galaxy",
-   "GhostConveyorGalaxy",
-   "CloudGardenGalaxy",
-   "WhiteSnowGalaxy"
+   "GhostConveyorGalaxy"
   ],
   "CloudGardenGalaxy": [],
-  "WhiteSnowGalaxy": [
-   "BigTree2Galaxy",
-   "CloudGardenGalaxy"
-  ],
+  "WhiteSnowGalaxy": [],
   "TamakoroPlanetGalaxy": [
-   "BigTree2Galaxy",
-   "GhostConveyorGalaxy",
-   "CloudGardenGalaxy",
    "WhiteSnowGalaxy"
   ],
-  "KoopaJrLv2Galaxy": [
-   "BigTree2Galaxy",
-   "GhostConveyorGalaxy",
-   "CloudGardenGalaxy",
-   "WhiteSnowGalaxy"
-  ],
+  "KoopaJrLv2Galaxy": [],
   "BigGalaxy": [],
-  "MysteryCandyGalaxy": [
-   "BigGalaxy"
-  ],
-  "OmoteuLandGalaxy": [
-   "BigGalaxy"
-  ],
-  "HoneyBeeVillageGalaxy": [
-   "BigGalaxy",
-   "MysteryCandyGalaxy",
-   "OmoteuLandGalaxy"
-  ],
-  "TropicalResortGalaxy": [
-   "BigGalaxy",
-   "MysteryCandyGalaxy",
-   "OmoteuLandGalaxy",
-   "HoneyBeeVillageGalaxy"
-  ],
-  "WanwanFactoryGalaxy": [
-   "BigGalaxy",
-   "MysteryCandyGalaxy",
-   "OmoteuLandGalaxy",
-   "HoneyBeeVillageGalaxy"
-  ],
-  "VsKoopaGravityGalaxy": [
-   "BigGalaxy",
-   "MysteryCandyGalaxy",
-   "OmoteuLandGalaxy",
-   "HoneyBeeVillageGalaxy",
-   "TropicalResortGalaxy",
-   "WanwanFactoryGalaxy"
-  ],
+  "MysteryCandyGalaxy": [],
+  "OmoteuLandGalaxy": [],
+  "HoneyBeeVillageGalaxy": [],
+  "TropicalResortGalaxy": [],
+  "WanwanFactoryGalaxy": [],
+  "VsKoopaGravityGalaxy": [],
   "ThunderFleetGalaxy": [],
   "ChallengeGliderGalaxy": [
    "ThunderFleetGalaxy"
@@ -435,42 +372,26 @@
    "ThunderFleetGalaxy"
   ],
   "VsKoopaJrLv3Galaxy": [
-   "ThunderFleetGalaxy",
-   "ChallengeGliderGalaxy",
-   "TeresaLabyrinthGalaxy",
-   "QuicksandGalaxy",
-   "ChaosGravityGalaxy",
-   "KachikochiLavaGalaxy"
+   "ThunderFleetGalaxy"
   ],
   "MemoryRoadGalaxy": [
-   "TwisterTowerGalaxy",
-   "AncientExcavationGalaxy"
+   "TwisterTowerGalaxy"
   ],
   "TwisterTowerGalaxy": [],
   "AncientExcavationGalaxy": [
    "TwisterTowerGalaxy"
   ],
   "LongForCastleGalaxy": [
-   "MemoryRoadGalaxy",
-   "TwisterTowerGalaxy",
-   "AncientExcavationGalaxy"
+   "TwisterTowerGalaxy"
   ],
   "MagicGalaxy": [
-   "MemoryRoadGalaxy",
-   "TwisterTowerGalaxy",
-   "AncientExcavationGalaxy"
+   "TwisterTowerGalaxy"
   ],
   "UnderGroundDangeonGalaxy": [
-   "MemoryRoadGalaxy",
-   "TwisterTowerGalaxy",
-   "AncientExcavationGalaxy"
+   "TwisterTowerGalaxy"
   ],
   "VsKoopaLv3Galaxy": [
-   "MemoryRoadGalaxy",
-   "TwisterTowerGalaxy",
-   "AncientExcavationGalaxy",
-   "MagicGalaxy",
-   "UnderGroundDangeonGalaxy"
+   "TwisterTowerGalaxy"
   ],
   "SwitchMoveBlockGalaxy": [
    "TamakoroSliderGalaxy",

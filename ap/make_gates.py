@@ -200,9 +200,9 @@ def main():
                     if point in reach_with(combo):
                         found.append(ids_of)
             needs[name] = found
-        # The galaxies before a galaxy (all that is nearer to the start on the map, and reached through barriers the galaxy's own road
-        # passes as well): the roads open one galaxy after the other, so the one before must be cleared, and with the roads going either way
-        # the safe thing is to ask every galaxy before it.
+        # The galaxies before a galaxy (those nearer to the start on the map that every road to it goes by, and reached through barriers the
+        # galaxy's own road passes as well): the roads open one galaxy after the other, so the one before must be cleared. A galaxy that a
+        # road goes round (a branch that leads to the galaxy another way) is not one of them.
         depth, todo = {entry: 0}, [entry]
         while todo:
             u = todo.pop(0)
@@ -217,6 +217,8 @@ def main():
             for other, other_point in galaxies:
                 if other == name or depth.get(other_point, 99) >= depth.get(point, 99):
                     continue
+                if point in reach(other_point):
+                    continue  # a road to the galaxy goes round it: it does not have to be cleared
                 if any(set(w) <= m for w in (needs[other] or [[]]) for m in mine):
                     list_before.append(other)
             before[name] = list_before
