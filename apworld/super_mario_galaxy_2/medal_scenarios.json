@@ -29,19 +29,243 @@
  "CloudGardenGalaxy": [
   1
  ],
+ "DigMineGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "DimensionBigCastleGalaxy": [
+  1
+ ],
+ "FlowerHighlandGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "GhostConveyorGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "GoroRockGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5,
+  6
+ ],
  "HomeCenterGalaxy": [
   1
+ ],
+ "HoneyBeeVillageGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "IslandFleetGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "JungleGliderGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "KachikochiLavaGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5,
+  6
+ ],
+ "KingOfKingsGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "KoopaJrLv2Galaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "LongForCastleGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "MadnessOnimasuGalaxy": [
+  1,
+  2,
+  3,
+  4
  ],
  "MagicGalaxy": [
   1
  ],
+ "MarioOnMarioGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "MemoryRoadGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
  "MokumokuValleyGalaxy": [
   1
+ ],
+ "MysteryCandyGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "OmoteuLandGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5,
+  6
+ ],
+ "QuicksandGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5,
+  6
+ ],
+ "RedBlueExGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "SecretAthleticGalaxy": [
+  1,
+  2,
+  3,
+  4
  ],
  "StarCreekGalaxy": [
   1
  ],
+ "SwitchMoveBlockGalaxy": [
+  1,
+  2,
+  3
+ ],
+ "TamakoroPlanetGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "TamakoroSliderGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "ThunderFleetGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "TimerSwitchingPlatformGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "TropicalResortGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "TwisterTowerGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "UnderGroundDangeonGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "VsKoopaGravityGalaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
  "VsKoopaJrLv1Galaxy": [
   1
+ ],
+ "VsKoopaJrLv3Galaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "VsKoopaLv1Galaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "VsKoopaLv3Galaxy": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "WanwanFactoryGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "WhiteSnowGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "YosshiHomeGalaxy": [
+  1,
+  2,
+  3,
+  4,
+  5,
+  6
  ]
 }

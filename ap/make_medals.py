@@ -91,6 +91,18 @@ def main():
             r["ScenarioNo"] for r in table
             if any(layer == "Common" or (layer.startswith("Layer") and r.get(c, 0) >> (ord(layer[5]) - 65) & 1) for c, v in layers.items() for layer in v)
         )
+    # What the player found by hand (`medal_greens.json`: the Green Stars of a galaxy, counted from 1, in which the medal can be taken):
+    # the galaxies that are not found by name take every star that is no Green Star, and those Green Stars. The Grandmaster Galaxy has
+    # it in its first star only.
+    by_hand = json.loads((HERE / "medal_greens.json").read_text(encoding="utf-8"))
+    for galaxy, greens in by_hand.items():
+        kinds = data["kinds"][galaxy]
+        green_numbers = sorted(int(n) for n, k in kinds.items() if k["type"] == "Green")
+        plain = [int(n) for n, k in kinds.items() if k["type"] != "Green"]
+        if galaxy == "DimensionBigCastleGalaxy":
+            out[galaxy] = [1]
+        else:
+            out[galaxy] = sorted(plain + [green_numbers[i - 1] for i in greens])
     Path(sys.argv[2]).write_text(json.dumps(out, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     print(f"{len(out)} galaxies with a medal found by name, written to {sys.argv[2]}")
     return 0
