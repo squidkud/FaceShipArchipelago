@@ -32,7 +32,7 @@ Mario Galaxy 2 dans un multiworld. Il suppose que vous avez déjà fait tourner 
   « seuils du jeu », le monde S demande toutes les Étoiles de Puissance : c'est une hypothèse, pas lu dans le jeu.
 - **Toujours actifs** (pas des options, écrits dans les données du slot, pas encore appliqués par le jeu) : une
   sauvegarde neuve démarre directement dans le vaisseau, sans l'intro, et la porte de Luigi est ouverte.
-- **Transformations à débloquer** (`unlock_transformations`) : voir plus bas. La logique du générateur en tient compte : chaque étoile (Green Stars comprises) qui demande une forme verrouillée n'est accessible qu'avec son objet (`STAR_FORMS` dans l'APWorld).
+- **Transformations à débloquer** (`unlock_transformations`) : voir plus bas. La logique du générateur en tient compte : chaque étoile (Green Stars comprises) qui demande une forme verrouillée n'est accessible qu'avec son objet (`ap/difficulty_*.csv` → `difficulty.json`, selon l'option `difficulty`).
 
 **Jouez un multiworld sur une sauvegarde à part** : les étoiles déjà prises dans une sauvegarde normale seraient
 envoyées comme emplacements.

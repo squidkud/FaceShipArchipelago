@@ -218,6 +218,12 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
                         needs.push(name.to_string());
                     }
                 }
+                // A star only Mario, or only Luigi, can do at this difficulty (the sheet of the levels): the tracker says who.
+                if state != StarState::Done {
+                    if let Some(who) = entry.and_then(|e| e.pointer(&format!("/who/{n}"))).and_then(Value::as_str) {
+                        needs.push(who.to_string());
+                    }
+                }
                 stars.push(StarView { green: n > count - greens, medal: false, state, needs });
             }
             // The Comet Medal of the galaxy, when the multiworld has the medals: one more place after the stars.
@@ -260,6 +266,11 @@ pub fn view(slot_data: &Value, locked_forms: &[String], have: &Have) -> View {
                         needs.push(format!("clear {} first (the road to it opens through it)", uncleared.join(", ")));
                     }
                     needs.extend(medal_forms.iter().filter(|name| !have.items.contains(**name)).map(|name| name.to_string()));
+                }
+                if state != StarState::Done {
+                    if let Some(who) = entry.and_then(|e| e.get("medal_who")).and_then(Value::as_str) {
+                        needs.push(who.to_string());
+                    }
                 }
                 stars.push(StarView { green: false, medal: true, state, needs });
             }
@@ -341,5 +352,22 @@ mod tests {
         let v = view(&data(), &["Yoshi".to_string()], &have);
         let yoshi = &v.worlds[0].galaxies[1].stars;
         assert_eq!((yoshi[0].state, yoshi[1].state, yoshi[5].state), (StarState::Locked, StarState::Doable, StarState::Locked));
+    }
+
+    #[test]
+    fn a_star_only_luigi_can_do_says_so() {
+        let mut data = data();
+        data["tracker"]["galaxies"]["IslandFleetGalaxy"]["who"] = json!({"2": "Luigi only"});
+        data["tracker"]["galaxies"]["IslandFleetGalaxy"]["medal_who"] = json!("Luigi only");
+        data["tracker"]["galaxies"]["IslandFleetGalaxy"]["medal_forms"] = json!([]);
+        let items: HashSet<String> = HashSet::new();
+        let checked: HashSet<i64> = [shared().location_id("IslandFleetGalaxy", 1).unwrap()].into();
+        let have = Have { stars: 0, green: 0, medals: 0, items: &items, checked: &checked };
+        let v = view(&data, &["Yoshi".to_string()], &have);
+        let sky = &v.worlds[0].galaxies[0].stars;
+        assert_eq!(sky[0].needs, Vec::<String>::new()); // done: nothing to say
+        assert!(sky[1].needs.iter().any(|n| n == "Luigi only"));
+        assert!(!sky[2].needs.iter().any(|n| n == "Luigi only"));
+        assert!(sky.last().unwrap().medal && sky.last().unwrap().needs.iter().any(|n| n == "Luigi only"));
     }
 }

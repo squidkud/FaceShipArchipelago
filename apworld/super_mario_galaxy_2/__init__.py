@@ -22,6 +22,7 @@ SHARED = _load("shared.json")
 DATA = _load("galaxy_data.json")
 MEDAL_SCENARIOS = _load("medal_scenarios.json")  # the scenarios in which a galaxy's Comet Medal can be taken (ap/make_medals.py)
 GATES = _load("gates.json")  # the star barriers of the world maps (ap/make_gates.py)
+DIFFICULTY = _load("difficulty.json")  # what the stars and the medals need at each level (ap/make_difficulty.py)
 
 GAME = SHARED["game"]
 ITEM_BASE = SHARED["item_base"]
@@ -67,68 +68,28 @@ KEY_NAMES = {world: f"{name} Key" for world, name in WORLD_NAMES.items()}
 TRANSFORMATIONS = ["Bee Mushroom", "Boo Mushroom", "Spring Mushroom", "Fire Flower", "Rock Mushroom", "Cloud Flower", "Rainbow Star",
                    "Yoshi", "Dash Pepper", "Blimp Fruit", "Bulb Berry", "Spin Drill"]
 
-# What each star needs when its form is locked (`unlock_transformations`), by galaxy and scenario (1..n, the Green Stars are the last ones).
-# Mario Wiki's order of the missions is the one of the scenarios. `all` stands for every scenario of the galaxy.
-_B, _BO, _SP, _FI, _RO, _CL, _RA, _YO, _DA, _BL, _BU, _DR = ("Bee Mushroom", "Boo Mushroom", "Spring Mushroom", "Fire Flower", "Rock Mushroom",
-    "Cloud Flower", "Rainbow Star", "Yoshi", "Dash Pepper", "Blimp Fruit", "Bulb Berry", "Spin Drill")
-STAR_FORMS: Dict[str, Dict[Any, List[str]]] = {
-    "YosshiHomeGalaxy": {1: [_YO], 2: [_YO], 3: [_RA], 6: [_YO]},
-    "DigMineGalaxy": {"all": [_DR]},
-    "MokumokuValleyGalaxy": {1: [_CL], 2: [_CL], 4: [_CL], 5: [_CL], 6: [_CL]},
-    "AbekobeGalaxy": {"all": [_FI]},
-    "HomeCenterGalaxy": {3: [_CL]},
-    "BigWaterFallGalaxy": {"all": [_YO, _DA]},
-    "GoroRockGalaxy": {1: [_RO], 2: [_RO], 3: [_RO], 4: [_RO], 6: [_RO]},
-    "FlowerHighlandGalaxy": {1: [_B], 3: [_B], 4: [_B]},
-    "BigTree2Galaxy": {1: [_YO, _BL], 4: [_YO, _BL], 5: [_YO, _BL]},
-    "CloudGardenGalaxy": {1: [_CL], 3: [_CL], 4: [_CL], 5: [_CL], 6: [_CL]},
-    "GhostConveyorGalaxy": {1: [_YO, _BU]},
-    "WhiteSnowGalaxy": {1: [_FI], 4: [_FI], 5: [_FI], 2: [_RO]},
-    "KoopaJrLv2Galaxy": {"all": [_YO]},
-    "OmoteuLandGalaxy": {2: [_DR], 3: [_DR]},
-    "TropicalResortGalaxy": {1: [_YO, _BL], 3: [_YO, _DA], 4: [_YO], 5: [_YO], 2: [_CL], 6: [_CL]},
-    "WanwanFactoryGalaxy": {2: [_SP], 6: [_SP]},
-    "MysteryCandyGalaxy": {"all": [_YO, _BU]},
-    "HoneyBeeVillageGalaxy": {1: [_B], 3: [_B], 4: [_B]},
-    "QuicksandGalaxy": {1: [_FI]},
-    "KachikochiLavaGalaxy": {2: [_RA], 4: [_CL], 6: [_CL]},
-    "TeresaLabyrinthGalaxy": {2: [_BO]},
-    "ChaosGravityGalaxy": {2: [_FI]},
-    "VsKoopaJrLv3Galaxy": {1: [_CL], 2: [_CL]},
-    "TwisterTowerGalaxy": {2: [_RO], 3: [_RO], 6: [_RO]},
-    "LongForCastleGalaxy": {2: [_CL], 3: [_CL], 6: [_CL]},
-    "MemoryRoadGalaxy": {1: [_YO, _BL], 3: [_YO, _BL], 4: [_YO, _BL]},
-    "VsKoopaLv3Galaxy": {1: [_DR, _YO, _DA, _CL], 2: [_DR, _YO, _DA, _CL], 4: [_DR, _CL]},
-    "SecretAthleticGalaxy": {3: [_CL], 4: [_CL]},
-    "DimensionBigCastleGalaxy": {"all": [_YO, _CL]},
-    "MagicGalaxy": {"all": [_FI]},  # Battle Belt: every star asks to beat all the enemies
-}
+# What each star and each Comet Medal needs when a form is locked (`unlock_transformations`), by difficulty level: `difficulty.json`, built by
+# ap/make_difficulty.py from the sheet of the levels (the stars are the scenarios 1..n of a galaxy, the Green Stars the last ones).
+DIFFICULTY_SHEET = "https://docs.google.com/spreadsheets/d/197KNKaFVw_Te--0refuHChMA2M7nwp0pLu4POuemygc/edit?usp=sharing"
+DIFFICULTY_LEVELS = ["beginner", "intermediate", "advanced", "expert"]
 
 
-def forms_for(internal: str, scenario: int) -> List[str]:
-    rule = STAR_FORMS.get(internal, {})
-    return rule.get("all", []) + rule.get(scenario, [])
+def forms_for(internal: str, scenario: int, level: str = "beginner") -> List[str]:
+    return DIFFICULTY[level]["stars"].get(internal, {}).get(str(scenario), [])
 
 
-# What each Comet Medal needs when a form is locked (`unlock_transformations`), by galaxy: the forms that take the medal of the galaxy.
-# Same names as STAR_FORMS. To fill in: a galaxy that is not here has a medal that anyone can take.
-MEDAL_FORMS: Dict[str, List[str]] = {
-    # The other galaxies (Sky Station, Yoshi Star, Flip-Swap, Rightside Down, ...) have a medal that anyone can take.
-    "DigMineGalaxy": [_DR],  # Spin-Dig
-    "MokumokuValleyGalaxy": [_CL],  # Fluffy Bluff
-    "BigWaterFallGalaxy": [_YO, _DA],  # Hightail Falls
-    "GoroRockGalaxy": [_RO],  # Boulder Bowl
-    "FlowerHighlandGalaxy": [_B],  # Honeybloom
-    "BigTree2Galaxy": [_YO, _BL],  # Tall Trunk
-    "CloudGardenGalaxy": [_CL],  # Cloudy Court
-    "WhiteSnowGalaxy": [_FI],  # Freezy Flake
-    "KoopaJrLv2Galaxy": [_YO],  # Bowser Jr.'s Fearsome Fleet
-    "MysteryCandyGalaxy": [_YO, _BU],  # Sweet Mystery
-    "HoneyBeeVillageGalaxy": [_B],  # Honeyhop
-    "MemoryRoadGalaxy": [_YO, _BL],  # Flash Black
-    "VsKoopaLv3Galaxy": [_DR, _CL, _YO, _DA],  # Bowser's Galaxy Generator
-    "DimensionBigCastleGalaxy": [_YO, _CL],  # Grandmaster
-}
+def medal_forms_for(internal: str, level: str = "beginner") -> List[str]:
+    return DIFFICULTY[level]["medals"].get(internal, [])
+
+
+def who_for(internal: str, scenario: int, level: str = "beginner") -> str:
+    """'Luigi only' when only Luigi can do the star at this level, else ''."""
+    return DIFFICULTY[level]["who"].get(internal, {}).get(str(scenario), "")
+
+
+def medal_who_for(internal: str, level: str = "beginner") -> str:
+    return DIFFICULTY[level]["medal_who"].get(internal, "")
+
 
 BOWSER_GENERATOR = "VsKoopaLv3Galaxy"  # the end of the normal game
 GRANDMASTER = "DimensionBigCastleGalaxy"  # the end of the special world
@@ -420,6 +381,22 @@ class UnlockTransformations(OptionSet):
     default = frozenset()
 
 
+class Difficulty(Choice):
+    """How hard the logic is: the higher the level, the harder the game. The level decides what each star and each Comet Medal needs when a
+    transformation is locked (`unlock_transformations`): from Beginner to Expert the logic asks for fewer forms, because it expects you to get
+    past them with tricks (a star that needs Yoshi and the Blimp Fruit at Beginner can need only Yoshi at Intermediate, and nothing at Advanced).
+    A few stars and medals at the top levels can only be done as Luigi: the in-game tracker says so.
+    beginner (default), intermediate, advanced, expert.
+    What every star and every medal needs at each level is in this sheet:
+    https://docs.google.com/spreadsheets/d/197KNKaFVw_Te--0refuHChMA2M7nwp0pLu4POuemygc/edit?usp=sharing"""
+    display_name = "Difficulty"
+    option_beginner = 0
+    option_intermediate = 1
+    option_advanced = 2
+    option_expert = 3
+    default = 0
+
+
 class TrapPercentage(Range):
     """Of the items that fill your own world's locations after the stars, the share that are traps (a trap that cannot start yet, because
     Mario is hurt or in a cutscene, waits until it can). Fire (Mario burns), Shock (an electric shock), Freeze (Mario is frozen) and Spike
@@ -524,6 +501,7 @@ class SMG2Options(PerGameCommonOptions):
     hungry_lumas: HungryLumas
     hungry_luma_requirements: HungryLumaRequirements
     unlock_transformations: UnlockTransformations
+    difficulty: Difficulty
     trap_percentage: TrapPercentage
     trap_types: TrapTypes
     comet_medals: CometMedals
@@ -569,6 +547,7 @@ class SMG2World(World):
     def generate_early(self) -> None:
         self.clear_cache: Dict[str, List[Tuple[str, ...]]] = {}
         o = self.options
+        self.level = o.difficulty.current_key  # beginner, intermediate, advanced or expert: what the stars and the medals need
         # Universal Tracker makes the world again with the slot data of the game: what the seed drew is then not drawn again.
         again = getattr(self.multiworld, "re_gen_passthrough", {}).get(self.game) or {}
         if not DATA.get("verified"):
@@ -881,7 +860,7 @@ class SMG2World(World):
             kind = KINDS.get(internal, {}).get(str(n), {})
             if kind.get("comet"):
                 continue  # a comet star comes after its own medal: it does not open the way
-            options.append(tuple(f for f in forms_for(internal, n) if f in self.locked_forms))
+            options.append(tuple(f for f in forms_for(internal, n, self.level) if f in self.locked_forms))
         return options
 
     def cleared(self, state, internal: str) -> bool:
@@ -962,7 +941,7 @@ class SMG2World(World):
                 if not self.star_exists(galaxy["internal"], n):
                     continue
                 location = SMG2Location(player, location_name(galaxy, n), location_code(index, n), region)
-                need = [f for f in forms_for(galaxy["internal"], n) if f in self.locked_forms]
+                need = [f for f in forms_for(galaxy["internal"], n, self.level) if f in self.locked_forms]
                 comet = bool(KINDS.get(galaxy["internal"], {}).get(str(n), {}).get("comet")) and self.medals
                 own = medal_item(galaxy) if comet and galaxy["internal"] != GRANDMASTER else None
                 every = COMET_COUNT if comet and galaxy["internal"] == GRANDMASTER else 0  # the Grandmaster comet asks for all the medals
@@ -973,7 +952,7 @@ class SMG2World(World):
                 region.locations.append(location)
             if self.medal_exists(galaxy["internal"]):
                 medal = SMG2Location(player, medal_name(galaxy), location_code(index, MEDAL_SCENARIO), region)
-                need = [f for f in MEDAL_FORMS.get(galaxy["internal"], []) if f in self.locked_forms]
+                need = [f for f in medal_forms_for(galaxy["internal"], self.level) if f in self.locked_forms]
                 if need:
                     medal.access_rule = lambda state, need=tuple(need): all(state.has(f, player) for f in need)
                 region.locations.append(medal)
@@ -1114,7 +1093,9 @@ class SMG2World(World):
                 entry["gate"] = o.power_stars.value if self.green_only else max(o.power_stars.value, gate)
                 entry["green"] = self.greens_needed() if self.green_only else o.green_stars.value
             if self.medal_exists(internal):
-                entry["medal_forms"] = [f for f in MEDAL_FORMS.get(internal, []) if f in self.locked_forms]
+                entry["medal_forms"] = [f for f in medal_forms_for(internal, self.level) if f in self.locked_forms]
+                if medal_who_for(internal, self.level):
+                    entry["medal_who"] = medal_who_for(internal, self.level)
             if self.comet_vanilla:
                 # the game's own medals: the comet of a galaxy opens when the medal of this galaxy is taken (not for the Grandmaster comet)
                 if internal != GRANDMASTER:
@@ -1126,8 +1107,11 @@ class SMG2World(World):
                 entry["comet_own"] = comets  # a comet star asks for the Comet Medal of its galaxy
             entry["absent"] = [n for n in range(1, count + 1) if not self.star_exists(internal, n)]
             entry["before"] = [self.galaxy_slots[x] for x in self.before_slots(place[internal]) if x in self.galaxy_slots] if internal != GRANDMASTER else []
-            forms = {str(n): [f for f in forms_for(internal, n) if f in self.locked_forms] for n in range(1, count + 1)}
+            forms = {str(n): [f for f in forms_for(internal, n, self.level) if f in self.locked_forms] for n in range(1, count + 1)}
             entry["forms"] = {n: names for n, names in forms.items() if names}
+            who = {str(n): who_for(internal, n, self.level) for n in range(1, count + 1) if who_for(internal, n, self.level)}
+            if who:
+                entry["who"] = who  # the stars that only Mario or only Luigi can do: the tracker says so
             galaxies[internal] = entry
         worlds = {
             str(w): {
@@ -1169,6 +1153,7 @@ class SMG2World(World):
             "skip_intro": True,
             "open_luigi_door": True,
             "unlock_transformations": list(self.locked_forms),
+            "difficulty": self.level,
             "comet_medals": self.medals,
             "comet_vanilla": self.comet_vanilla,
             "medals_given": self.medals_given,
