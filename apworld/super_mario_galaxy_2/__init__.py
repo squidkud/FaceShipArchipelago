@@ -1005,9 +1005,10 @@ class SMG2World(World):
 
     def shop_prices(self) -> List[int]:
         """The Star Bits each shelf costs. The prices run from the lowest to the highest, evenly (in fives); they are dealt once the
-        multiworld is filled, so that the more important the item of a shelf is, the more it costs: an item that opens the way (progression)
-        costs the most, then a useful one, then filler, and a trap costs the least. (All the shelves are in the first sphere, so the sphere
-        does not tell them apart: the class of the item does.) Shelves of the same class keep a random order among themselves."""
+        multiworld is filled, so that the more important the item of a shelf is, the more it costs: a trap costs the least, then filler,
+        then an item that opens the way (a world key, a form), then a useful one, and the stars and medals the most. (All the shelves are in
+        the first sphere, so the sphere does not tell them apart: the class of the item does. The keys and forms stay cheap, since they may be
+        the only way on and no one should have to save up for them.) Shelves of the same class keep a random order among themselves."""
         o = self.options
         low, high = sorted((o.shop_min_price.value, o.shop_max_price.value))
         count = o.shop_items.value
@@ -1023,9 +1024,11 @@ class SMG2World(World):
             if item is None:
                 return 1
             if item.advancement:
-                return 3
+                if item.name == POWER_STAR or item.name == GREEN_STAR or item.name.startswith("Comet Medal: "):
+                    return 4
+                return 2  # a key, a form...
             if item.useful:
-                return 2
+                return 3
             if item.trap:
                 return 0
             return 1
