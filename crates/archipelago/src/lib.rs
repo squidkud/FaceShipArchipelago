@@ -125,6 +125,8 @@ pub enum Command {
     Say(String),
     /// Ask what these locations hold (no hint is created).
     Scout(Vec<i64>),
+    /// Make hints of these locations (the ones that are not hinted yet): the answer comes as [`Event::Scouted`] too.
+    Hint(Vec<i64>),
     /// Close the connection and end the thread.
     Stop,
 }
@@ -167,6 +169,13 @@ impl Client {
     pub fn scout(&self, ids: &[i64]) {
         if !ids.is_empty() {
             let _ = self.commands.send(Command::Scout(ids.to_vec()));
+        }
+    }
+
+    /// Makes hints of these locations for the players whose items they hold (the server announces the new ones).
+    pub fn hint(&self, ids: &[i64]) {
+        if !ids.is_empty() {
+            let _ = self.commands.send(Command::Hint(ids.to_vec()));
         }
     }
 
@@ -335,7 +344,7 @@ fn run(config: Config, commands: Receiver<Command>, events: Sender<Event>) {
                 Ok(Command::Locations(ids)) => checked.extend(ids),
                 Ok(Command::Goal) => goal = true,
                 Ok(Command::Say(text)) => pending_say.push(text),
-                Ok(Command::Scout(_)) => {} // the game asks again when it is connected
+                Ok(Command::Scout(_)) | Ok(Command::Hint(_)) => {} // the game asks again when it is connected
                 Err(RecvTimeoutError::Timeout) => break,
             }
         }
@@ -376,6 +385,12 @@ fn session(
                 }
                 Ok(Command::Scout(ids)) => {
                     if connected && send(socket, json!({"cmd": "LocationScouts", "locations": ids, "create_as_hint": 0})).is_err() {
+                        return End::Lost("could not send".into());
+                    }
+                }
+                Ok(Command::Hint(ids)) => {
+                    // 2: the server only announces the hints that are new
+                    if connected && send(socket, json!({"cmd": "LocationScouts", "locations": ids, "create_as_hint": 2})).is_err() {
                         return End::Lost("could not send".into());
                     }
                 }

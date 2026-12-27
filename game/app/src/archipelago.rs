@@ -2719,6 +2719,14 @@ impl Runtime {
             };
             self.shop_sig = (u32::MAX, 0, 0);
         }
+        // The first time the shop is opened: what is for the other players becomes hints for them (once for this multiworld).
+        if sb4_look::shop::is_open() && !self.slot.shop_hinted && self.shop_held.len() >= self.shop_prices.len() {
+            let ids: Vec<i64> = self.shop_held.iter().filter(|h| !h.mine && !self.checked.contains(&h.location)).map(|h| h.location).collect();
+            self.client.hint(&ids);
+            log(&self.dir, &format!("shop: opened for the first time, {} of the {} items are hinted to the players they are for", ids.len(), self.shop_held.len()));
+            self.slot.shop_hinted = true;
+            self.persist();
+        }
         let wallet = call(c, fn_80023960, 0, 0);
         let sig = (wallet, self.checked.len(), self.shop_held.len());
         if sig == self.shop_sig {
@@ -2903,7 +2911,13 @@ impl Runtime {
             }
             Event::Scouted(held) => {
                 log(&self.dir, &format!("shop: the server told what {} shelves hold", held.len()));
-                self.shop_held = held;
+                // (the answer to the hints holds only some of the shelves: they are put among the ones known)
+                for h in held {
+                    match self.shop_held.iter_mut().find(|k| k.location == h.location) {
+                        Some(k) => *k = h,
+                        None => self.shop_held.push(h),
+                    }
+                }
                 self.shop_sig = (u32::MAX, 0, 0);
             }
             Event::Checked(ids) => {

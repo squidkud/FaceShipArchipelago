@@ -963,13 +963,41 @@ class SMG2World(World):
         return GOAL_STAR["bowser"] if self.options.goal == Goal.option_bowser else GOAL_STAR["all_stars"]
 
     def shop_prices(self) -> List[int]:
-        """The Star Bits each shelf costs: from the lowest price to the highest, evenly (in fives)."""
+        """The Star Bits each shelf costs. The prices run from the lowest to the highest, evenly (in fives); they are dealt once the
+        multiworld is filled, so that the more important the item of a shelf is, the more it costs: an item that opens the way (progression)
+        costs the most, then a useful one, then filler, and a trap costs the least. (All the shelves are in the first sphere, so the sphere
+        does not tell them apart: the class of the item does.) Shelves of the same class keep a random order among themselves."""
         o = self.options
         low, high = sorted((o.shop_min_price.value, o.shop_max_price.value))
         count = o.shop_items.value
         if count == 1:
             return [low]
-        return [max(5, round((low + (high - low) * i / (count - 1)) / 5) * 5) for i in range(count)]
+        prices = [max(5, round((low + (high - low) * i / (count - 1)) / 5) * 5) for i in range(count)]
+
+        def weight(number: int) -> int:
+            try:
+                item = self.multiworld.get_location(shop_name(number), self.player).item
+            except KeyError:
+                return 1
+            if item is None:
+                return 1
+            if item.advancement:
+                return 3
+            if item.useful:
+                return 2
+            if item.trap:
+                return 0
+            return 1
+
+        numbers = list(range(1, count + 1))
+        if len({weight(n) for n in numbers}) <= 1:
+            return prices  # nothing tells the shelves apart (no item placed yet): the order stays as it is
+        self.random.shuffle(numbers)
+        numbers.sort(key=weight)  # stable: the shuffled order stays inside a class
+        dealt = [0] * count
+        for number, price in zip(numbers, sorted(prices)):
+            dealt[number - 1] = price
+        return dealt
 
     def set_rules(self) -> None:
         for entrance, boss in self.gates_on_galaxies:

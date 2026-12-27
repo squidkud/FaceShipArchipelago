@@ -36,6 +36,8 @@ pub struct Slot {
     pub forms: u32,
     /// With `comet_medals` in the slot data: the Comet Medals received (the game counts these and not the save's); `None` for the game's own count.
     pub medals: Option<u32>,
+    /// The items of the shop that are for other slots were made hints the first time the shop was opened (done once).
+    pub shop_hinted: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,11 +79,12 @@ impl State {
             forms_locked: s.get("forms_locked").and_then(Value::as_u64).unwrap_or(0) as u32,
             forms: s.get("forms").and_then(Value::as_u64).unwrap_or(0) as u32,
             medals: s.get("medals").and_then(Value::as_u64).map(|n| n as u32),
+            shop_hinted: s.get("shop_hinted").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 
     pub fn set(&mut self, key: &str, slot: &Slot) {
-        self.slots.insert(key.to_string(), json!({"applied": slot.applied, "stars": slot.stars, "green": slot.green, "galaxies": slot.galaxies, "music": slot.music, "skies": slot.skies, "colors": slot.colors, "keys_mode": slot.keys_mode, "keys": slot.keys, "gates": slot.gates, "lumas": slot.lumas, "forms_locked": slot.forms_locked, "forms": slot.forms, "medals": slot.medals}));
+        self.slots.insert(key.to_string(), json!({"applied": slot.applied, "stars": slot.stars, "green": slot.green, "galaxies": slot.galaxies, "music": slot.music, "skies": slot.skies, "colors": slot.colors, "keys_mode": slot.keys_mode, "keys": slot.keys, "gates": slot.gates, "lumas": slot.lumas, "forms_locked": slot.forms_locked, "forms": slot.forms, "medals": slot.medals, "shop_hinted": slot.shop_hinted}));
         self.last = Some(key.to_string());
     }
 
@@ -104,12 +107,12 @@ mod tests {
         let path = dir.path().join("archipelago-state.json");
         assert_eq!(State::load(&path).last, None);
         let mut state = State::default();
-        state.set(&key("seedA", "Kudo"), &Slot { applied: 5, stars: 12, green: 1, galaxies: BTreeMap::from([("A".to_string(), "B".to_string())]), music: BTreeMap::from([("M".to_string(), "N".to_string())]), skies: BTreeMap::from([("S".to_string(), "T".to_string())]), colors: BTreeMap::from([("mario".to_string(), "blue".to_string())]), keys_mode: true, keys: 0b1010, gates: vec![1, 2, 3], lumas: vec![400, 800], forms_locked: 0b101, forms: 0b1, medals: Some(3) });
+        state.set(&key("seedA", "Kudo"), &Slot { applied: 5, stars: 12, green: 1, galaxies: BTreeMap::from([("A".to_string(), "B".to_string())]), music: BTreeMap::from([("M".to_string(), "N".to_string())]), skies: BTreeMap::from([("S".to_string(), "T".to_string())]), colors: BTreeMap::from([("mario".to_string(), "blue".to_string())]), keys_mode: true, keys: 0b1010, gates: vec![1, 2, 3], lumas: vec![400, 800], forms_locked: 0b101, forms: 0b1, medals: Some(3), shop_hinted: true });
         state.set(&key("seedB", "Kudo"), &Slot { applied: 1, stars: 2, green: 0, ..Slot::default() });
         state.save(&path).unwrap();
         let again = State::load(&path);
         assert_eq!(again.last.as_deref(), Some("seedB|Kudo"));
-        assert_eq!(again.slot("seedA|Kudo"), Slot { applied: 5, stars: 12, green: 1, galaxies: BTreeMap::from([("A".to_string(), "B".to_string())]), music: BTreeMap::from([("M".to_string(), "N".to_string())]), skies: BTreeMap::from([("S".to_string(), "T".to_string())]), colors: BTreeMap::from([("mario".to_string(), "blue".to_string())]), keys_mode: true, keys: 0b1010, gates: vec![1, 2, 3], lumas: vec![400, 800], forms_locked: 0b101, forms: 0b1, medals: Some(3) });
+        assert_eq!(again.slot("seedA|Kudo"), Slot { applied: 5, stars: 12, green: 1, galaxies: BTreeMap::from([("A".to_string(), "B".to_string())]), music: BTreeMap::from([("M".to_string(), "N".to_string())]), skies: BTreeMap::from([("S".to_string(), "T".to_string())]), colors: BTreeMap::from([("mario".to_string(), "blue".to_string())]), keys_mode: true, keys: 0b1010, gates: vec![1, 2, 3], lumas: vec![400, 800], forms_locked: 0b101, forms: 0b1, medals: Some(3), shop_hinted: true });
         assert_eq!(again.slot("seedB|Kudo").stars, 2);
         assert_eq!(again.slot("nobody"), Slot::default());
     }
