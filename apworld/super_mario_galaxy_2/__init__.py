@@ -484,6 +484,7 @@ class LuigiColor(MarioColor):
 
 @dataclass
 class SMG2Options(PerGameCommonOptions):
+    difficulty: Difficulty
     goal: Goal
     green_goal: GreenGoal
     bowser_stars: BowserStars
@@ -501,7 +502,6 @@ class SMG2Options(PerGameCommonOptions):
     hungry_lumas: HungryLumas
     hungry_luma_requirements: HungryLumaRequirements
     unlock_transformations: UnlockTransformations
-    difficulty: Difficulty
     trap_percentage: TrapPercentage
     trap_types: TrapTypes
     comet_medals: CometMedals
