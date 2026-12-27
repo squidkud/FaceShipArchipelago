@@ -196,6 +196,8 @@ unsafe extern "Rust" {
     /// The game's test of whether the cutscene being played is skipped now (A pressed, and the cutscene seen before).
     safe fn orig_fn_80020690(c: &mut Cpu);
     safe fn orig_fn_8013a960(c: &mut Cpu);
+    safe fn orig_fn_80379110(c: &mut Cpu);
+    safe fn fn_8037a900(c: &mut Cpu);
     safe fn orig_fn_80057cd0(c: &mut Cpu);
     safe fn orig_fn_804d2d90(c: &mut Cpu);
     safe fn orig_fn_80024cc0(c: &mut Cpu);
@@ -1192,6 +1194,31 @@ const PLAIN_RETURN_DEMO_AT: u32 = 0x80680dc4;
 const NPC_TALK_EVENT: &[u8] = b"\x8a\xe7\x98f\x90\xaf\x92\x8d\x96\xda\x89\xef\x98b\x83C\x83x\x83\x93\x83g";
 const NPC_TALK_DEMO: &[u8] = b"\x92\x8d\x96\xda\x89\xef\x98b\x83f\x83\x82";
 
+/// The talk that the conversation brings (without its cutscene the game lets it go on with Mario free): the first talk asked in the 30
+/// seconds after the cutscene is refused (its owner asks again at every frame and is refused again) for the next 3 minutes.
+static NPC_TALK_CTRL: AtomicU32 = AtomicU32::new(0);
+static NPC_TALK_ARMED_UNTIL: AtomicU32 = AtomicU32::new(0);
+static NPC_TALK_REFUSED_UNTIL: AtomicU32 = AtomicU32::new(0);
+
+/// `TalkDirector::request(director, talk, ...)`: a talk asks to start.
+#[unsafe(no_mangle)]
+pub fn hle_ap_talk_request(c: &mut Cpu) {
+    if ENABLED.load(Ordering::Relaxed) && SKIP_INTRO.load(Ordering::Relaxed) && Mem::is_ram(c.r[4], 0x58) {
+        let (ctrl, now) = (c.r[4], FRAME_NOW.load(Ordering::Relaxed));
+        if NPC_TALK_CTRL.load(Ordering::Relaxed) == 0 && now < NPC_TALK_ARMED_UNTIL.load(Ordering::Relaxed) {
+            let id = call(c, fn_8037a900, ctrl, 0);
+            journal(format!("a talk {id} ({ctrl:#x}) comes after the skipped conversation: refused"), true);
+            NPC_TALK_CTRL.store(ctrl, Ordering::Relaxed);
+            NPC_TALK_REFUSED_UNTIL.store(now + 10800, Ordering::Relaxed);
+        }
+        if NPC_TALK_CTRL.load(Ordering::Relaxed) == ctrl && now < NPC_TALK_REFUSED_UNTIL.load(Ordering::Relaxed) {
+            c.r[3] = 0;
+            return;
+        }
+    }
+    orig_fn_80379110(c);
+}
+
 /// `DemoStartRequestUtil::startDemoSystem(object, name, ...)`, where every start of a cutscene goes through: the return of the stars with the presentation of a new inhabitant is started as the plain return (the
 /// same actors are registered for both), so that the stars come back without Lubba coming to speak.
 #[unsafe(no_mangle)]
@@ -1203,6 +1230,8 @@ pub fn hle_ap_try_start_demo(c: &mut Cpu) {
         let name = c.mem.read_bytes(c.r[4], 32);
         if name.starts_with(NPC_TALK_EVENT) || name.starts_with(NPC_TALK_DEMO) {
             journal(format!("the conversation about a new inhabitant is not started ({})", raw_name(c, c.r[4])), true);
+            NPC_TALK_CTRL.store(0, Ordering::Relaxed);
+            NPC_TALK_ARMED_UNTIL.store(FRAME_NOW.load(Ordering::Relaxed) + 1800, Ordering::Relaxed);
             return;
         }
     }
