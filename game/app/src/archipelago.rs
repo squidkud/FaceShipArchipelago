@@ -1540,7 +1540,7 @@ pub fn hle_ap_medal_taken(c: &mut Cpu) {
     if let (Some(stage), Some(false)) = (own, was) {
         if let Some(g) = shared().galaxies.iter().find(|g| g.internal == stage) {
             if SELECT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&stage)).is_some_and(|d| !d.comet_saved.is_empty()) {
-                sb4_look::notices::push(sb4_look::notices::Kind::Info, format!("Comet Medal of {}: its comet is open", g.name));
+                sb4_look::notices::push(sb4_look::notices::Kind::Info, format!("{} found their Comet Medal: {}", slot_name(), g.name));
             }
         }
     }
